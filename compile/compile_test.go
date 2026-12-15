@@ -2,6 +2,7 @@ package compile
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -537,6 +538,121 @@ func TestAWGDNSAndV1Params(t *testing.T) {
 	for _, forbid := range []string{"S3", "S4", "I1", "I2", "I3", "I4", "I5"} {
 		if strings.Contains(conf, forbid+" =") || strings.Contains(conf, strings.ToLower(forbid)+" =") {
 			t.Fatalf("unexpected non-v1.0 AWG param %q in:\n%s", forbid, conf)
+		}
+	}
+}
+
+func assertNoInsecure(t *testing.T, sub *Subscription) {
+	t.Helper()
+	for _, l := range sub.Links {
+		u, err := url.Parse(l)
+		if err != nil {
+			t.Fatalf("parse link %q: %v", l, err)
+		}
+		for k := range u.Query() {
+			if strings.EqualFold(k, "insecure") || strings.EqualFold(k, "allowInsecure") {
+				t.Fatalf("link %q emitted insecure query parameter %q", l, k)
+			}
+		}
+	}
+	var doc any
+	if err := json.Unmarshal(sub.SingBox, &doc); err != nil {
+		t.Fatalf("unmarshal SingBox: %v", err)
+	}
+	var walk func(any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, val := range x {
+				if strings.EqualFold(k, "insecure") {
+					t.Fatalf("SingBox emitted forbidden key %q = %v", k, val)
+				}
+				walk(val)
+			}
+		case []any:
+			for _, item := range x {
+				walk(item)
+			}
+		}
+	}
+	walk(doc)
+}
+
+func TestHysteria2PinningNeverInsecure(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	baseView, c := out.views[string(devA)], out.creds[string(devA)]
+	hyIdx := slices.IndexFunc(baseView.Entries, func(e bundle.EntryPoint) bool { return e.Transport.Protocol == ProtoHysteria2 })
+	if hyIdx < 0 {
+		t.Fatal("fixture has no Hysteria2 entry")
+	}
+
+	// 1. Baseline: leaf-cert pinSHA256 in link, SPKI pin in sing-box, no insecure anywhere.
+	baseSub := must(Subscribe(baseView, c))
+	assertNoInsecure(t, baseSub)
+	hyEntry := baseView.Entries[hyIdx]
+	wantLeafPin := hex.EncodeToString(bytesParam(hyEntry.Transport.Params, ParamPin))
+	spkiSum := sha256.Sum256(bytesParam(hyEntry.Transport.Params, ParamSPKI))
+	wantSPKIPin := base64.StdEncoding.EncodeToString(spkiSum[:])
+
+	foundLink := false
+	for _, l := range baseSub.Links {
+		if strings.HasPrefix(l, "hysteria2://") {
+			u, err := url.Parse(l)
+			if err != nil {
+				t.Fatalf("parse hysteria2 link: %v", err)
+			}
+			if got := u.Query().Get("pinSHA256"); got != wantLeafPin {
+				t.Fatalf("hysteria2 link pinSHA256 = %q, want %q", got, wantLeafPin)
+			}
+			foundLink = true
+		}
+	}
+	if !foundLink {
+		t.Fatal("missing hysteria2 link")
+	}
+
+	var sbCfg struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(baseSub.SingBox, &sbCfg); err != nil {
+		t.Fatalf("unmarshal SingBox: %v", err)
+	}
+	foundOB := false
+	for _, ob := range sbCfg.Outbounds {
+		if ob["type"] == "hysteria2" {
+			tlsMap, _ := ob["tls"].(map[string]any)
+			pins, _ := tlsMap["certificate_public_key_sha256"].([]any)
+			if len(pins) != 1 || pins[0] != wantSPKIPin {
+				t.Fatalf("hysteria2 outbound SPKI pin = %#v, want [%q]", pins, wantSPKIPin)
+			}
+			foundOB = true
+		}
+	}
+	if !foundOB {
+		t.Fatal("missing hysteria2 sing-box outbound")
+	}
+
+	// 2. Variants: missing SPKI, missing SNI, and smuggled "insecure" params must never emit insecure.
+	variants := []func(map[string]bundle.Scalar){
+		func(p map[string]bundle.Scalar) { delete(p, ParamSPKI) },
+		func(p map[string]bundle.Scalar) { delete(p, ParamSNI) },
+		func(p map[string]bundle.Scalar) { p["insecure"] = bundle.Bool(true) },
+		func(p map[string]bundle.Scalar) { delete(p, ParamSPKI); p["insecure"] = bundle.Text("1") },
+	}
+	for i, mutate := range variants {
+		v := *baseView
+		v.Entries = slices.Clone(baseView.Entries)
+		e := v.Entries[hyIdx]
+		e.Transport.Params = maps.Clone(e.Transport.Params)
+		mutate(e.Transport.Params)
+		v.Entries[hyIdx] = e
+		sub := must(Subscribe(&v, c))
+		assertNoInsecure(t, sub)
+		if _, hasSPKI := e.Transport.Params[ParamSPKI]; !hasSPKI {
+			if strings.Contains(string(sub.SingBox), `"hysteria2"`) {
+				t.Fatalf("variant %d: hysteria2 without SPKI must be omitted from SingBox", i)
+			}
 		}
 	}
 }

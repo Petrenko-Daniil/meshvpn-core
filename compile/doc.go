@@ -23,4 +23,23 @@
 // lease HLCs) and inputs that have no entity in the v0 log (Plan, overlay
 // keys, chains, tactics). Those come in through the narrow Meta,
 // IssuerSecrets, Overlay and ViewInput structs; see FromOplog.
+//
+// # Third-party subscriptions
+//
+// Subscribe emits third-party formats under conservative compatibility rules:
+//
+//   - Hysteria2 TLS pinning: hysteria2:// links pin the leaf certificate via
+//     pinSHA256 (hex of Node.hysteria2.cert_sha256). sing-box outbounds pin
+//     the DER SubjectPublicKeyInfo via tls.certificate_public_key_sha256
+//     (base64 of SHA-256(Node.hysteria2.public_key)), which requires upstream
+//     sing-box >= 1.13. Entries without an SPKI pin are omitted from sing-box
+//     and listed in Subscription.Skipped; insecure TLS is never emitted in
+//     either links or sing-box JSON.
+//   - sing-box transport support: upstream sing-box has no xhttp transport, so
+//     VLESS+XHTTP entries stay in Links and are excluded from SingBox (listed
+//     in Skipped).
+//   - AmneziaWG .conf: only AWG v1.0 obfuscation parameters (Jc, Jmin, Jmax,
+//     S1, S2, H1-H4) are emitted. DNS is emitted when the view entry supplies
+//     ParamDNS and omitted otherwise (bundle.ClientView has no view-level
+//     resolver field yet and entry nodes do not run DNS on AWG host 1).
 package compile

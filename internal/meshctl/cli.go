@@ -1,0 +1,1825 @@
+package meshctl
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/internal/version"
+	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/sync"
+)
+
+// App holds injectable dependencies for meshctl CLI execution and testing.
+type App struct {
+	Stdin    io.Reader
+	Stdout   io.Writer
+	Stderr   io.Writer
+	Now      func() int64
+	Rand     io.Reader
+	Exporter Exporter
+	RootCAs  *x509.CertPool
+}
+
+// Run executes meshctl with args and default OS dependencies, returning an exit code.
+func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	app := &App{
+		Stdin:    stdin,
+		Stdout:   stdout,
+		Stderr:   stderr,
+		Now:      func() int64 { return time.Now().UnixMilli() },
+		Rand:     rand.Reader,
+		Exporter: UnimplementedExporter{},
+	}
+	if err := app.Execute(context.Background(), args); err != nil {
+		var exitErr *exitCodeError
+		if errors.As(err, &exitErr) {
+			if exitErr.msg != "" {
+				_, _ = fmt.Fprintln(stderr, "meshctl:", exitErr.msg)
+			}
+			return exitErr.code
+		}
+		_, _ = fmt.Fprintln(stderr, "meshctl:", err)
+		return 1
+	}
+	return 0
+}
+
+type exitCodeError struct {
+	code int
+	msg  string
+}
+
+func (e *exitCodeError) Error() string { return e.msg }
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+type globalOpts struct {
+	stateDir       string
+	passphraseFile string
+	adminKey       string
+	authorities    stringSliceFlag
+	offline        bool
+	jsonOut        bool
+}
+
+func (g *globalOpts) register(fs *flag.FlagSet) {
+	fs.StringVar(&g.stateDir, "state-dir", g.stateDir, "path to meshctl state directory (default $XDG_CONFIG_HOME/meshctl)")
+	fs.StringVar(&g.passphraseFile, "passphrase-file", g.passphraseFile, "path to file containing key encryption passphrase")
+	fs.StringVar(&g.adminKey, "admin-key", g.adminKey, "admin key_id hex to sign ops with (defaults to active_admin)")
+	fs.Var(&g.authorities, "authority", "authority endpoint URL (optionally url|signkey=<hex> or url|nodeid=<hex>; repeatable)")
+	fs.BoolVar(&g.offline, "offline", g.offline, "do not contact authorities; start a new incarnation for signed ops")
+	fs.BoolVar(&g.jsonOut, "json", g.jsonOut, "output machine-readable JSON")
+}
+
+func (g *globalOpts) resolvedStateDir() (string, error) {
+	if g.stateDir != "" {
+		return g.stateDir, nil
+	}
+	return DefaultStateDir()
+}
+
+func (g *globalOpts) resolvedAuthorities(cfg *Config) ([]AuthorityEndpoint, error) {
+	if len(g.authorities) > 0 {
+		out := make([]AuthorityEndpoint, 0, len(g.authorities))
+		for _, raw := range g.authorities {
+			ep, err := parseAuthorityEndpoint(raw)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, ep)
+		}
+		return out, nil
+	}
+	if cfg != nil {
+		return cfg.Authorities, nil
+	}
+	return nil, nil
+}
+
+func parseAuthorityEndpoint(raw string) (AuthorityEndpoint, error) {
+	parts := strings.Split(raw, "|")
+	ep := AuthorityEndpoint{URL: strings.TrimSpace(parts[0])}
+	if !strings.HasPrefix(ep.URL, "https://") {
+		return AuthorityEndpoint{}, fmt.Errorf("invalid authority URL %q: must start with https://", ep.URL)
+	}
+	for _, p := range parts[1:] {
+		kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
+		if len(kv) != 2 {
+			return AuthorityEndpoint{}, fmt.Errorf("invalid authority pin %q: expected signkey=<hex> or nodeid=<hex>", p)
+		}
+		k, v := strings.ToLower(strings.TrimSpace(kv[0])), strings.ToLower(strings.TrimSpace(kv[1]))
+		switch k {
+		case "signkey", "sign-key", "sign_key":
+			if _, err := decodeHexLen(v, 32); err != nil {
+				return AuthorityEndpoint{}, fmt.Errorf("invalid authority sign_key pin: %w", err)
+			}
+			ep.SignKey = v
+		case "nodeid", "node-id", "node_id":
+			if _, err := decodeHexLen(v, 32); err != nil {
+				return AuthorityEndpoint{}, fmt.Errorf("invalid authority node_id pin: %w", err)
+			}
+			ep.NodeID = v
+		default:
+			return AuthorityEndpoint{}, fmt.Errorf("unknown authority attribute %q", k)
+		}
+	}
+	return ep, nil
+}
+
+// Execute parses args and runs the selected meshctl subcommand.
+func (a *App) Execute(ctx context.Context, args []string) error {
+	if a.Now == nil {
+		a.Now = func() int64 { return time.Now().UnixMilli() }
+	}
+	if a.Rand == nil {
+		a.Rand = rand.Reader
+	}
+	if a.Exporter == nil {
+		a.Exporter = UnimplementedExporter{}
+	}
+
+	var g globalOpts
+	rootFS := flag.NewFlagSet("meshctl", flag.ContinueOnError)
+	rootFS.SetOutput(a.Stderr)
+	showVersion := rootFS.Bool("version", false, "print version and exit")
+	g.register(rootFS)
+	rootFS.Usage = func() {
+		a.printRootHelp()
+	}
+	if err := rootFS.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return &exitCodeError{code: 2, msg: err.Error()}
+	}
+	if *showVersion {
+		_, _ = fmt.Fprintln(a.Stdout, version.String("meshctl"))
+		return nil
+	}
+
+	rem := rootFS.Args()
+	if len(rem) == 0 {
+		a.printRootHelp()
+		return &exitCodeError{code: 2}
+	}
+
+	cmd, rest := rem[0], rem[1:]
+	switch cmd {
+	case "version":
+		_, _ = fmt.Fprintln(a.Stdout, version.String("meshctl"))
+		return nil
+	case "help":
+		a.printRootHelp()
+		return nil
+	case "init":
+		return a.cmdInit(ctx, &g, rest)
+	case "key":
+		return a.cmdKey(&g, rest)
+	case "authority":
+		return a.cmdAuthority(&g, rest)
+	case "profile":
+		return a.cmdProfile(ctx, &g, rest)
+	case "node":
+		return a.cmdNode(ctx, &g, rest)
+	case "user":
+		return a.cmdUser(ctx, &g, rest)
+	case "device":
+		return a.cmdDevice(ctx, &g, rest)
+	case "bundle":
+		return a.cmdBundle(ctx, &g, rest)
+	case "sub":
+		return a.cmdSub(ctx, &g, rest)
+	case "status":
+		return a.cmdStatus(ctx, &g, rest)
+	default:
+		a.printRootHelp()
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown command %q", cmd)}
+	}
+}
+
+func (a *App) printRootHelp() {
+	_, _ = fmt.Fprint(a.Stderr, `meshctl - MeshVPN control-plane admin CLI
+
+Usage:
+  meshctl [global flags] <command> [subcommand] [flags]
+
+Commands:
+  init              Initialize a new network root, keys, and chain
+  key               Manage trust-chain and local signing keys (list, add, revoke)
+  authority         Manage configured authority endpoints (list, add, remove)
+  profile           Manage transport profiles (add)
+  node              Manage network nodes (add)
+  user              Manage users (add)
+  device            Manage user devices (add, revoke)
+  bundle            Export offline NetworkBundle (export)
+  sub               Export third-party subscription (export)
+  status            Show local state and query authority health
+  version           Print version information
+
+Global flags:
+  --state-dir <dir>         State directory (default $XDG_CONFIG_HOME/meshctl or $MESHCTL_STATE_DIR)
+  --passphrase-file <path>  File containing keyring encryption passphrase (or $MESHCTL_PASSPHRASE)
+  --admin-key <key-id>      Admin key_id hex to sign operations with
+  --authority <url>         Authority HTTPS URL (repeatable; optional |signkey=<hex> or |nodeid=<hex>)
+  --offline                 Operate offline without contacting authorities
+  --json                    Emit JSON output
+`)
+}
+
+func (a *App) writeJSON(v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(a.Stdout, string(b))
+	return err
+}
+
+func parseSubFlags(fs *flag.FlagSet, stderr io.Writer, args []string) (handledHelp bool, err error) {
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return true, nil
+		}
+		return false, &exitCodeError{code: 2, msg: err.Error()}
+	}
+	return false, nil
+}
+
+func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl init", flag.ContinueOnError)
+	g.register(fs)
+	name := fs.String("name", "meshvpn", "network name")
+	overlayPrefix := fs.String("overlay-prefix", "100.64.0.0/10", "overlay network CIDR prefix")
+	adminLabel := fs.String("admin-label", "admin", "label for initial admin key")
+	recoveryCount := fs.Int("recovery", 0, "number of recovery keys to generate (0..10)")
+	noPassphrase := fs.Bool("no-passphrase", false, "store owner key unencrypted (mode 0600, emits warning)")
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	var pass []byte
+	if !*noPassphrase {
+		pass, err = ResolvePassphrase(g.passphraseFile)
+		if err != nil {
+			return err
+		}
+	}
+
+	ts := hlc.New(a.Now(), 0)
+	res, err := InitNetwork(a.Rand, ts, *name, *overlayPrefix, *adminLabel, *recoveryCount)
+	if err != nil {
+		return err
+	}
+	auths, err := g.resolvedAuthorities(nil)
+	if err != nil {
+		return err
+	}
+
+	cfg := &Config{
+		Version:       1,
+		NetworkID:     hex.EncodeToString(res.NetworkID[:]),
+		NetworkName:   *name,
+		OverlayPrefix: *overlayPrefix,
+		ActiveAdmin:   res.AdminKey.KeyID,
+		Authorities:   auths,
+		Authors: map[string]AuthorState{
+			res.AdminKey.KeyID: {
+				Incarnation: res.NetworkOp.Author.Incarnation,
+				Seq:         res.NetworkOp.Seq,
+				LastOpHash:  hex.EncodeToString(res.NetworkOpID[:]),
+			},
+		},
+		LastHLC: ts.Uint64(),
+	}
+	w, err := CreateWorkspace(dir, cfg, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+
+	if _, _, err := w.Store.AddAUM(res.GenesisAUM); err != nil {
+		return err
+	}
+	if _, _, err := w.Store.AddAUM(res.AdminAUM); err != nil {
+		return err
+	}
+	for _, raw := range res.ExtraAUMs {
+		if _, _, err := w.Store.AddAUM(raw); err != nil {
+			return err
+		}
+	}
+	if _, _, err := w.Store.PutOp(res.NetworkOpRaw); err != nil {
+		return err
+	}
+
+	ownerPath, err := SaveOwnerSecrets(dir, a.Rand, res.Owner, pass, a.Stderr)
+	if err != nil {
+		return err
+	}
+	adminPath, err := SaveAdminKey(dir, a.Rand, res.AdminKey, pass)
+	if err != nil {
+		return err
+	}
+
+	var submittedTo string
+	if !g.offline && len(auths) > 0 {
+		adminPriv, err := res.AdminKey.PrivateKey()
+		if err != nil {
+			return err
+		}
+		client, err := NewAuthorityClient(ClientConfig{
+			ClientKey:          &adminPriv,
+			KnownAuthorityKeys: w.KnownAuthoritySignKeys(),
+			RootCAs:            a.RootCAs,
+		})
+		if err != nil {
+			return err
+		}
+		head, _ := w.Store.ChainHead()
+		outcome, err := client.SubmitWithFailover(ctx, w, auths, res.NetworkID, head, res.NetworkOpRaw)
+		if err != nil {
+			return err
+		}
+		submittedTo = outcome.AuthorityURL
+	}
+
+	if g.jsonOut {
+		return a.writeJSON(map[string]any{
+			"network_id":     hex.EncodeToString(res.NetworkID[:]),
+			"network_name":   *name,
+			"overlay_prefix": *overlayPrefix,
+			"root_key_id":    hex.EncodeToString(res.RootKeyID[:]),
+			"admin_key_id":   res.AdminKey.KeyID,
+			"owner_key_file": ownerPath,
+			"admin_key_file": adminPath,
+			"network_op":     hex.EncodeToString(res.NetworkOpID[:]),
+			"submitted_to":   submittedTo,
+		})
+	}
+	_, _ = fmt.Fprintf(a.Stdout, "Initialized network %q\n", *name)
+	_, _ = fmt.Fprintf(a.Stdout, "  network_id:     %x\n", res.NetworkID)
+	_, _ = fmt.Fprintf(a.Stdout, "  root_key_id:    %x\n", res.RootKeyID)
+	_, _ = fmt.Fprintf(a.Stdout, "  admin_key_id:   %s\n", res.AdminKey.KeyID)
+	_, _ = fmt.Fprintf(a.Stdout, "  owner_key_file: %s\n", ownerPath)
+	_, _ = fmt.Fprintf(a.Stdout, "  admin_key_file: %s\n", adminPath)
+	_, _ = fmt.Fprintf(a.Stdout, "  network_op:     %x\n", res.NetworkOpID)
+	if submittedTo != "" {
+		_, _ = fmt.Fprintf(a.Stdout, "  submitted_to:   %s\n", submittedTo)
+	}
+	return nil
+}
+
+func (a *App) cmdKey(g *globalOpts, args []string) error {
+	if len(args) == 0 {
+		return &exitCodeError{code: 2, msg: "usage: meshctl key <list|add|revoke> [flags]"}
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "list":
+		return a.cmdKeyList(g, rest)
+	case "add":
+		return a.cmdKeyAdd(g, rest)
+	case "revoke":
+		return a.cmdKeyRevoke(g, rest)
+	case "-h", "--help", "help":
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl key <list|add|revoke> [flags]")
+		return nil
+	default:
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown key subcommand %q", sub)}
+	}
+}
+
+func (a *App) cmdKeyList(g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl key list", flag.ContinueOnError)
+	g.register(fs)
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	ch, err := w.Chain()
+	if err != nil {
+		return err
+	}
+	head, ok := ch.Head()
+	if !ok {
+		return errors.New("chain has no head")
+	}
+	st, ok := ch.State(head)
+	if !ok {
+		return errors.New("missing chain state")
+	}
+	localIDs, err := ListAdminKeys(dir)
+	if err != nil {
+		return err
+	}
+	localSet := map[string]bool{}
+	for _, id := range localIDs {
+		localSet[id] = true
+	}
+
+	type keyView struct {
+		KeyID        string   `json:"key_id"`
+		Role         uint8    `json:"role"`
+		Weight       uint16   `json:"weight"`
+		Scopes       []string `json:"scopes"`
+		Label        string   `json:"label,omitempty"`
+		LocalPrivate bool     `json:"local_private"`
+		ActiveAdmin  bool     `json:"active_admin"`
+	}
+	cs := st.ChainState()
+	views := make([]keyView, 0, len(cs.Keys))
+	for _, k := range cs.Keys {
+		kid := k.ID()
+		kidHex := hex.EncodeToString(kid[:])
+		views = append(views, keyView{
+			KeyID:        kidHex,
+			Role:         k.Role,
+			Weight:       k.Weight,
+			Scopes:       k.Scopes,
+			Label:        k.Label,
+			LocalPrivate: localSet[kidHex],
+			ActiveAdmin:  kidHex == w.Config.ActiveAdmin,
+		})
+	}
+	if g.jsonOut {
+		return a.writeJSON(views)
+	}
+	for _, v := range views {
+		mark := ""
+		if v.ActiveAdmin {
+			mark = " (active)"
+		}
+		_, _ = fmt.Fprintf(a.Stdout, "%s  role=%d weight=%d local=%v scopes=%s label=%q%s\n",
+			v.KeyID, v.Role, v.Weight, v.LocalPrivate, strings.Join(v.Scopes, ","), v.Label, mark)
+	}
+	return nil
+}
+
+func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl key add", flag.ContinueOnError)
+	g.register(fs)
+	roleStr := fs.String("role", "admin", "key role: admin or service")
+	label := fs.String("label", "", "human label for the key")
+	weight := fs.Uint("weight", 10, "key weight")
+	scopesStr := fs.String("scopes", strings.Join(DefaultAdminScopes, ","), "comma-separated scopes")
+	pubHex := fs.String("public-key", "", "existing 64-hex Ed25519 public key (omit to generate local key)")
+	authIssuer := fs.Bool("authority-issuer", false, "shortcut for authority issuer key (role=service, weight=0, scopes=awg:lease,bundle:issue)")
+	setActive := fs.Bool("set-active", false, "set newly generated admin key as active_admin")
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+	if *weight > 65535 {
+		return errors.New("weight exceeds uint16")
+	}
+
+	var role uint8
+	var scopes []string
+	wVal := uint16(*weight)
+	if *authIssuer {
+		role = chain.RoleService
+		wVal = 0
+		scopes = slices.Clone(AuthorityIssuerScopes)
+	} else {
+		switch strings.ToLower(*roleStr) {
+		case "admin":
+			role = chain.RoleAdmin
+		case "service":
+			role = chain.RoleService
+		default:
+			return fmt.Errorf("unsupported role %q (expected admin or service)", *roleStr)
+		}
+		if *scopesStr != "" {
+			for _, s := range strings.Split(*scopesStr, ",") {
+				s = strings.TrimSpace(s)
+				if s != "" {
+					scopes = append(scopes, s)
+				}
+			}
+		}
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	owner, err := LoadOwnerSecrets(dir, pass, a.Stderr)
+	if err != nil {
+		return err
+	}
+	rootPriv, err := owner.RootKey()
+	if err != nil {
+		return err
+	}
+	ch, err := w.Chain()
+	if err != nil {
+		return err
+	}
+
+	var pubBytes []byte
+	var generatedRec *AdminKeyRecord
+	if *pubHex != "" {
+		pubBytes, err = decodeHexLen(*pubHex, crypto.PublicKeySize)
+		if err != nil {
+			return fmt.Errorf("public-key: %w", err)
+		}
+		if err := crypto.ValidatePublicKey(pubBytes); err != nil {
+			return fmt.Errorf("public-key not admissible: %w", err)
+		}
+	} else {
+		priv, kid, err := GenerateEd25519Key(a.Rand)
+		if err != nil {
+			return err
+		}
+		pk := priv.Public()
+		pubBytes = bytes.Clone(pk[:])
+		sortedScopes := normalizeStringSet(scopes)
+		if sortedScopes == nil {
+			sortedScopes = []string{}
+		}
+		generatedRec = &AdminKeyRecord{
+			Version: 1,
+			KeyID:   hex.EncodeToString(kid[:]),
+			Role:    role,
+			Weight:  wVal,
+			Scopes:  sortedScopes,
+			Label:   *label,
+			Public:  pubBytes,
+			Seed:    priv.Seed(),
+		}
+	}
+
+	ts := w.HLC.Now()
+	aumRaw, aumHash, err := BuildAddKeyAUM(ch, rootPriv, &chain.KeyDef{
+		Type:   chain.KeyTypeEd25519,
+		Public: pubBytes,
+		Role:   role,
+		Weight: wVal,
+		Scopes: scopes,
+		Label:  *label,
+	}, ts)
+	if err != nil {
+		return err
+	}
+	if _, _, err := w.Store.AddAUM(aumRaw); err != nil {
+		return err
+	}
+	w.Config.LastHLC = ts.Uint64()
+
+	var keyFile string
+	if generatedRec != nil {
+		keyFile, err = SaveAdminKey(dir, a.Rand, generatedRec, pass)
+		if err != nil {
+			return err
+		}
+		if *setActive {
+			w.Config.ActiveAdmin = generatedRec.KeyID
+		}
+	}
+	if err := w.SaveConfig(); err != nil {
+		return err
+	}
+
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pubBytes)
+	if g.jsonOut {
+		return a.writeJSON(map[string]any{
+			"key_id":   hex.EncodeToString(kid[:]),
+			"aum_hash": hex.EncodeToString(aumHash[:]),
+			"key_file": keyFile,
+		})
+	}
+	_, _ = fmt.Fprintf(a.Stdout, "Added key %x (aum %x)\n", kid, aumHash)
+	if keyFile != "" {
+		_, _ = fmt.Fprintf(a.Stdout, "  key_file: %s\n", keyFile)
+	}
+	return nil
+}
+
+func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl key revoke", flag.ContinueOnError)
+	g.register(fs)
+	idHex := fs.String("id", "", "64-hex key_id to revoke")
+	modeStr := fs.String("mode", "forward", "revocation mode: forward or full")
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+	if *idHex == "" && fs.NArg() > 0 {
+		*idHex = fs.Arg(0)
+	}
+	kidBytes, err := decodeHexLen(*idHex, 32)
+	if err != nil {
+		return fmt.Errorf("id: %w", err)
+	}
+	var mode chain.RevokeMode
+	switch strings.ToLower(*modeStr) {
+	case "forward":
+		mode = chain.RevokeForward
+	case "full":
+		mode = chain.RevokeFull
+	default:
+		return fmt.Errorf("invalid mode %q (expected forward or full)", *modeStr)
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	owner, err := LoadOwnerSecrets(dir, pass, a.Stderr)
+	if err != nil {
+		return err
+	}
+	rootPriv, err := owner.RootKey()
+	if err != nil {
+		return err
+	}
+	ch, err := w.Chain()
+	if err != nil {
+		return err
+	}
+	ts := w.HLC.Now()
+	aumRaw, aumHash, err := BuildRemoveKeyAUM(ch, rootPriv, chain.KeyID(kidBytes), mode, ts)
+	if err != nil {
+		return err
+	}
+	if _, _, err := w.Store.AddAUM(aumRaw); err != nil {
+		return err
+	}
+	w.Config.LastHLC = ts.Uint64()
+	if err := w.SaveConfig(); err != nil {
+		return err
+	}
+	if g.jsonOut {
+		return a.writeJSON(map[string]any{
+			"key_id":   hex.EncodeToString(kidBytes),
+			"mode":     *modeStr,
+			"aum_hash": hex.EncodeToString(aumHash[:]),
+		})
+	}
+	_, _ = fmt.Fprintf(a.Stdout, "Revoked key %x (mode=%s, aum %x)\n", kidBytes, *modeStr, aumHash)
+	return nil
+}
+
+func (a *App) cmdAuthority(g *globalOpts, args []string) error {
+	if len(args) == 0 {
+		return &exitCodeError{code: 2, msg: "usage: meshctl authority <list|add|remove> [flags]"}
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("meshctl authority list", flag.ContinueOnError)
+		g.register(fs)
+		if help, err := parseSubFlags(fs, a.Stderr, rest); err != nil || help {
+			return err
+		}
+		dir, err := g.resolvedStateDir()
+		if err != nil {
+			return err
+		}
+		w, err := OpenWorkspace(dir, a.Now, a.Rand)
+		if err != nil {
+			return err
+		}
+		if g.jsonOut {
+			return a.writeJSON(w.Config.Authorities)
+		}
+		for _, ep := range w.Config.Authorities {
+			_, _ = fmt.Fprintf(a.Stdout, "%s  sign_key=%s node_id=%s\n", ep.URL, ep.SignKey, ep.NodeID)
+		}
+		return nil
+	case "add":
+		fs := flag.NewFlagSet("meshctl authority add", flag.ContinueOnError)
+		g.register(fs)
+		urlStr := fs.String("url", "", "authority HTTPS URL (e.g. https://127.0.0.1:8443)")
+		signKeyHex := fs.String("sign-key", "", "pinned 64-hex Ed25519 Node.sign_key")
+		nodeIDHex := fs.String("node-id", "", "pinned 64-hex node_id")
+		if help, err := parseSubFlags(fs, a.Stderr, rest); err != nil || help {
+			return err
+		}
+		if *urlStr == "" && fs.NArg() > 0 {
+			*urlStr = fs.Arg(0)
+		}
+		ep, err := parseAuthorityEndpoint(*urlStr)
+		if err != nil {
+			return err
+		}
+		if *signKeyHex != "" {
+			if _, err := decodeHexLen(*signKeyHex, 32); err != nil {
+				return fmt.Errorf("sign-key: %w", err)
+			}
+			ep.SignKey = strings.ToLower(*signKeyHex)
+		}
+		if *nodeIDHex != "" {
+			if _, err := decodeHexLen(*nodeIDHex, 32); err != nil {
+				return fmt.Errorf("node-id: %w", err)
+			}
+			ep.NodeID = strings.ToLower(*nodeIDHex)
+		}
+		dir, err := g.resolvedStateDir()
+		if err != nil {
+			return err
+		}
+		w, err := OpenWorkspace(dir, a.Now, a.Rand)
+		if err != nil {
+			return err
+		}
+		replaced := false
+		for i, existing := range w.Config.Authorities {
+			if existing.URL == ep.URL {
+				w.Config.Authorities[i] = ep
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			w.Config.Authorities = append(w.Config.Authorities, ep)
+		}
+		if err := w.SaveConfig(); err != nil {
+			return err
+		}
+		if g.jsonOut {
+			return a.writeJSON(ep)
+		}
+		_, _ = fmt.Fprintf(a.Stdout, "Configured authority %s\n", ep.URL)
+		return nil
+	case "remove":
+		fs := flag.NewFlagSet("meshctl authority remove", flag.ContinueOnError)
+		g.register(fs)
+		urlStr := fs.String("url", "", "authority HTTPS URL to remove")
+		if help, err := parseSubFlags(fs, a.Stderr, rest); err != nil || help {
+			return err
+		}
+		if *urlStr == "" && fs.NArg() > 0 {
+			*urlStr = fs.Arg(0)
+		}
+		if *urlStr == "" {
+			return errors.New("url is required")
+		}
+		dir, err := g.resolvedStateDir()
+		if err != nil {
+			return err
+		}
+		w, err := OpenWorkspace(dir, a.Now, a.Rand)
+		if err != nil {
+			return err
+		}
+		var kept []AuthorityEndpoint
+		for _, ep := range w.Config.Authorities {
+			if ep.URL != *urlStr {
+				kept = append(kept, ep)
+			}
+		}
+		w.Config.Authorities = kept
+		if err := w.SaveConfig(); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(a.Stdout, "Removed authority %s\n", *urlStr)
+		return nil
+	default:
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown authority subcommand %q", sub)}
+	}
+}
+
+func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) error {
+	if len(args) == 0 || args[0] != "add" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl profile add --id <name> --protocol <proto> [--param k=v ...] [--params-json <json>]")
+			return nil
+		}
+		return &exitCodeError{code: 2, msg: "usage: meshctl profile add [flags]"}
+	}
+	fs := flag.NewFlagSet("meshctl profile add", flag.ContinueOnError)
+	g.register(fs)
+	idStr := fs.String("id", "", "profile identifier (1..32 bytes)")
+	proto := fs.String("protocol", "", "transport protocol (vless, vmess, trojan, hysteria2, naive, ss2022, awg)")
+	var paramFlags stringSliceFlag
+	fs.Var(&paramFlags, "param", "parameter key=value (repeatable; true/false -> bool, uint -> uint64, hex:... -> bytes, else string)")
+	paramsJSON := fs.String("params-json", "", "JSON object of transport parameters")
+	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
+		return err
+	}
+
+	var params map[string]any
+	if *paramsJSON != "" {
+		var err error
+		params, err = parseParamsJSON(*paramsJSON)
+		if err != nil {
+			return err
+		}
+	}
+	if len(paramFlags) > 0 {
+		if params == nil {
+			params = map[string]any{}
+		}
+		for _, kv := range paramFlags {
+			k, v, err := parseParamKV(kv)
+			if err != nil {
+				return err
+			}
+			params[k] = v
+		}
+	}
+
+	body, err := BuildProfilePutBody([]byte(*idStr), *proto, params)
+	if err != nil {
+		return err
+	}
+	return a.signAndSubmit(ctx, g, body, nil, map[string]any{
+		"entity":     "profile",
+		"profile_id": *idStr,
+		"protocol":   *proto,
+	})
+}
+
+func (a *App) cmdNode(ctx context.Context, g *globalOpts, args []string) error {
+	if len(args) == 0 || args[0] != "add" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl node add --sign-key <hex> --box-key <hex> [flags]")
+			return nil
+		}
+		return &exitCodeError{code: 2, msg: "usage: meshctl node add [flags]"}
+	}
+	fs := flag.NewFlagSet("meshctl node add", flag.ContinueOnError)
+	g.register(fs)
+	idHex := fs.String("id", "", "optional node_id hex (derived from sign-key via ADR-0019 if omitted)")
+	signKeyHex := fs.String("sign-key", "", "node Ed25519 sign_key (64 hex chars)")
+	boxKeyHex := fs.String("box-key", "", "node X25519 box_key (64 hex chars)")
+	var rolesFlag, tagsFlag, endpointsFlag, shortIDsFlag, awgObfsFlag, depsFlag stringSliceFlag
+	fs.Var(&rolesFlag, "role", "node role: entry, exit, relay, authority (repeatable or comma-separated)")
+	overlayStr := fs.String("overlay", "", "node overlay IPv4 or IPv6 address")
+	fs.Var(&endpointsFlag, "endpoint", "endpoint ref=...,addr=...,port=...,profile=...[,bucket=...] (repeatable)")
+	region := fs.String("region", "", "coarse region hint (e.g. EU)")
+	fs.Var(&tagsFlag, "tag", "node tag (repeatable or comma-separated)")
+	realityKeyHex := fs.String("reality-key", "", "Reality X25519 public key (64 hex chars)")
+	fs.Var(&shortIDsFlag, "reality-short-id", "Reality short id (2..16 hex chars, repeatable)")
+	hy2CertHex := fs.String("hy2-cert-sha256", "", "Hysteria2 certificate SHA-256 (64 hex chars)")
+	hy2PubHex := fs.String("hy2-pubkey", "", "Hysteria2 SPKI DER public key (hex)")
+	awgKeyHex := fs.String("awg-key", "", "AmneziaWG X25519 public key (64 hex chars)")
+	awgPool4 := fs.String("awg-ipv4-pool", "", "AmneziaWG IPv4 /16 pool CIDR")
+	awgPool6 := fs.String("awg-ipv6-pool", "", "AmneziaWG IPv6 /64 pool CIDR")
+	fs.Var(&awgObfsFlag, "awg-obfs", "AmneziaWG obfs key=value (repeatable)")
+	fs.Var(&depsFlag, "dep", "causal dependency op_hash hex (repeatable)")
+	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
+		return err
+	}
+
+	signKey, err := decodeHexLen(*signKeyHex, 32)
+	if err != nil {
+		return fmt.Errorf("sign-key: %w", err)
+	}
+	boxKey, err := decodeHexLen(*boxKeyHex, 32)
+	if err != nil {
+		return fmt.Errorf("box-key: %w", err)
+	}
+	spec := NodeSpec{
+		SignKey: signKey,
+		BoxKey:  boxKey,
+		Roles:   splitCommaFlags(rolesFlag),
+		Region:  *region,
+		Tags:    splitCommaFlags(tagsFlag),
+	}
+	if *idHex != "" {
+		spec.ID, err = decodeHexRange(*idHex, 1, 32)
+		if err != nil {
+			return fmt.Errorf("id: %w", err)
+		}
+	}
+	if *overlayStr != "" {
+		ip, err := netip.ParseAddr(*overlayStr)
+		if err != nil {
+			return fmt.Errorf("overlay: %w", err)
+		}
+		spec.Overlay = ip.AsSlice()
+	}
+	for _, rawEP := range endpointsFlag {
+		ep, err := parseEndpointFlag(rawEP)
+		if err != nil {
+			return err
+		}
+		spec.Endpoints = append(spec.Endpoints, ep)
+	}
+	if *realityKeyHex != "" {
+		rk, err := decodeHexLen(*realityKeyHex, 32)
+		if err != nil {
+			return fmt.Errorf("reality-key: %w", err)
+		}
+		rp := &RealityPubSpec{PublicKey: rk}
+		for _, s := range shortIDsFlag {
+			b, err := decodeHexRange(s, 1, 8)
+			if err != nil {
+				return fmt.Errorf("reality-short-id %q: %w", s, err)
+			}
+			rp.ShortIDs = append(rp.ShortIDs, b)
+		}
+		spec.Reality = rp
+	}
+	if *hy2CertHex != "" {
+		cert, err := decodeHexLen(*hy2CertHex, 32)
+		if err != nil {
+			return fmt.Errorf("hy2-cert-sha256: %w", err)
+		}
+		hp := &Hysteria2PubSpec{CertSHA256: cert}
+		if *hy2PubHex != "" {
+			hp.PublicKey, err = decodeHexRange(*hy2PubHex, 1, 256)
+			if err != nil {
+				return fmt.Errorf("hy2-pubkey: %w", err)
+			}
+		}
+		spec.Hysteria2 = hp
+	}
+	if *awgKeyHex != "" {
+		ak, err := decodeHexLen(*awgKeyHex, 32)
+		if err != nil {
+			return fmt.Errorf("awg-key: %w", err)
+		}
+		ap := &AWGPubSpec{
+			PublicKey: ak,
+			IPv4Pool:  *awgPool4,
+			IPv6Pool:  *awgPool6,
+		}
+		if len(awgObfsFlag) > 0 {
+			ap.Obfs = map[string]any{}
+			for _, kv := range awgObfsFlag {
+				k, v, err := parseParamKV(kv)
+				if err != nil {
+					return fmt.Errorf("awg-obfs: %w", err)
+				}
+				ap.Obfs[k] = v
+			}
+		}
+		spec.AWG = ap
+	}
+
+	deps, err := parseDeps(depsFlag)
+	if err != nil {
+		return err
+	}
+	nodeID, body, err := BuildNodePutBody(spec)
+	if err != nil {
+		return err
+	}
+	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+		"entity":  "node",
+		"node_id": hex.EncodeToString(nodeID),
+	})
+}
+
+func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
+	if len(args) == 0 || args[0] != "add" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl user add --name <display-name> [--id <32-hex>] [--status active|suspended]")
+			return nil
+		}
+		return &exitCodeError{code: 2, msg: "usage: meshctl user add [flags]"}
+	}
+	fs := flag.NewFlagSet("meshctl user add", flag.ContinueOnError)
+	g.register(fs)
+	idHex := fs.String("id", "", "optional user_id hex (16 random bytes generated if omitted)")
+	name := fs.String("name", "", "display name")
+	statusStr := fs.String("status", "active", "user status: active or suspended")
+	credGen := fs.Uint64("cred-gen", 0, "credential generation c")
+	credGrace := fs.Uint64("cred-grace", 0, "credential grace window in seconds")
+	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
+		return err
+	}
+	if *name == "" {
+		return errors.New("user display name (--name) is required")
+	}
+
+	var userID []byte
+	var err error
+	if *idHex != "" {
+		userID, err = decodeHexRange(*idHex, 1, 32)
+		if err != nil {
+			return fmt.Errorf("id: %w", err)
+		}
+	} else {
+		userID = make([]byte, 16)
+		if _, err := io.ReadFull(a.Rand, userID); err != nil {
+			return fmt.Errorf("generate user_id: %w", err)
+		}
+	}
+	var status uint64
+	switch strings.ToLower(*statusStr) {
+	case "active", "1":
+		status = UserStatusActive
+	case "suspended", "2":
+		status = UserStatusSuspended
+	default:
+		return fmt.Errorf("invalid status %q (expected active or suspended)", *statusStr)
+	}
+
+	body, err := BuildUserPutBody(userID, *name, status, *credGen, *credGrace)
+	if err != nil {
+		return err
+	}
+	return a.signAndSubmit(ctx, g, body, nil, map[string]any{
+		"entity":  "user",
+		"user_id": hex.EncodeToString(userID),
+		"name":    *name,
+	})
+}
+
+func (a *App) cmdDevice(ctx context.Context, g *globalOpts, args []string) error {
+	if len(args) == 0 {
+		return &exitCodeError{code: 2, msg: "usage: meshctl device <add|revoke> [flags]"}
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "add":
+		return a.cmdDeviceAdd(ctx, g, rest)
+	case "revoke":
+		return a.cmdDeviceRevoke(ctx, g, rest)
+	case "-h", "--help", "help":
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl device <add|revoke> [flags]")
+		return nil
+	default:
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown device subcommand %q", sub)}
+	}
+}
+
+func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl device add", flag.ContinueOnError)
+	g.register(fs)
+	idHex := fs.String("id", "", "optional device_id hex (16 random bytes generated if omitted)")
+	userHex := fs.String("user", "", "user_id hex (required)")
+	boxKeyHex := fs.String("box-key", "", "device X25519 box_key (64 hex chars; omitted with --manual)")
+	kindStr := fs.String("kind", "linux", "device kind: android, windows, linux, openwrt")
+	label := fs.String("label", "", "device label")
+	slotFlag := fs.String("slot", "", "explicit device slot index d (auto-allocated if omitted)")
+	slotGen := fs.Uint64("slot-gen", 0, "per-slot generation c_d")
+	slotGrace := fs.Uint64("slot-grace", 0, "per-slot grace window in seconds")
+	manual := fs.Bool("manual", false, "manual third-party/router slot without box_key")
+	var depsFlag stringSliceFlag
+	fs.Var(&depsFlag, "dep", "causal dependency op_hash hex (repeatable)")
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+
+	userID, err := decodeHexRange(*userHex, 1, 32)
+	if err != nil {
+		return fmt.Errorf("user: %w", err)
+	}
+	var deviceID []byte
+	if *idHex != "" {
+		deviceID, err = decodeHexRange(*idHex, 1, 32)
+		if err != nil {
+			return fmt.Errorf("id: %w", err)
+		}
+	} else {
+		deviceID = make([]byte, 16)
+		if _, err := io.ReadFull(a.Rand, deviceID); err != nil {
+			return fmt.Errorf("generate device_id: %w", err)
+		}
+	}
+	var boxKey []byte
+	if *boxKeyHex != "" {
+		boxKey, err = decodeHexLen(*boxKeyHex, 32)
+		if err != nil {
+			return fmt.Errorf("box-key: %w", err)
+		}
+	}
+	kind, err := parseDeviceKind(*kindStr)
+	if err != nil {
+		return err
+	}
+
+	var slot uint64
+	if *slotFlag != "" {
+		slot, err = strconv.ParseUint(*slotFlag, 10, 64)
+		if err != nil {
+			return fmt.Errorf("slot: %w", err)
+		}
+	} else {
+		dir, err := g.resolvedStateDir()
+		if err != nil {
+			return err
+		}
+		w, err := OpenWorkspace(dir, a.Now, a.Rand)
+		if err != nil {
+			return err
+		}
+		_, _, st, err := w.EvalState()
+		if err != nil {
+			return err
+		}
+		slot = NextUserDeviceSlot(st, userID)
+	}
+
+	deps, err := parseDeps(depsFlag)
+	if err != nil {
+		return err
+	}
+	body, err := BuildDevicePutBody(DeviceSpec{
+		ID:        deviceID,
+		UserID:    userID,
+		BoxKey:    boxKey,
+		Kind:      kind,
+		Label:     *label,
+		Slot:      slot,
+		SlotGen:   *slotGen,
+		Manual:    *manual,
+		SlotGrace: *slotGrace,
+	})
+	if err != nil {
+		return err
+	}
+	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+		"entity":    "device",
+		"device_id": hex.EncodeToString(deviceID),
+		"user_id":   hex.EncodeToString(userID),
+		"slot":      slot,
+	})
+}
+
+func (a *App) cmdDeviceRevoke(ctx context.Context, g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl device revoke", flag.ContinueOnError)
+	g.register(fs)
+	idHex := fs.String("id", "", "device_id hex to revoke")
+	var depsFlag stringSliceFlag
+	fs.Var(&depsFlag, "dep", "causal dependency op_hash hex (repeatable)")
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+	if *idHex == "" && fs.NArg() > 0 {
+		*idHex = fs.Arg(0)
+	}
+	deviceID, err := decodeHexRange(*idHex, 1, 32)
+	if err != nil {
+		return fmt.Errorf("id: %w", err)
+	}
+	deps, err := parseDeps(depsFlag)
+	if err != nil {
+		return err
+	}
+	body, err := BuildDeviceRevokeBody(deviceID)
+	if err != nil {
+		return err
+	}
+	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+		"entity":    "device",
+		"action":    "revoke",
+		"device_id": hex.EncodeToString(deviceID),
+	})
+}
+
+func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error {
+	if len(args) == 0 || args[0] != "export" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl bundle export --audience <device|node> --id <hex> [--bucket default] [--ttl 24h] [--out <file>]")
+			return nil
+		}
+		return &exitCodeError{code: 2, msg: "usage: meshctl bundle export [flags]"}
+	}
+	fs := flag.NewFlagSet("meshctl bundle export", flag.ContinueOnError)
+	g.register(fs)
+	audStr := fs.String("audience", "device", "target audience: device or node")
+	idHex := fs.String("id", "", "device_id or node_id hex")
+	bucketStr := fs.String("bucket", "default", "device entry bucket")
+	ttl := fs.Duration("ttl", 24*time.Hour, "bundle NotAfter validity window")
+	outPath := fs.String("out", "", "output file path (default stdout)")
+	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
+		return err
+	}
+
+	var audKind uint8
+	switch strings.ToLower(*audStr) {
+	case "device":
+		audKind = bundle.AudienceDevice
+	case "node":
+		audKind = bundle.AudienceNode
+	default:
+		return fmt.Errorf("invalid audience %q (expected device or node)", *audStr)
+	}
+	audID, err := decodeHexRange(*idHex, 1, 64)
+	if err != nil {
+		return fmt.Errorf("id: %w", err)
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	ch, set, st, err := w.EvalState()
+	if err != nil {
+		return err
+	}
+	netID, err := w.NetworkID()
+	if err != nil {
+		return err
+	}
+	head, ok := ch.Head()
+	if !ok {
+		return errors.New("chain has no head")
+	}
+	aums, _, err := w.ChainPath(head)
+	if err != nil {
+		return err
+	}
+	adminRec, err := w.ResolveAdminKey(g.adminKey, pass, a.Stderr)
+	if err != nil {
+		return err
+	}
+	signerPriv, err := adminRec.PrivateKey()
+	if err != nil {
+		return err
+	}
+
+	audKey := fmt.Sprintf("%d:%s", audKind, hex.EncodeToString(audID))
+	nextSeq := w.Config.BundleSeq[audKey] + 1
+	nowMs := a.Now()
+	created := hlc.New(nowMs, 0).Uint64()
+	notAfter := hlc.New(nowMs+ttl.Milliseconds(), 0).Uint64()
+
+	var masterKey []byte
+	if owner, oErr := LoadOwnerSecrets(dir, pass, a.Stderr); oErr == nil {
+		masterKey = owner.MasterSecret
+		defer zeroBytes(masterKey)
+	}
+
+	raw, err := a.Exporter.ExportBundle(ctx, BundleExportRequest{
+		NetworkID:   netID,
+		Audience:    bundle.Audience{Kind: audKind, ID: audID},
+		ChainAUMs:   aums,
+		ChainHead:   head,
+		OpSet:       set,
+		State:       st,
+		MasterKey:   masterKey,
+		Signer:      signerPriv,
+		Seq:         nextSeq,
+		CreatedHLC:  created,
+		NotAfterHLC: notAfter,
+		Bucket:      []byte(*bucketStr),
+	})
+	if err != nil {
+		return err
+	}
+	w.Config.BundleSeq[audKey] = nextSeq
+	if err := w.SaveConfig(); err != nil {
+		return err
+	}
+	if *outPath != "" {
+		return writeFile0600(*outPath, raw)
+	}
+	_, err = a.Stdout.Write(raw)
+	return err
+}
+
+func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
+	if len(args) == 0 || args[0] != "export" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sub export --user <32-hex> [--device <hex>] [--format links|xray|singbox|clash|awg] [--out <file>]")
+			return nil
+		}
+		return &exitCodeError{code: 2, msg: "usage: meshctl sub export [flags]"}
+	}
+	fs := flag.NewFlagSet("meshctl sub export", flag.ContinueOnError)
+	g.register(fs)
+	userHex := fs.String("user", "", "user_id (32 hex chars / 16 bytes)")
+	deviceHex := fs.String("device", "", "optional device_id hex (1..32 bytes)")
+	format := fs.String("format", "links", "subscription format: links, xray, singbox, clash, awg")
+	outPath := fs.String("out", "", "output file path (default stdout)")
+	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
+		return err
+	}
+
+	userID, err := decodeHexLen(*userHex, 16)
+	if err != nil {
+		return fmt.Errorf("user: %w", err)
+	}
+	var deviceID []byte
+	if *deviceHex != "" {
+		deviceID, err = decodeHexRange(*deviceHex, 1, 32)
+		if err != nil {
+			return fmt.Errorf("device: %w", err)
+		}
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	_, _, st, err := w.EvalState()
+	if err != nil {
+		return err
+	}
+	netID, err := w.NetworkID()
+	if err != nil {
+		return err
+	}
+	var masterKey []byte
+	if owner, oErr := LoadOwnerSecrets(dir, pass, a.Stderr); oErr == nil {
+		masterKey = owner.MasterSecret
+		defer zeroBytes(masterKey)
+	}
+
+	nowSec := uint64(0)
+	if now := a.Now(); now > 0 {
+		nowSec = uint64(now / 1000)
+	}
+	raw, err := a.Exporter.ExportSubscription(ctx, SubExportRequest{
+		NetworkID:  netID,
+		UserID:     userID,
+		DeviceID:   deviceID,
+		Format:     *format,
+		State:      st,
+		MasterKey:  masterKey,
+		NowUnixSec: nowSec,
+	})
+	if err != nil {
+		return err
+	}
+	if *outPath != "" {
+		return writeFile0600(*outPath, raw)
+	}
+	_, err = a.Stdout.Write(raw)
+	return err
+}
+
+func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl status", flag.ContinueOnError)
+	g.register(fs)
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	netID, err := w.NetworkID()
+	if err != nil {
+		return err
+	}
+	head, _ := w.Store.ChainHead()
+	opsDig, _ := w.Store.OpsDigest()
+	opCount := w.Store.OpCount()
+
+	auths, err := g.resolvedAuthorities(w.Config)
+	if err != nil {
+		return err
+	}
+
+	var statuses []AuthorityStatus
+	allHealthy := true
+	diverged := false
+	if !g.offline && len(auths) > 0 {
+		var clientKey *crypto.PrivateKey
+		if rec, rErr := w.ResolveAdminKey(g.adminKey, pass, a.Stderr); rErr == nil {
+			if pk, pErr := rec.PrivateKey(); pErr == nil {
+				clientKey = &pk
+			}
+		}
+		client, err := NewAuthorityClient(ClientConfig{
+			ClientKey:          clientKey,
+			KnownAuthorityKeys: w.KnownAuthoritySignKeys(),
+			RootCAs:            a.RootCAs,
+		})
+		if err != nil {
+			return err
+		}
+		statuses = client.QueryHealthAll(ctx, auths, a.Now())
+		var firstHead, firstOps string
+		for _, st := range statuses {
+			if !st.OK || st.Error != "" {
+				allHealthy = false
+				continue
+			}
+			if firstHead == "" && st.ChainHead != "" {
+				firstHead = st.ChainHead
+				firstOps = st.OpsDigest
+			} else if st.ChainHead != firstHead || st.OpsDigest != firstOps {
+				diverged = true
+			}
+		}
+	}
+
+	summary := map[string]any{
+		"network_id":   hex.EncodeToString(netID[:]),
+		"network_name": w.Config.NetworkName,
+		"local_head":   hex.EncodeToString(head[:]),
+		"local_ops":    hex.EncodeToString(opsDig[:]),
+		"op_count":     opCount,
+		"active_admin": w.Config.ActiveAdmin,
+		"authorities":  statuses,
+		"diverged":     diverged,
+	}
+	if g.jsonOut {
+		if err := a.writeJSON(summary); err != nil {
+			return err
+		}
+	} else {
+		_, _ = fmt.Fprintf(a.Stdout, "Network: %s (%x)\n", w.Config.NetworkName, netID)
+		_, _ = fmt.Fprintf(a.Stdout, "Local:   chain_head=%x ops_digest=%x ops=%d\n", head, opsDig, opCount)
+		if len(statuses) > 0 {
+			_, _ = fmt.Fprintln(a.Stdout, "Authorities:")
+			for _, st := range statuses {
+				if !st.OK || st.Error != "" {
+					_, _ = fmt.Fprintf(a.Stdout, "  %s  status=ERROR err=%s\n", st.URL, st.Error)
+					continue
+				}
+				_, _ = fmt.Fprintf(a.Stdout, "  %s  status=OK authority_id=%s chain_head=%s ops_digest=%s skew=%dms proto=%d..%d\n",
+					st.URL, st.AuthorityID, st.ChainHead, st.OpsDigest, st.SkewMs, st.ProtoMin, st.ProtoMax)
+			}
+			if diverged {
+				_, _ = fmt.Fprintln(a.Stderr, "WARNING: live authorities report differing chain_head or ops_digest")
+			}
+		}
+	}
+	if !allHealthy {
+		return &exitCodeError{code: 1, msg: "one or more authorities are unreachable or unhealthy"}
+	}
+	return nil
+}
+
+func (a *App) signAndSubmit(ctx context.Context, g *globalOpts, body oplog.OpBody, deps [][]byte, details map[string]any) error {
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	adminRec, err := w.ResolveAdminKey(g.adminKey, pass, a.Stderr)
+	if err != nil {
+		return err
+	}
+	adminPriv, err := adminRec.PrivateKey()
+	if err != nil {
+		return err
+	}
+	pub := adminPriv.Public()
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+
+	netID, err := w.NetworkID()
+	if err != nil {
+		return err
+	}
+	ch, err := w.Chain()
+	if err != nil {
+		return err
+	}
+	head, ok := ch.Head()
+	if !ok {
+		return errors.New("local chain has no Genesis")
+	}
+	set, err := w.OpSet()
+	if err != nil {
+		return err
+	}
+
+	auths, err := g.resolvedAuthorities(w.Config)
+	if err != nil {
+		return err
+	}
+
+	var client *AuthorityClient
+	forceNewInc := g.offline
+	inc, seq, prev, err := w.NextAuthorSeq(kid, forceNewInc)
+	if err != nil {
+		return err
+	}
+
+	if !g.offline && len(auths) > 0 {
+		client, err = NewAuthorityClient(ClientConfig{
+			ClientKey:          &adminPriv,
+			KnownAuthorityKeys: w.KnownAuthoritySignKeys(),
+			RootCAs:            a.RootCAs,
+		})
+		if err != nil {
+			return err
+		}
+		ahead, err := client.PreflightAuthor(ctx, auths, netID, kid, inc, seq-1, a.Now())
+		if err != nil {
+			return err
+		}
+		if ahead {
+			inc, seq, prev, err = w.NextAuthorSeq(kid, true)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	ts := w.HLC.Now()
+	_, rawOp, opHash, err := SignAndValidateOp(ch, set, netID, adminRec, inc, seq, prev, head, ts, body, deps)
+	if err != nil {
+		return err
+	}
+
+	var outcome *SubmitOutcome
+	if client != nil && !g.offline && len(auths) > 0 {
+		outcome, err = client.SubmitWithFailover(ctx, w, auths, netID, head, rawOp)
+		if err != nil {
+			return err
+		}
+	}
+
+	if _, _, err := w.Store.PutOp(rawOp); err != nil {
+		return fmt.Errorf("persist op: %w", err)
+	}
+	if err := w.RecordAuthorOp(kid, inc, seq, opHash, ts.Uint64()); err != nil {
+		return fmt.Errorf("persist author state: %w", err)
+	}
+
+	out := map[string]any{
+		"op_hash":     hex.EncodeToString(opHash[:]),
+		"seq":         seq,
+		"incarnation": inc,
+	}
+	for k, v := range details {
+		out[k] = v
+	}
+	if outcome != nil {
+		out["authority"] = outcome.AuthorityURL
+		out["status"] = submitStatusLabel(outcome.Response.Status)
+		if outcome.Response.Reason != "" {
+			out["reason"] = outcome.Response.Reason
+		}
+	} else {
+		out["status"] = "local_only"
+	}
+
+	if g.jsonOut {
+		return a.writeJSON(out)
+	}
+	if outcome != nil {
+		msg := fmt.Sprintf("op %x: %s via %s", opHash, submitStatusLabel(outcome.Response.Status), outcome.AuthorityURL)
+		if outcome.Response.Reason != "" {
+			msg += fmt.Sprintf(" (%s)", outcome.Response.Reason)
+		}
+		_, _ = fmt.Fprintln(a.Stdout, msg)
+	} else {
+		_, _ = fmt.Fprintf(a.Stdout, "op %x: stored locally (offline)\n", opHash)
+	}
+	return nil
+}
+
+func submitStatusLabel(s uint8) string {
+	switch s {
+	case sync.SubmitAccepted:
+		return "accepted"
+	case sync.SubmitDuplicate:
+		return "duplicate"
+	case sync.SubmitRejected:
+		return "rejected"
+	case sync.SubmitStored:
+		return "stored (not applied)"
+	default:
+		return fmt.Sprintf("status(%d)", s)
+	}
+}
+
+func decodeHexLen(s string, exact int) ([]byte, error) {
+	if s == "" {
+		return nil, errors.New("empty hex string")
+	}
+	b, err := hex.DecodeString(strings.TrimSpace(s))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) != exact {
+		return nil, fmt.Errorf("expected %d bytes (%d hex chars), got %d bytes", exact, exact*2, len(b))
+	}
+	return b, nil
+}
+
+func decodeHexRange(s string, minLen, maxLen int) ([]byte, error) {
+	if s == "" {
+		return nil, errors.New("empty hex string")
+	}
+	b, err := hex.DecodeString(strings.TrimSpace(s))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) < minLen || len(b) > maxLen {
+		return nil, fmt.Errorf("expected %d..%d bytes, got %d bytes", minLen, maxLen, len(b))
+	}
+	return b, nil
+}
+
+func splitCommaFlags(flags []string) []string {
+	var out []string
+	for _, f := range flags {
+		for _, p := range strings.Split(f, ",") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func parseParamKV(kv string) (string, any, error) {
+	parts := strings.SplitN(kv, "=", 2)
+	if len(parts) != 2 || parts[0] == "" {
+		return "", nil, fmt.Errorf("invalid param %q: expected key=value", kv)
+	}
+	k, v := parts[0], parts[1]
+	if strings.HasPrefix(v, "str:") {
+		return k, strings.TrimPrefix(v, "str:"), nil
+	}
+	if strings.HasPrefix(v, "hex:") {
+		b, err := hex.DecodeString(strings.TrimPrefix(v, "hex:"))
+		if err != nil {
+			return "", nil, fmt.Errorf("param %q invalid hex: %w", k, err)
+		}
+		return k, b, nil
+	}
+	if v == "true" {
+		return k, true, nil
+	}
+	if v == "false" {
+		return k, false, nil
+	}
+	if u, err := strconv.ParseUint(v, 10, 64); err == nil {
+		return k, u, nil
+	}
+	return k, v, nil
+}
+
+func parseParamsJSON(raw string) (map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, fmt.Errorf("params-json: %w", err)
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		switch x := v.(type) {
+		case string:
+			if strings.HasPrefix(x, "hex:") {
+				b, err := hex.DecodeString(strings.TrimPrefix(x, "hex:"))
+				if err != nil {
+					return nil, fmt.Errorf("params-json %q hex: %w", k, err)
+				}
+				out[k] = b
+			} else {
+				out[k] = x
+			}
+		case bool:
+			out[k] = x
+		case json.Number:
+			u, err := strconv.ParseUint(x.String(), 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("params-json %q: numbers must be unsigned integers: %w", k, err)
+			}
+			out[k] = u
+		default:
+			return nil, fmt.Errorf("params-json %q: unsupported type %T", k, v)
+		}
+	}
+	return out, nil
+}
+
+func parseEndpointFlag(raw string) (EndpointSpec, error) {
+	ep := EndpointSpec{Bucket: []byte("default")}
+	var addrStr string
+	for _, part := range strings.Split(raw, ",") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			return EndpointSpec{}, fmt.Errorf("invalid endpoint segment %q (expected key=value,...)", part)
+		}
+		k, v := strings.ToLower(strings.TrimSpace(kv[0])), strings.TrimSpace(kv[1])
+		switch k {
+		case "ref":
+			ep.Ref = []byte(v)
+		case "addr", "address", "ip":
+			addrStr = v
+		case "port":
+			p, err := strconv.ParseUint(v, 10, 16)
+			if err != nil || p == 0 {
+				return EndpointSpec{}, fmt.Errorf("invalid endpoint port %q", v)
+			}
+			ep.Port = uint16(p)
+		case "profile":
+			ep.Profile = []byte(v)
+		case "bucket":
+			if v == "" || v == "-" {
+				ep.Bucket = nil
+			} else {
+				ep.Bucket = []byte(v)
+			}
+		default:
+			return EndpointSpec{}, fmt.Errorf("unknown endpoint field %q", k)
+		}
+	}
+	if len(ep.Ref) == 0 || addrStr == "" || ep.Port == 0 || len(ep.Profile) == 0 {
+		return EndpointSpec{}, fmt.Errorf("endpoint %q must specify ref, addr, port, and profile", raw)
+	}
+	ip, err := netip.ParseAddr(addrStr)
+	if err != nil {
+		return EndpointSpec{}, fmt.Errorf("endpoint %q invalid addr %q: %w", raw, addrStr, err)
+	}
+	ep.Address = ip.AsSlice()
+	return ep, nil
+}
+
+func parseDeviceKind(s string) (uint64, error) {
+	switch strings.ToLower(s) {
+	case "android", "1":
+		return DeviceKindAndroid, nil
+	case "windows", "2":
+		return DeviceKindWindows, nil
+	case "linux", "3":
+		return DeviceKindLinux, nil
+	case "openwrt", "4":
+		return DeviceKindOpenWrt, nil
+	default:
+		return 0, fmt.Errorf("invalid device kind %q (expected android, windows, linux, or openwrt)", s)
+	}
+}
+
+func parseDeps(flags []string) ([][]byte, error) {
+	if len(flags) == 0 {
+		return nil, nil
+	}
+	out := make([][]byte, 0, len(flags))
+	for _, f := range flags {
+		b, err := decodeHexLen(f, 32)
+		if err != nil {
+			return nil, fmt.Errorf("dep %q: %w", f, err)
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}

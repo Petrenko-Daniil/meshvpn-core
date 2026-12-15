@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "device_id": "ZGV2LUE=",
+  "bucket": "ZGVmYXVsdA==",
+  "entries": [
+    {
+      "ref": "ZS1hd2c=",
+      "node": "D4GmLapRiWskAcZWVWHPTkNa/cWqWocHIrYDt1JciUk=",
+      "bucket": "ZGVmYXVsdA==",
+      "address": "wAACCg==",
+      "port": 51820,
+      "transport": {
+        "protocol": "awg",
+        "params": {
+          "h1": {},
+          "h2": {},
+          "h3": {},
+          "h4": {},
+          "jc": {},
+          "jmax": {},
+          "jmin": {},
+          "mtu": {},
+          "pbk": {},
+          "s1": {},
+          "s2": {}
+        }
+      },
+      "not_after": 0
+    },
+    {
+      "ref": "ZS1oeTI=",
+      "node": "D4GmLapRiWskAcZWVWHPTkNa/cWqWocHIrYDt1JciUk=",
+      "bucket": "ZGVmYXVsdA==",
+      "address": "wAACCg==",
+      "port": 443,
+      "transport": {
+        "protocol": "hysteria2",
+        "params": {
+          "pin": {},
+          "sni": {},
+          "spki": {}
+        }
+      },
+      "not_after": 0
+    },
+    {
+      "ref": "ZS12aXNpb24=",
+      "node": "D4GmLapRiWskAcZWVWHPTkNa/cWqWocHIrYDt1JciUk=",
+      "bucket": "ZGVmYXVsdA==",
+      "address": "wAACCg==",
+      "port": 443,
+      "transport": {
+        "protocol": "vless",
+        "params": {
+          "flow": {},
+          "pbk": {},
+          "security": {},
+          "sid": {},
+          "sni": {}
+        }
+      },
+      "not_after": 0
+    },
+    {
+      "ref": "ZS14aHR0cA==",
+      "node": "D4GmLapRiWskAcZWVWHPTkNa/cWqWocHIrYDt1JciUk=",
+      "bucket": "ZGVmYXVsdA==",
+      "address": "wAACCg==",
+      "port": 2053,
+      "transport": {
+        "protocol": "vless",
+        "params": {
+          "mode": {},
+          "network": {},
+          "path": {},
+          "pbk": {},
+          "security": {},
+          "sid": {},
+          "sni": {}
+        }
+      },
+      "not_after": 0
+    }
+  ],
+  "nodes": [
+    {
+      "ref": "D4GmLapRiWskAcZWVWHPTkNa/cWqWocHIrYDt1JciUk=",
+      "overlay": "ZEAAAQ==",
+      "inbounds": null,
+      "region": "EU",
+      "caps": 1,
+      "tags": [
+        "fast"
+      ]
+    },
+    {
+      "ref": "SuRP4+ggJvQ2G0k8Ij7Jk7YQRSRTbCB6tJD04utPx6U=",
+      "overlay": "ZEAAAg==",
+      "inbounds": null,
+      "region": "NL",
+      "caps": 4,
+      "tags": null
+    }
+  ],
+  "paths": [
+    {
+      "id": "cGF0aC1leA==",
+      "entry": "D4GmLapRiWskAcZWVWHPTkNa/cWqWocHIrYDt1JciUk=",
+      "exit": "SuRP4+ggJvQ2G0k8Ij7Jk7YQRSRTbCB6tJD04utPx6U=",
+      "hops": [
+        "SuRP4+ggJvQ2G0k8Ij7Jk7YQRSRTbCB6tJD04utPx6U="
+      ],
+      "token": null,
+      "estimate": null,
+      "not_after": 0
+    }
+  ],
+  "edges": null,
+  "exit_classes": [
+    {
+      "name": "generic",
+      "exits": [
+        "SuRP4+ggJvQ2G0k8Ij7Jk7YQRSRTbCB6tJD04utPx6U="
+      ]
+    }
+  ],
+  "tactics": {
+    "soft_expiry_ms": 259200000,
+    "probe": {
+      "handshakes_per_hour": 30,
+      "bytes_per_hour": 1048576,
+      "parallel_tls_per_sni": 1,
+      "stagger_ms": 250,
+      "new_tls_interval_ms": 60000
+    },
+    "switching": {
+      "upgrade_gain_ppm": 150000,
+      "upgrade_hold_ms": 300000,
+      "min_path_life_ms": 600000,
+      "freeze_ms": 10000,
+      "max_hops": 3
+    },
+    "classes": null,
+    "warm_standby": false,
+    "first_hop": null,
+    "nesting": null
+  },
+  "probe_sink": {
+    "address": null,
+    "port": 8080,
+    "paths": null
+  }
+}

@@ -1,0 +1,374 @@
+package compile
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"maps"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/creds"
+	"meshvpn.local/core/node"
+	"meshvpn.local/core/oplog"
+	"pgregory.net/rapid"
+)
+
+var update = flag.Bool("update", false, "rewrite testdata golden files")
+
+func tagOf(ref string) string { return InboundTag([]byte(ref)) }
+
+func keyOf(f *fixture, t testing.TB, nodeID, user []byte, d uint64) string {
+	var u [16]byte
+	copy(u[:], f.uid(t, nodeID, user))
+	return node.FormatUserKey(u, d)
+}
+
+func credCount(d node.DesiredNode, tag, key string) int {
+	in := inbound(d, tag)
+	if in == nil {
+		return -1
+	}
+	for _, u := range in.Users {
+		if u.Key == key {
+			return len(u.Creds)
+		}
+	}
+	return 0
+}
+
+func TestFixtureWindows(t *testing.T) {
+	f := newFixture(t)
+	st := f.state(t, f.ops)
+	out := compileAll(t, f, st, tNow)
+	e, x := out.desired[string(nodeE)], out.desired[string(nodeX)]
+	for _, d := range []node.DesiredNode{e, x} {
+		if err := d.Validate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+	}
+	var tags []string
+	for _, in := range e.Inbounds {
+		tags = append(tags, in.Tag)
+	}
+	want := []string{tagOf("e-awg"), tagOf("e-hy2"), tagOf("e-vision"), tagOf("e-xhttp")}
+	if !slices.Equal(tags, want) {
+		t.Fatalf("entry inbounds %v, want %v (trojan skipped)", tags, want)
+	}
+	u1d0, u1d1, u1d2 := keyOf(f, t, nodeE, userU1, 0), keyOf(f, t, nodeE, userU1, 1), keyOf(f, t, nodeE, userU1, 2)
+	u2d0, u3d0, u4d0 := keyOf(f, t, nodeE, userU2, 0), keyOf(f, t, nodeE, userU3, 0), keyOf(f, t, nodeE, userU4, 0)
+	cases := []struct {
+		tag, key   string
+		now, later int
+	}{
+		{"e-vision", u1d0, 1, 1},
+		{"e-vision", u1d1, 2, 1}, // c_d grace
+		{"e-vision", u2d0, 2, 1}, // c grace
+		{"e-hy2", u2d0, 2, 1},
+		{"e-xhttp", u1d1, 2, 1},
+		{"e-awg", u1d0, 1, 1},
+		{"e-awg", u1d1, 2, 1}, // a second AWG peer only from c_d grace
+		{"e-awg", u2d0, 1, 1}, // c grace never applies to AWG
+		{"e-awg", u4d0, 0, 0}, // lease lost an address conflict
+		{"e-vision", u4d0, 1, 1},
+		{"e-vision", u1d2, 0, 0},
+		{"e-vision", u3d0, 0, 0},
+	}
+	later := compileAll(t, f, st, tLater).desired[string(nodeE)]
+	for _, c := range cases {
+		if got := credCount(e, tagOf(c.tag), c.key); got != c.now {
+			t.Errorf("%s %s at now: %d creds, want %d", c.tag, c.key, got, c.now)
+		}
+		if got := credCount(later, tagOf(c.tag), c.key); got != c.later {
+			t.Errorf("%s %s after grace: %d creds, want %d", c.tag, c.key, got, c.later)
+		}
+	}
+	if e.Overlay == nil || x.Overlay == nil || !x.Overlay.Gateway || len(e.Outbounds) != 1 ||
+		e.Inbounds[0].Outbound != e.Outbounds[0].Tag {
+		t.Fatalf("entry→exit overlay not compiled")
+	}
+	if !x.ProbeSink.Enabled || e.ProbeSink.Enabled {
+		t.Fatalf("probe sink must be enabled only on the exit")
+	}
+}
+
+// TestClientCredsAcceptedByNode: every credential issued to a device is in
+// the installed set of its slot on the entry node.
+func TestClientCredsAcceptedByNode(t *testing.T) {
+	f := newFixture(t)
+	st := f.state(t, f.ops)
+	for _, now := range []int64{tNow, tLater} {
+		out := compileAll(t, f, st, now)
+		e := out.desired[string(nodeE)]
+		n := 0
+		for dev, dc := range out.creds {
+			for _, c := range dc.Creds {
+				in := inbound(e, InboundTag(c.Target))
+				if in == nil {
+					t.Fatalf("%s: target %x has no inbound", dev, c.Target)
+				}
+				ui := slices.IndexFunc(in.Users, func(u node.User) bool { return u.Key == c.User })
+				if ui < 0 {
+					t.Fatalf("%s: user %s not on %s", dev, c.User, in.Tag)
+				}
+				if !slices.ContainsFunc(in.Users[ui].Creds, func(nc node.Credential) bool { return credMatches(in.Transport, nc, c) }) {
+					t.Fatalf("%s: credential for %s not accepted on %s", dev, c.User, in.Tag)
+				}
+				n++
+			}
+		}
+		if n < 8 {
+			t.Fatalf("only %d credentials checked", n)
+		}
+	}
+}
+
+func credMatches(kind node.TransportKind, nc node.Credential, c bundle.NodeCred) bool {
+	switch kind {
+	case node.RealityVision, node.XHTTP:
+		return strings.ReplaceAll(nc.UUID, "-", "") == hex.EncodeToString(c.Secret)
+	case node.Hysteria2:
+		return nc.Password == string(c.Secret)
+	default:
+		priv := make([]byte, 32)
+		copy(priv, c.Secret)
+		pub := mustPub(priv)
+		return nc.AWGPublicKey == pub && nc.AllowedAddrs[0].Addr().AsSlice() != nil &&
+			bytes.Equal(nc.AllowedAddrs[0].Addr().AsSlice(), c.Addr4)
+	}
+}
+
+func mustPub(priv []byte) string {
+	_, pub := creds.AWGKeyPair(priv)
+	return base64.StdEncoding.EncodeToString(pub)
+}
+
+func TestRevokedSlotDisappears(t *testing.T) {
+	f := newFixture(t)
+	before := compileAll(t, f, f.state(t, f.ops), tNow)
+	f.op(t, oplog.EntityDevice, devA, oplog.ActionRevoke, tChange+1, nil)
+	st := f.state(t, f.ops)
+	for _, n := range [][]byte{nodeE, nodeX} {
+		key := keyOf(f, t, n, userU1, 0)
+		ns := must(NodeSlots(st, f.sec, n, tNow))
+		d := must(DesiredNode(NodeInput{State: st, NodeID: n, Slots: ns, NodeKeys: f.keys[string(n)], Now: tNow,
+			Overlay: fixtureOverlay(), ProbeSink: fixtureSink}))
+		for _, in := range d.Inbounds {
+			if slices.ContainsFunc(in.Users, func(u node.User) bool { return u.Key == key }) {
+				t.Fatalf("revoked slot %s still on %s", key, in.Tag)
+			}
+			if !slices.ContainsFunc(inbound(before.desired[string(n)], in.Tag).Users, func(u node.User) bool { return u.Key == key }) {
+				t.Fatalf("slot %s was not on %s before the revoke", key, in.Tag)
+			}
+		}
+		for _, s := range ns.Slots {
+			if fmt.Sprintf("%x:%d", s.UID, s.Slot) == key {
+				t.Fatalf("revoked slot %s still in NodeSlots", key)
+			}
+		}
+	}
+	if _, _, err := DeviceBundle(st, f.sec, devA, fixtureView(), tNow); !errors.Is(err, ErrNoDevice) {
+		t.Fatalf("revoked device bundle: %v", err)
+	}
+}
+
+func TestSuspendedAndUnknownDevices(t *testing.T) {
+	f := newFixture(t)
+	st := f.state(t, f.ops)
+	for _, d := range [][]byte{devC, devE, []byte("nope")} {
+		if _, _, err := DeviceBundle(st, f.sec, d, fixtureView(), tNow); !errors.Is(err, ErrNoDevice) {
+			t.Fatalf("device %s: %v", d, err)
+		}
+	}
+}
+
+// --- golden files ---
+
+func golden(t *testing.T, name string, got []byte) {
+	t.Helper()
+	path := filepath.Join("testdata", name)
+	if *update {
+		if err := os.MkdirAll("testdata", 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, got, 0o644); err != nil { //nolint:gosec // test data
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path) //nolint:gosec // fixed test path
+	if err != nil {
+		t.Fatalf("%v (run go test -update)", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%s differs from golden file (run go test -update and review the diff)\n--- got ---\n%s", name, got)
+	}
+}
+
+// redactor replaces every derived credential with a numbered placeholder
+// so golden files hold no credential material; placeholders keep equality
+// visible (the same secret gets the same number everywhere).
+type redactor struct {
+	forms map[string]string // encoded secret -> placeholder
+	order []string
+}
+
+func newRedactor(out compiled) *redactor {
+	r := &redactor{forms: map[string]string{}}
+	var secrets []string
+	for _, d := range out.desired {
+		for _, in := range d.Inbounds {
+			for _, u := range in.Users {
+				for _, c := range u.Creds {
+					secrets = append(secrets, c.UUID, c.Password, c.AWGPublicKey, c.AWGPresharedKey)
+				}
+			}
+		}
+	}
+	for _, dc := range out.creds {
+		for _, c := range dc.Creds {
+			secrets = append(secrets, string(c.Secret), hex.EncodeToString(c.Secret),
+				base64.StdEncoding.EncodeToString(c.Secret), url.PathEscape(string(c.Secret)))
+			if len(c.Secret) == 16 {
+				secrets = append(secrets, must(uuidOf(c.Secret)))
+			}
+			if len(c.Secret) == 32 {
+				secrets = append(secrets, mustPub(c.Secret))
+			}
+		}
+	}
+	slices.Sort(secrets)
+	for _, s := range slices.Compact(secrets) {
+		if len(s) >= 16 {
+			r.forms[s] = fmt.Sprintf("<secret-%03d>", len(r.order))
+			r.order = append(r.order, s)
+		}
+	}
+	// Longest first so a form is never replaced inside a longer one.
+	slices.SortFunc(r.order, func(a, b string) int { return len(b) - len(a) })
+	return r
+}
+
+func (r *redactor) apply(b []byte) []byte {
+	s := string(b)
+	for _, sec := range r.order {
+		s = strings.ReplaceAll(s, sec, r.forms[sec])
+	}
+	return []byte(s)
+}
+
+// linkLines renders links one per line as "<scheme> <rest>": the "://" is
+// split so the repository's share-link secret rule does not fire on golden
+// files whose credentials are already placeholders.
+func linkLines(links []string) []byte {
+	var b strings.Builder
+	for _, l := range links {
+		scheme, rest, _ := strings.Cut(l, "://")
+		b.WriteString(scheme + " " + rest + "\n")
+	}
+	return []byte(b.String())
+}
+
+func jsonOf(v any) []byte {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		panic(err)
+	}
+	return append(b, '\n')
+}
+
+func TestGolden(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	r := newRedactor(out)
+	golden(t, "desired_entry.json", r.apply(jsonOf(out.desired[string(nodeE)])))
+	golden(t, "desired_exit.json", r.apply(jsonOf(out.desired[string(nodeX)])))
+	golden(t, "nodeslots_entry.json", r.apply(jsonOf(out.slots[string(nodeE)])))
+	golden(t, "clientview_devA.json", r.apply(jsonOf(out.views[string(devA)])))
+	golden(t, "devicecreds_devB.json", r.apply(jsonOf(out.creds[string(devB)])))
+	subA, subD := out.subs[string(devA)], out.subs[string(devD)]
+	golden(t, "links_devA.txt", r.apply(linkLines(subA.Links)))
+	golden(t, "links_devD.txt", r.apply(linkLines(subD.Links)))
+	if len(subA.AWG) != 1 || len(subD.AWG) != 1 {
+		t.Fatalf("awg configs: devA %d, devD %d", len(subA.AWG), len(subD.AWG))
+	}
+	golden(t, "awg_devA.conf", r.apply([]byte(subA.AWG[0].Conf)))
+	golden(t, "singbox_devA.json", r.apply(subA.SingBox))
+	if strings.Contains(string(r.apply(subA.SingBox)), `"password"`) && !strings.Contains(string(r.apply(subA.SingBox)), "<secret-") {
+		t.Fatalf("sing-box password not redacted")
+	}
+}
+
+// --- order independence ---
+
+func encodeAll(out compiled) []byte {
+	return jsonOf(map[string]any{"slots": out.slots, "desired": out.desired, "views": out.views, "creds": out.creds, "subs": out.subs})
+}
+
+// TestPropertyOpOrder: the same op set in any order (with duplicates) gives
+// byte-identical outputs.
+func TestPropertyOpOrder(t *testing.T) {
+	f := newFixture(t)
+	want := encodeAll(compileAll(t, f, f.state(t, f.ops), tNow))
+	rapid.Check(t, func(rt *rapid.T) {
+		perm := rapid.Permutation(f.ops).Draw(rt, "perm")
+		for _, j := range rapid.SliceOfN(rapid.IntRange(0, len(f.ops)-1), 0, 5).Draw(rt, "dups") {
+			perm = append(perm, f.ops[j])
+		}
+		if got := encodeAll(compileAll(t, f, f.state(t, perm), tNow)); !bytes.Equal(got, want) {
+			rt.Fatalf("op order changed the output")
+		}
+	})
+}
+
+// TestPropertyStateOrder: compile does not depend on the order of the lists
+// of a hand-built State (entities, endpoints, leases, overlay input).
+func TestPropertyStateOrder(t *testing.T) {
+	f := newFixture(t)
+	base := f.state(t, f.ops)
+	want := encodeAll(compileAll(t, f, base, tNow))
+	rapid.Check(t, func(rt *rapid.T) {
+		st := *base
+		st.Nodes = rapid.Permutation(base.Nodes).Draw(rt, "nodes")
+		for i := range st.Nodes {
+			st.Nodes[i].Endpoints = rapid.Permutation(st.Nodes[i].Endpoints).Draw(rt, "eps")
+		}
+		st.Profiles = rapid.Permutation(base.Profiles).Draw(rt, "profiles")
+		st.Users = rapid.Permutation(base.Users).Draw(rt, "users")
+		st.Devices = rapid.Permutation(base.Devices).Draw(rt, "devices")
+		st.Leases = rapid.Permutation(base.Leases).Draw(rt, "leases")
+		if got := encodeAll(compileAll(t, f, &st, tNow)); !bytes.Equal(got, want) {
+			rt.Fatalf("state order changed the output")
+		}
+	})
+}
+
+func TestSubscribeSkips(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	v, c := *out.views[string(devA)], out.creds[string(devA)]
+	v.Entries = slices.Clone(v.Entries)
+	hy := slices.IndexFunc(v.Entries, func(e bundle.EntryPoint) bool { return e.Transport.Protocol == ProtoHysteria2 })
+	e := v.Entries[hy]
+	e.Transport.Params = maps.Clone(e.Transport.Params)
+	delete(e.Transport.Params, ParamSPKI)
+	v.Entries[hy] = e
+	sub := must(Subscribe(&v, c))
+	if len(sub.Skipped) != 1 || !strings.Contains(sub.Skipped[0], "SPKI") || len(sub.Links) != 3 {
+		t.Fatalf("no SPKI: skipped %q, %d links", sub.Skipped, len(sub.Links))
+	}
+	e.Transport.Params[ParamObfs] = bundle.Text("salamander")
+	sub = must(Subscribe(&v, c))
+	if len(sub.Skipped) != 1 || !strings.Contains(sub.Skipped[0], "obfs") || len(sub.Links) != 2 {
+		t.Fatalf("salamander: skipped %q, %d links", sub.Skipped, len(sub.Links))
+	}
+}

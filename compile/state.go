@@ -1,0 +1,423 @@
+package compile
+
+import (
+	"bytes"
+	"fmt"
+	"net/netip"
+	"slices"
+
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/oplog"
+)
+
+// Node roles (spec/oplog §5, Node field 3).
+const (
+	RoleAuthority = "authority"
+	RoleEntry     = "entry"
+	RoleExit      = "exit"
+	RoleRelay     = "relay"
+)
+
+// User statuses (spec/oplog §5, User field 2).
+const (
+	UserActive    = 1
+	UserSuspended = 2
+)
+
+// State is the typed view of an oplog State that compile works on. Every
+// list is sorted by ID; revoked and tombstoned entities are absent. Build it
+// with FromOplog, or directly in tests and tools.
+type State struct {
+	NetworkID     []byte
+	OverlayPrefix netip.Prefix // Network.overlay_prefix, zero when absent
+	Nodes         []Node
+	Profiles      []Profile
+	Users         []User
+	Devices       []Device
+	Leases        []Lease
+}
+
+// Node is a decoded oplog Node entity.
+type Node struct {
+	ID        []byte
+	Roles     []string
+	Overlay   netip.Addr
+	Endpoints []Endpoint
+	Region    string
+	Tags      []string
+	Reality   *RealityPub
+	Hysteria2 *Hysteria2Pub
+	AWG       *AWGPub
+}
+
+// HasRole reports whether n carries role r.
+func (n *Node) HasRole(r string) bool { return slices.Contains(n.Roles, r) }
+
+// Endpoint is a public entry point of a node (spec/oplog §5 Endpoint).
+type Endpoint struct {
+	Ref     []byte
+	Address netip.Addr
+	Port    uint16
+	Profile []byte
+	Bucket  []byte
+}
+
+// RealityPub is the public Reality record of a node.
+type RealityPub struct {
+	PublicKey []byte
+	ShortIDs  [][]byte
+}
+
+// Hysteria2Pub is the public Hysteria2 TLS pin of a node.
+type Hysteria2Pub struct {
+	CertSHA256 []byte
+	PublicKey  []byte // DER SubjectPublicKeyInfo, optional
+}
+
+// AWGPub is the public AWG record of a node.
+type AWGPub struct {
+	PublicKey    []byte
+	Pool4, Pool6 netip.Prefix
+	Obfs         map[string]bundle.Scalar
+}
+
+// Profile is a decoded TransportProfile entity.
+type Profile struct {
+	ID       []byte
+	Protocol string
+	Params   map[string]bundle.Scalar
+}
+
+// User is a decoded User entity with the metadata of its cred_gen winner and
+// its plan parameters.
+type User struct {
+	ID         []byte
+	Status     uint64 // 0 (absent) counts as active
+	CredGen    uint64
+	CChangedAt uint64 // Unix seconds
+	CGrace     uint64 // seconds
+	Interval   uint64 // timer rotation interval, seconds; 0 = none
+	SoftExpiry uint64 // seconds
+}
+
+// Active reports whether u may hold credentials.
+func (u *User) Active() bool { return u.Status != UserSuspended }
+
+// Device is a decoded Device entity with the metadata of its slot_gen
+// winner.
+type Device struct {
+	ID          []byte
+	User        []byte
+	Slot        uint64
+	SlotGen     uint64
+	CdChangedAt uint64 // Unix seconds
+	CdGrace     uint64 // seconds
+	Manual      bool
+}
+
+// Lease is a decoded AwgLease entity with the order key of the op that won
+// its ipv4 field (used to resolve address conflicts, ADR-0018).
+type Lease struct {
+	ID      []byte
+	Node    []byte
+	UID     []byte
+	Slot    uint64
+	SlotGen uint64
+	IPv4    netip.Addr
+	HLC     uint64
+	Author  []byte // 32 bytes or nil
+	OpHash  []byte // 32 bytes or nil
+}
+
+// Meta carries what oplog.State does not: metadata of winning ops and inputs
+// without a v0 entity. Maps are keyed by string(entity id). Missing entries
+// mean zero.
+type Meta struct {
+	// CredGen is the winning User.cred_gen op per user: its time and grace
+	// (spec/oplog §5 "Grace fields").
+	CredGen map[string]Change
+	// SlotGen is the winning Device.slot_gen op per device.
+	SlotGen map[string]Change
+	// Leases is the order key of the winning AwgLease.ipv4 op per lease id.
+	Leases map[string]LeaseOp
+	// Plans holds the timer rotation parameters per user (Plan has no v0
+	// entity).
+	Plans map[string]Plan
+}
+
+// Change is the moment (Unix seconds) and grace (seconds) of a generation
+// change.
+type Change struct {
+	At    uint64
+	Grace uint64
+}
+
+// LeaseOp is the order key of an AwgLease op.
+type LeaseOp struct {
+	HLC    uint64
+	Author []byte
+	OpHash []byte
+}
+
+// Plan holds the timer rotation parameters of a user (CONTROL_PLANE §5.2).
+type Plan struct {
+	Interval   uint64
+	SoftExpiry uint64
+}
+
+type endpointRec struct {
+	Ref     []byte       `cbor:"1,keyasint"`
+	Address []byte       `cbor:"2,keyasint"`
+	Port    uint64       `cbor:"3,keyasint"`
+	Profile []byte       `cbor:"4,keyasint"`
+	Bucket  []byte       `cbor:"5,keyasint,omitempty"`
+	Unknown cbor.Unknown `cbor:"-"`
+}
+
+type realityRec struct {
+	PublicKey []byte       `cbor:"1,keyasint"`
+	ShortIDs  [][]byte     `cbor:"2,keyasint,omitempty"`
+	Unknown   cbor.Unknown `cbor:"-"`
+}
+
+type hysteria2Rec struct {
+	CertSHA256 []byte       `cbor:"1,keyasint"`
+	PublicKey  []byte       `cbor:"2,keyasint,omitempty"`
+	Unknown    cbor.Unknown `cbor:"-"`
+}
+
+type awgRec struct {
+	PublicKey []byte                   `cbor:"1,keyasint"`
+	IPv4Pool  string                   `cbor:"2,keyasint,omitempty"`
+	IPv6Pool  string                   `cbor:"3,keyasint,omitempty"`
+	Obfs      map[string]bundle.Scalar `cbor:"4,keyasint,omitempty"`
+	Unknown   cbor.Unknown             `cbor:"-"`
+}
+
+type fields map[uint64]cbor.RawMessage
+
+// get decodes field f into v and reports whether it was present.
+func (fs fields) get(f uint64, v any) (bool, error) {
+	raw, ok := fs[f]
+	if !ok {
+		return false, nil
+	}
+	if err := cbor.Unmarshal(raw, v); err != nil {
+		return true, fmt.Errorf("field %d: %w", f, err)
+	}
+	return true, nil
+}
+
+func addrFrom(b []byte) (netip.Addr, bool) {
+	a, ok := netip.AddrFromSlice(b)
+	return a, ok
+}
+
+// FromOplog decodes st into a State. Field values in st already passed the
+// oplog body checks; a value that does not decode is an error. Entities that
+// lack a field compile needs (an endpoint without a profile, a lease without
+// its identity or address) are kept or dropped as documented on the
+// consumers; nothing here reads meta beyond copying it into the records.
+func FromOplog(st *oplog.State, meta Meta) (*State, error) {
+	out := &State{NetworkID: bytes.Clone(st.Network)}
+	keys := make([]oplog.EntityKey, 0, len(st.Entities))
+	for k := range st.Entities {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b oplog.EntityKey) int {
+		if a.Type != b.Type {
+			return int(a.Type) - int(b.Type)
+		}
+		return bytes.Compare([]byte(a.ID), []byte(b.ID))
+	})
+	for _, k := range keys {
+		fs := fields(st.Entities[k])
+		var err error
+		switch k.Type {
+		case oplog.EntityNetwork:
+			err = decodeNetwork(out, fs)
+		case oplog.EntityNode:
+			var n Node
+			n, err = decodeNode([]byte(k.ID), fs)
+			out.Nodes = append(out.Nodes, n)
+		case oplog.EntityTransportProfile:
+			p := Profile{ID: []byte(k.ID)}
+			if _, err = fs.get(oplog.ProfileProtocol, &p.Protocol); err == nil {
+				_, err = fs.get(oplog.ProfileParams, &p.Params)
+			}
+			out.Profiles = append(out.Profiles, p)
+		case oplog.EntityUser:
+			u := User{ID: []byte(k.ID)}
+			if _, err = fs.get(oplog.UserStatus, &u.Status); err == nil {
+				_, err = fs.get(oplog.UserCredGen, &u.CredGen)
+			}
+			c := meta.CredGen[k.ID]
+			u.CChangedAt, u.CGrace = c.At, c.Grace
+			p := meta.Plans[k.ID]
+			u.Interval, u.SoftExpiry = p.Interval, p.SoftExpiry
+			out.Users = append(out.Users, u)
+		case oplog.EntityDevice:
+			var d Device
+			d, err = decodeDevice([]byte(k.ID), fs, meta)
+			out.Devices = append(out.Devices, d)
+		case oplog.EntityAwgLease:
+			var l Lease
+			var ok bool
+			l, ok, err = decodeLease([]byte(k.ID), fs, meta)
+			if ok {
+				out.Leases = append(out.Leases, l)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("compile: entity %d/%x: %w", k.Type, k.ID, err)
+		}
+	}
+	return out, nil
+}
+
+func decodeNetwork(out *State, fs fields) error {
+	var s string
+	has, err := fs.get(oplog.NetworkOverlayPrefix, &s)
+	if err != nil || !has {
+		return err
+	}
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return fmt.Errorf("overlay_prefix: %w", err)
+	}
+	out.OverlayPrefix = p
+	return nil
+}
+
+func decodeNode(id []byte, fs fields) (Node, error) {
+	n := Node{ID: id}
+	var ov []byte
+	var eps []endpointRec
+	var r realityRec
+	var h hysteria2Rec
+	var a awgRec
+	steps := []struct {
+		f uint64
+		v any
+	}{
+		{oplog.NodeRoles, &n.Roles}, {oplog.NodeOverlay, &ov}, {oplog.NodeEndpoints, &eps},
+		{oplog.NodeRegion, &n.Region}, {oplog.NodeTags, &n.Tags},
+	}
+	for _, s := range steps {
+		if _, err := fs.get(s.f, s.v); err != nil {
+			return n, err
+		}
+	}
+	if ov != nil {
+		n.Overlay, _ = addrFrom(ov)
+	}
+	for _, e := range eps {
+		addr, _ := addrFrom(e.Address)
+		n.Endpoints = append(n.Endpoints, Endpoint{
+			Ref: e.Ref, Address: addr, Port: uint16(e.Port), Profile: e.Profile, Bucket: e.Bucket, //nolint:gosec // G115: oplog checks 1..65535
+		})
+	}
+	if has, err := fs.get(oplog.NodeReality, &r); err != nil {
+		return n, err
+	} else if has {
+		n.Reality = &RealityPub{PublicKey: r.PublicKey, ShortIDs: r.ShortIDs}
+	}
+	if has, err := fs.get(oplog.NodeHysteria2, &h); err != nil {
+		return n, err
+	} else if has {
+		n.Hysteria2 = &Hysteria2Pub{CertSHA256: h.CertSHA256, PublicKey: h.PublicKey}
+	}
+	if has, err := fs.get(oplog.NodeAWG, &a); err != nil {
+		return n, err
+	} else if has {
+		p := &AWGPub{PublicKey: a.PublicKey, Obfs: a.Obfs}
+		var err error
+		if a.IPv4Pool != "" {
+			if p.Pool4, err = netip.ParsePrefix(a.IPv4Pool); err != nil {
+				return n, fmt.Errorf("awg ipv4_pool: %w", err)
+			}
+		}
+		if a.IPv6Pool != "" {
+			if p.Pool6, err = netip.ParsePrefix(a.IPv6Pool); err != nil {
+				return n, fmt.Errorf("awg ipv6_pool: %w", err)
+			}
+		}
+		n.AWG = p
+	}
+	return n, nil
+}
+
+func decodeDevice(id []byte, fs fields, meta Meta) (Device, error) {
+	d := Device{ID: id}
+	for _, s := range []struct {
+		f uint64
+		v any
+	}{
+		{oplog.DeviceUser, &d.User}, {oplog.DeviceSlot, &d.Slot},
+		{oplog.DeviceSlotGen, &d.SlotGen}, {oplog.DeviceManual, &d.Manual},
+	} {
+		if _, err := fs.get(s.f, s.v); err != nil {
+			return d, err
+		}
+	}
+	c := meta.SlotGen[string(id)]
+	d.CdChangedAt, d.CdGrace = c.At, c.Grace
+	return d, nil
+}
+
+func decodeLease(id []byte, fs fields, meta Meta) (Lease, bool, error) {
+	l := Lease{ID: id}
+	var ip []byte
+	present := 0
+	for _, s := range []struct {
+		f uint64
+		v any
+	}{
+		{oplog.AwgLeaseNode, &l.Node}, {oplog.AwgLeaseUID, &l.UID}, {oplog.AwgLeaseSlot, &l.Slot},
+		{oplog.AwgLeaseSlotGen, &l.SlotGen}, {oplog.AwgLeaseIPv4, &ip},
+	} {
+		has, err := fs.get(s.f, s.v)
+		if err != nil {
+			return l, false, err
+		}
+		if has {
+			present++
+		}
+	}
+	if present != 5 {
+		return l, false, nil // a lease without identity or address pins nothing
+	}
+	l.IPv4, _ = addrFrom(ip)
+	m := meta.Leases[string(id)]
+	l.HLC, l.Author, l.OpHash = m.HLC, m.Author, m.OpHash
+	return l, true, nil
+}
+
+// index gives map lookups by entity id over a State without modifying it.
+type index struct {
+	nodes    map[string]*Node
+	profiles map[string]*Profile
+	users    map[string]*User
+	devices  map[string]*Device
+}
+
+func newIndex(s *State) *index {
+	x := &index{
+		nodes: map[string]*Node{}, profiles: map[string]*Profile{},
+		users: map[string]*User{}, devices: map[string]*Device{},
+	}
+	for i := range s.Nodes {
+		x.nodes[string(s.Nodes[i].ID)] = &s.Nodes[i]
+	}
+	for i := range s.Profiles {
+		x.profiles[string(s.Profiles[i].ID)] = &s.Profiles[i]
+	}
+	for i := range s.Users {
+		x.users[string(s.Users[i].ID)] = &s.Users[i]
+	}
+	for i := range s.Devices {
+		x.devices[string(s.Devices[i].ID)] = &s.Devices[i]
+	}
+	return x
+}

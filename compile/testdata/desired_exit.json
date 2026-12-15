@@ -1,0 +1,167 @@
+{
+  "NodeID": "4ae44fe3e82026f4361b493c223ec993b6104524536c207ab490f4e2eb4fc7a5",
+  "Generation": 7,
+  "BundleDigest": [
+    7,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "Inbounds": [
+    {
+      "Tag": "782d766973696f6e",
+      "Transport": "reality-vision",
+      "ListenAddr": "",
+      "ListenPort": 443,
+      "Params": {
+        "Reality": {
+          "Dest": "www.example.com:443",
+          "ServerNames": [
+            "www.example.com"
+          ],
+          "PrivateKey": "reality/0",
+          "ShortIDs": [
+            "01"
+          ]
+        },
+        "XHTTP": null,
+        "Hysteria2": null,
+        "AWG": null
+      },
+      "Outbound": "",
+      "Users": [
+        {
+          "Key": "0abbb3dda72698d8626e355bbd2368cd:0",
+          "Creds": [
+            {
+              "UUID": "<secret-033>",
+              "Password": "",
+              "AWGPublicKey": "",
+              "AWGPresharedKey": "",
+              "AllowedAddrs": null
+            }
+          ]
+        },
+        {
+          "Key": "0abbb3dda72698d8626e355bbd2368cd:1",
+          "Creds": [
+            {
+              "UUID": "<secret-022>",
+              "Password": "",
+              "AWGPublicKey": "",
+              "AWGPresharedKey": "",
+              "AllowedAddrs": null
+            },
+            {
+              "UUID": "<secret-023>",
+              "Password": "",
+              "AWGPublicKey": "",
+              "AWGPresharedKey": "",
+              "AllowedAddrs": null
+            }
+          ]
+        },
+        {
+          "Key": "4665e46d7ad56d8b0952904a67fa3a51:0",
+          "Creds": [
+            {
+              "UUID": "<secret-014>",
+              "Password": "",
+              "AWGPublicKey": "",
+              "AWGPresharedKey": "",
+              "AllowedAddrs": null
+            },
+            {
+              "UUID": "<secret-030>",
+              "Password": "",
+              "AWGPublicKey": "",
+              "AWGPresharedKey": "",
+              "AllowedAddrs": null
+            }
+          ]
+        },
+        {
+          "Key": "732ea6f1fade1169ccf35cfd8c9fbffe:0",
+          "Creds": [
+            {
+              "UUID": "<secret-042>",
+              "Password": "",
+              "AWGPublicKey": "",
+              "AWGPresharedKey": "",
+              "AllowedAddrs": null
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "Overlay": {
+    "Interface": "mesh0",
+    "ListenPort": 51900,
+    "PrivateKey": "overlay/0",
+    "Addr4": "100.64.0.2/10",
+    "Addr6": "",
+    "MTU": 1420,
+    "Obfs": {
+      "Jc": 0,
+      "Jmin": 0,
+      "Jmax": 0,
+      "S1": 0,
+      "S2": 0,
+      "H1": 0,
+      "H2": 0,
+      "H3": 0,
+      "H4": 0
+    },
+    "Gateway": true,
+    "Peers": [
+      {
+        "NodeID": "0f81a62daa51896b2401c6565561cf4e435afdc5aa5a870722b603b7525c8949",
+        "PublicKey": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=",
+        "Endpoint": "",
+        "AllowedAddrs": [
+          "100.64.0.1/32"
+        ],
+        "KeepaliveSec": 25
+      }
+    ],
+    "Routes": null
+  },
+  "Outbounds": null,
+  "ProbeSink": {
+    "Enabled": true,
+    "Port": 8080,
+    "Addrs": [
+      "100.64.0.2"
+    ],
+    "Paths": null
+  }
+}

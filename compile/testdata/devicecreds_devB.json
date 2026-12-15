@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "device_id": "ZGV2LUI=",
+  "creds": [
+    {
+      "target": "ZS1hd2c=",
+      "secret": "<secret-017>",
+      "user": "d106f79e74ad8941e3b9ba569899ed64:1",
+      "addr4": "Ck0NCQ==",
+      "addr6": "/W1lc2h2AAAZ7U0GJReiEg==",
+      "not_after": 0
+    },
+    {
+      "target": "ZS1oeTI=",
+      "secret": "<secret-031>",
+      "user": "d106f79e74ad8941e3b9ba569899ed64:1",
+      "addr4": null,
+      "addr6": null,
+      "not_after": 0
+    },
+    {
+      "target": "ZS12aXNpb24=",
+      "secret": "<secret-008>",
+      "user": "d106f79e74ad8941e3b9ba569899ed64:1",
+      "addr4": null,
+      "addr6": null,
+      "not_after": 0
+    },
+    {
+      "target": "ZS14aHR0cA==",
+      "secret": "<secret-008>",
+      "user": "d106f79e74ad8941e3b9ba569899ed64:1",
+      "addr4": null,
+      "addr6": null,
+      "not_after": 0
+    }
+  ],
+  "bundle_token": null
+}

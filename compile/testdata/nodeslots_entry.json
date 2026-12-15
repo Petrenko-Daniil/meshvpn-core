@@ -1,0 +1,82 @@
+{
+  "secret_gen": 0,
+  "g_rotated_at": 0,
+  "g_grace": 0,
+  "slots": [
+    {
+      "uid": "0Qb3nnStiUHjubpWmJntZA==",
+      "slot": 0,
+      "cred_gen": 0,
+      "c_changed_at": 1764913600,
+      "c_grace": 0,
+      "slot_gen": 0,
+      "c_d_changed_at": 1764913600,
+      "c_d_grace": 0,
+      "interval": 0,
+      "soft_expiry": 0,
+      "awg": [
+        {
+          "slot_gen": 0,
+          "ipv4": "Ck2X4g==",
+          "ipv6": "/W1lc2h2AAB3yXQzVgEEHA=="
+        }
+      ]
+    },
+    {
+      "uid": "0Qb3nnStiUHjubpWmJntZA==",
+      "slot": 1,
+      "cred_gen": 0,
+      "c_changed_at": 1764913600,
+      "c_grace": 0,
+      "slot_gen": 1,
+      "c_d_changed_at": 1765000000,
+      "c_d_grace": 86400,
+      "interval": 0,
+      "soft_expiry": 0,
+      "awg": [
+        {
+          "slot_gen": 0,
+          "ipv4": "Ck064w==",
+          "ipv6": "/W1lc2h2AADR+G4GHfS6Fg=="
+        },
+        {
+          "slot_gen": 1,
+          "ipv4": "Ck0NCQ==",
+          "ipv6": "/W1lc2h2AAAZ7U0GJReiEg=="
+        }
+      ]
+    },
+    {
+      "uid": "39P7Bz3vsQfHwfSaIvlgpA==",
+      "slot": 0,
+      "cred_gen": 0,
+      "c_changed_at": 0,
+      "c_grace": 0,
+      "slot_gen": 0,
+      "c_d_changed_at": 1764913600,
+      "c_d_grace": 0,
+      "interval": 0,
+      "soft_expiry": 0,
+      "awg": null
+    },
+    {
+      "uid": "/ZAAUeS8zsWmkosPociPkA==",
+      "slot": 0,
+      "cred_gen": 1,
+      "c_changed_at": 1765000000,
+      "c_grace": 3600,
+      "slot_gen": 0,
+      "c_d_changed_at": 1764913600,
+      "c_d_grace": 0,
+      "interval": 0,
+      "soft_expiry": 0,
+      "awg": [
+        {
+          "slot_gen": 0,
+          "ipv4": "Ck0KYw==",
+          "ipv6": "/W1lc2h2AABLPpHiK+/9mw=="
+        }
+      ]
+    }
+  ]
+}

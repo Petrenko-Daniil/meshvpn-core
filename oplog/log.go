@@ -90,6 +90,19 @@ func (s *Set) Hashes() []Hash {
 	return out
 }
 
+// Copies returns all stored raw copies of op h in ascending byte order.
+func (s *Set) Copies(h Hash) ([][]byte, bool) {
+	cs, ok := s.ops[h]
+	if !ok || len(cs) == 0 {
+		return nil, false
+	}
+	out := make([][]byte, len(cs))
+	for i, c := range cs {
+		out[i] = []byte(c.raw)
+	}
+	return out, true
+}
+
 // Len returns the number of distinct ops.
 func (s *Set) Len() int { return len(s.ops) }
 
@@ -222,8 +235,9 @@ type EntityKey struct {
 }
 
 type register struct {
-	key   orderKey
-	value cbor.RawMessage
+	key    orderKey
+	value  cbor.RawMessage
+	winner FieldWinner
 }
 
 type entityAcc struct {
@@ -232,11 +246,22 @@ type entityAcc struct {
 	fields  map[uint64]register
 }
 
+// FieldWinner records the winning Put op metadata for a visible field in State.
+type FieldWinner struct {
+	Time   uint64
+	Author []byte
+	OpHash Hash
+	Fields map[uint64]cbor.RawMessage
+}
+
 // State is the materialised state of README §7.
 type State struct {
 	Network  []byte
 	Entities map[EntityKey]map[uint64]cbor.RawMessage
 	Revoked  map[EntityKey]bool
+	// Winners maps visible fields to the winning Put op's metadata.
+	// Populated by Evaluator.State; ignored by Encode and Digest.
+	Winners map[EntityKey]map[uint64]FieldWinner
 }
 
 // State computes the state from the valid ops of the set.
@@ -262,28 +287,42 @@ func (e *Evaluator) State() *State {
 				a.tomb = &ok
 			}
 		case ActionPut:
+			fw := FieldWinner{
+				Time:   op.Time,
+				Author: bytes.Clone(op.Author.Key),
+				OpHash: h,
+				Fields: op.Body.Fields,
+			}
 			for f, v := range op.Body.Fields {
 				if cur, has := a.fields[f]; !has || cur.key.compare(ok) < 0 {
-					a.fields[f] = register{key: ok, value: v}
+					a.fields[f] = register{key: ok, value: v, winner: fw}
 				}
 			}
 		}
 	}
 	netID, _ := e.chain.NetworkID()
-	st := &State{Network: netID[:], Entities: map[EntityKey]map[uint64]cbor.RawMessage{}, Revoked: map[EntityKey]bool{}}
+	st := &State{
+		Network:  netID[:],
+		Entities: map[EntityKey]map[uint64]cbor.RawMessage{},
+		Revoked:  map[EntityKey]bool{},
+		Winners:  map[EntityKey]map[uint64]FieldWinner{},
+	}
 	for k, a := range acc {
 		if a.revoked {
 			st.Revoked[k] = true
 			continue
 		}
 		vis := map[uint64]cbor.RawMessage{}
+		win := map[uint64]FieldWinner{}
 		for f, r := range a.fields {
 			if a.tomb == nil || r.key.compare(*a.tomb) > 0 {
 				vis[f] = r.value
+				win[f] = r.winner
 			}
 		}
 		if len(vis) > 0 {
 			st.Entities[k] = vis
+			st.Winners[k] = win
 		}
 	}
 	return st

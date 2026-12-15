@@ -55,6 +55,7 @@ type Store interface {
 	ChainTreeDigest() (crypto.Hash, error)
 	ChainEntries() ([]ChainDigestEntry, error)
 	GetAUM(h chain.Hash) (raw []byte, prev chain.Hash, hasPrev bool, ok bool)
+	ChainPath(head chain.Hash) ([][]byte, error)
 	AddAUM(raw []byte) (chain.Outcome, chain.Hash, error)
 	AddAUMsAtomic(raws [][]byte) ([]chain.Hash, error)
 
@@ -80,6 +81,7 @@ type Store interface {
 	// and stores the normalized copy if valid.
 	IngestOp(expectedNet chain.Hash, rawOp []byte) (IngestResult, error)
 
+	OplogState(now hlc.Timestamp) (*oplog.State, error)
 	StateDigest(now hlc.Timestamp) (crypto.Hash, error)
 }
 
@@ -375,6 +377,28 @@ func (s *MemStore) GetAUM(h chain.Hash) (raw []byte, prev chain.Hash, hasPrev bo
 	}
 	m := s.aumMeta[h]
 	return raw, m.prev, m.hasPrev, true
+}
+
+// ChainPath returns the linear AUM path from Genesis to head in topological order.
+func (s *MemStore) ChainPath(head chain.Hash) ([][]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var rev [][]byte
+	cur := head
+	for {
+		raw, ok := s.chain.Encoded(cur)
+		if !ok {
+			return nil, fmt.Errorf("sync: missing AUM %x", cur[:8])
+		}
+		rev = append(rev, raw)
+		m := s.aumMeta[cur]
+		if !m.hasPrev {
+			break
+		}
+		cur = m.prev
+	}
+	slices.Reverse(rev)
+	return rev, nil
 }
 
 func (s *MemStore) addAUMMemoryOnly(raw []byte) (chain.Outcome, chain.Hash, error) {
@@ -1145,6 +1169,16 @@ func (s *MemStore) IngestOp(expectedNet chain.Hash, rawOp []byte) (IngestResult,
 		HasCopiesSig: true,
 		Added:        true,
 	}, nil
+}
+
+// OplogState materializes the oplog State at now.
+func (s *MemStore) OplogState(now hlc.Timestamp) (*oplog.State, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.chain.Head(); !ok {
+		return nil, ErrUnavailable
+	}
+	return oplog.NewEvaluator(s.chain, s.opSet, now).State(), nil
 }
 
 // StateDigest computes the materialized oplog State digest at now.

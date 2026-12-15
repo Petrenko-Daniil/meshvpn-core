@@ -1332,3 +1332,89 @@ func TestNegativeCacheSkipsJunkAndInvalidatesOnChainChange(t *testing.T) {
 		t.Fatalf("LRU eviction failed")
 	}
 }
+
+func TestStoreChainPathAndOplogState(t *testing.T) {
+	empty := NewMemStore()
+	if _, err := empty.ChainPath(chain.Hash{1}); err == nil {
+		t.Fatal("expected error for unknown head")
+	}
+	if _, err := empty.OplogState(hlc.New(10_000, 0)); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("empty OplogState err = %v, want ErrUnavailable", err)
+	}
+
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+	path, err := st.ChainPath(f.head)
+	if err != nil {
+		t.Fatalf("ChainPath: %v", err)
+	}
+	if len(path) != len(f.aumRaw) {
+		t.Fatalf("ChainPath len = %d, want %d", len(path), len(f.aumRaw))
+	}
+	for i := range f.aumRaw {
+		if !bytes.Equal(path[i], f.aumRaw[i]) {
+			t.Fatalf("ChainPath[%d] differs from input AUM", i)
+		}
+	}
+
+	rawOp, opHash := f.makeOp(t, f.admin, 1, 1, nil, 10_000, "u1", "Alice")
+	if _, _, err := st.PutOp(rawOp); err != nil {
+		t.Fatal(err)
+	}
+	ost, err := st.OplogState(hlc.New(10_000, 0))
+	if err != nil {
+		t.Fatalf("OplogState: %v", err)
+	}
+	ek := oplog.EntityKey{Type: oplog.EntityUser, ID: "u1"}
+	if _, ok := ost.Entities[ek]; !ok {
+		t.Fatalf("user u1 missing from materialized OplogState")
+	}
+	w, ok := ost.Winners[ek][oplog.UserDisplayName]
+	if !ok || w.OpHash != opHash {
+		t.Fatalf("unexpected field winner: %+v (ok=%v)", w, ok)
+	}
+}
+
+func TestHandleRawResultSurfacesRetryAfter(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+	clk := &fakeClock{now: 10_000}
+	rl := NewRateLimiter(clk, RateLimits{
+		Health:        RateLimitRule{RatePerMin: 2, Burst: 1},
+		SubmitOpAdmin: RateLimitRule{RatePerMin: 2, Burst: 1},
+	})
+	auth := NewAuthority(AuthorityConfig{
+		NetworkID:   f.netID,
+		AuthorityID: [32]byte{1},
+		Store:       st,
+		Clock:       clk,
+		RateLimiter: rl,
+	})
+	anon := Caller{Role: CallerAnonymous, ID: "ip:192.0.2.1"}
+	if r := auth.HandleHealthRawResult(anon); r.Status != HTTPStatusOK || r.RetryAfter != 0 {
+		t.Fatalf("first health = %+v", r)
+	}
+	r := auth.HandleHealthRawResult(anon)
+	if r.Status != HTTPStatusTooManyRequests || r.RetryAfter != 30 {
+		t.Fatalf("rate-limited health = %+v, want status 429 retryAfter 30", r)
+	}
+	er, err := DecodeErrorResponse(r.Body)
+	if err != nil || er.Code != CodeRateLimited {
+		t.Fatalf("error response = (%+v, %v)", er, err)
+	}
+	// Backward-compatible HandleHealthRaw still works.
+	if stCode, _ := auth.HandleHealthRaw(anon); stCode != HTTPStatusTooManyRequests {
+		t.Fatalf("HandleHealthRaw status = %d, want 429", stCode)
+	}
+
+	admin := Caller{Role: CallerAdmin, ID: "adm-1"}
+	rawOp, _ := f.makeOp(t, f.admin, 1, 1, nil, 10_000, "u1", "Alice")
+	reqBytes, _ := (&SubmitOpRequest{Version: 1, NetworkID: f.netID[:], Op: rawOp}).Encode()
+	if sr := auth.HandleSubmitOpRawResult(admin, reqBytes); sr.Status != HTTPStatusOK {
+		t.Fatalf("first SubmitOp = %+v", sr)
+	}
+	sr2 := auth.HandleSubmitOpRawResult(admin, reqBytes)
+	if sr2.Status != HTTPStatusTooManyRequests || sr2.RetryAfter != 30 {
+		t.Fatalf("rate-limited SubmitOp = %+v, want status 429 retryAfter 30", sr2)
+	}
+}

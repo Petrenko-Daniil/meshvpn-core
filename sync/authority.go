@@ -674,91 +674,129 @@ func (a *Authority) Health(caller Caller) *HealthResponse {
 
 // Raw CBOR dispatchers for HTTP / RPC transport adapters.
 
-// HandleSubmitOpRaw processes a raw CBOR SubmitOpRequest and returns (HTTPStatus, CBORBody).
-func (a *Authority) HandleSubmitOpRaw(caller Caller, raw []byte) (int, []byte) {
+// RawResult is the HTTP-level result of a raw CBOR authority handler,
+// surfacing RetryAfter seconds when Status == HTTPStatusTooManyRequests.
+type RawResult struct {
+	Status     int
+	Body       []byte
+	RetryAfter int
+}
+
+// HandleSubmitOpRawResult processes a raw CBOR SubmitOpRequest and returns RawResult.
+func (a *Authority) HandleSubmitOpRawResult(caller Caller, raw []byte) RawResult {
 	if len(raw) > MaxSubmitOpRequestBytes {
-		return encodeErrResp(ErrPayloadTooLarge)
+		return encodeErrRespResult(ErrPayloadTooLarge)
 	}
 	req, err := DecodeSubmitOpRequest(raw)
 	if err != nil {
-		return encodeErrResp(err)
+		return encodeErrRespResult(err)
 	}
 	resp, err := a.SubmitOp(caller, req)
 	if err != nil {
-		return encodeErrResp(err)
+		return encodeErrRespResult(err)
 	}
 	b, err := resp.Encode()
 	if err != nil {
-		return encodeErrResp(err)
+		return encodeErrRespResult(err)
 	}
 	if resp.Status == SubmitRejected {
-		return HTTPStatusUnprocessableEntity, b
+		return RawResult{Status: HTTPStatusUnprocessableEntity, Body: b}
 	}
-	return HTTPStatusOK, b
+	return RawResult{Status: HTTPStatusOK, Body: b}
+}
+
+// HandleSubmitOpRaw processes a raw CBOR SubmitOpRequest and returns (HTTPStatus, CBORBody).
+func (a *Authority) HandleSubmitOpRaw(caller Caller, raw []byte) (int, []byte) {
+	r := a.HandleSubmitOpRawResult(caller, raw)
+	return r.Status, r.Body
+}
+
+// HandleSyncDigestRawResult processes a raw CBOR SyncDigestRequest and returns RawResult.
+func (a *Authority) HandleSyncDigestRawResult(caller Caller, raw []byte) RawResult {
+	if len(raw) > MaxSyncDigestRequestBytes {
+		return encodeErrRespResult(ErrPayloadTooLarge)
+	}
+	req, err := DecodeSyncDigestRequest(raw)
+	if err != nil {
+		return encodeErrRespResult(err)
+	}
+	resp, err := a.SyncDigest(caller, req)
+	if err != nil {
+		return encodeErrRespResult(err)
+	}
+	b, err := resp.Encode()
+	if err != nil {
+		return encodeErrRespResult(err)
+	}
+	if len(b) > MaxSyncDigestResponseBytes {
+		return encodeErrRespResult(fail(CodePayloadTooLarge, HTTPStatusPayloadTooLarge, "digest response exceeds 1 MiB"))
+	}
+	return RawResult{Status: HTTPStatusOK, Body: b}
 }
 
 // HandleSyncDigestRaw processes a raw CBOR SyncDigestRequest and returns (HTTPStatus, CBORBody).
 func (a *Authority) HandleSyncDigestRaw(caller Caller, raw []byte) (int, []byte) {
-	if len(raw) > MaxSyncDigestRequestBytes {
-		return encodeErrResp(ErrPayloadTooLarge)
+	r := a.HandleSyncDigestRawResult(caller, raw)
+	return r.Status, r.Body
+}
+
+// HandleSyncOpsRawResult processes a raw CBOR SyncOpsRequest and returns RawResult.
+func (a *Authority) HandleSyncOpsRawResult(caller Caller, raw []byte) RawResult {
+	if len(raw) > MaxSyncOpsRequestBytes {
+		return encodeErrRespResult(ErrPayloadTooLarge)
 	}
-	req, err := DecodeSyncDigestRequest(raw)
+	req, err := DecodeSyncOpsRequest(raw)
 	if err != nil {
-		return encodeErrResp(err)
+		return encodeErrRespResult(err)
 	}
-	resp, err := a.SyncDigest(caller, req)
+	resp, err := a.SyncOps(caller, req)
 	if err != nil {
-		return encodeErrResp(err)
+		return encodeErrRespResult(err)
 	}
 	b, err := resp.Encode()
 	if err != nil {
-		return encodeErrResp(err)
+		return encodeErrRespResult(err)
 	}
-	if len(b) > MaxSyncDigestResponseBytes {
-		return encodeErrResp(fail(CodePayloadTooLarge, HTTPStatusPayloadTooLarge, "digest response exceeds 1 MiB"))
+	if len(b) > MaxSyncOpsResponseBytes {
+		return encodeErrRespResult(fail(CodePayloadTooLarge, HTTPStatusPayloadTooLarge, "ops response exceeds 4 MiB"))
 	}
-	return HTTPStatusOK, b
+	return RawResult{Status: HTTPStatusOK, Body: b}
 }
 
 // HandleSyncOpsRaw processes a raw CBOR SyncOpsRequest and returns (HTTPStatus, CBORBody).
 func (a *Authority) HandleSyncOpsRaw(caller Caller, raw []byte) (int, []byte) {
-	if len(raw) > MaxSyncOpsRequestBytes {
-		return encodeErrResp(ErrPayloadTooLarge)
+	r := a.HandleSyncOpsRawResult(caller, raw)
+	return r.Status, r.Body
+}
+
+// HandleHealthRawResult returns RawResult for GET /v1/health.
+func (a *Authority) HandleHealthRawResult(caller Caller) RawResult {
+	if err := a.checkAuth(caller, EndpointHealth); err != nil {
+		return encodeErrRespResult(err)
 	}
-	req, err := DecodeSyncOpsRequest(raw)
+	b, err := a.Health(caller).Encode()
 	if err != nil {
-		return encodeErrResp(err)
+		return encodeErrRespResult(err)
 	}
-	resp, err := a.SyncOps(caller, req)
-	if err != nil {
-		return encodeErrResp(err)
-	}
-	b, err := resp.Encode()
-	if err != nil {
-		return encodeErrResp(err)
-	}
-	if len(b) > MaxSyncOpsResponseBytes {
-		return encodeErrResp(fail(CodePayloadTooLarge, HTTPStatusPayloadTooLarge, "ops response exceeds 4 MiB"))
-	}
-	return HTTPStatusOK, b
+	return RawResult{Status: HTTPStatusOK, Body: b}
 }
 
 // HandleHealthRaw returns (HTTPStatus, CBORBody) for GET /v1/health.
 func (a *Authority) HandleHealthRaw(caller Caller) (int, []byte) {
-	if err := a.checkAuth(caller, EndpointHealth); err != nil {
-		return encodeErrResp(err)
-	}
-	b, err := a.Health(caller).Encode()
-	if err != nil {
-		return encodeErrResp(err)
-	}
-	return HTTPStatusOK, b
+	r := a.HandleHealthRawResult(caller)
+	return r.Status, r.Body
 }
 
 func encodeErrResp(err error) (int, []byte) {
+	r := encodeErrRespResult(err)
+	return r.Status, r.Body
+}
+
+func encodeErrRespResult(err error) RawResult {
 	status := HTTPStatusOf(err)
 	code := Code(err)
 	var detail string
+	var retryAfter int
 	if c := cbor.ErrorCode(err); c != "" && code == c {
 		code = CodeBadCBOR
 		detail = c
@@ -766,6 +804,7 @@ func encodeErrResp(err error) (int, []byte) {
 		var se *Error
 		if errors.As(err, &se) {
 			detail = se.Detail
+			retryAfter = se.RetryAfter
 		}
 	}
 	if code == "" {
@@ -778,7 +817,7 @@ func encodeErrResp(err error) (int, []byte) {
 	}
 	b, encErr := er.Encode()
 	if encErr != nil {
-		return HTTPStatusServiceUnavailable, nil
+		return RawResult{Status: HTTPStatusServiceUnavailable}
 	}
-	return status, b
+	return RawResult{Status: status, Body: b, RetryAfter: retryAfter}
 }

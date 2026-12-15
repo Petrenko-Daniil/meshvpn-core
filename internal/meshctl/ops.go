@@ -1,0 +1,854 @@
+package meshctl
+
+import (
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/netip"
+	"slices"
+
+	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/creds"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
+)
+
+// Default scopes per CONTROL_PLANE.md §3.3 and spec/proto/authority/README.md §2.4.
+var (
+	DefaultRootScopes  = []string{"bundle:issue", "chain:*"}
+	DefaultAdminScopes = []string{
+		"awg:lease",
+		"bundle:issue",
+		"network:write",
+		"nodes:revoke",
+		"nodes:write",
+		"users:secrets",
+		"users:write",
+	}
+	AuthorityIssuerScopes = []string{"awg:lease", "bundle:issue"}
+)
+
+// DeviceKind constants matching spec/oplog/README.md §5.
+const (
+	DeviceKindAndroid uint64 = 1
+	DeviceKindWindows uint64 = 2
+	DeviceKindLinux   uint64 = 3
+	DeviceKindOpenWrt uint64 = 4
+)
+
+// UserStatus constants matching spec/oplog/README.md §5.
+const (
+	UserStatusActive    uint64 = 1
+	UserStatusSuspended uint64 = 2
+)
+
+func unmarshalCBOR(raw []byte, dst any) error {
+	return cbor.Unmarshal(raw, dst)
+}
+
+func marshalField(v any) (cbor.RawMessage, error) {
+	b, err := cbor.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return cbor.RawMessage(b), nil
+}
+
+// EndpointSpec describes a Node endpoint (spec/oplog/README.md §5).
+type EndpointSpec struct {
+	Ref     []byte `cbor:"1,keyasint"`
+	Address []byte `cbor:"2,keyasint"`
+	Port    uint16 `cbor:"3,keyasint"`
+	Profile []byte `cbor:"4,keyasint"`
+	Bucket  []byte `cbor:"5,keyasint,omitempty"`
+}
+
+// RealityPubSpec describes Node.reality public parameters (ADR-0030).
+type RealityPubSpec struct {
+	PublicKey []byte   `cbor:"1,keyasint"`
+	ShortIDs  [][]byte `cbor:"2,keyasint,omitempty"`
+}
+
+// Hysteria2PubSpec describes Node.hysteria2 public parameters (ADR-0030).
+type Hysteria2PubSpec struct {
+	CertSHA256 []byte `cbor:"1,keyasint"`
+	PublicKey  []byte `cbor:"2,keyasint,omitempty"`
+}
+
+// AWGPubSpec describes Node.awg public parameters (ADR-0030).
+type AWGPubSpec struct {
+	PublicKey []byte         `cbor:"1,keyasint"`
+	IPv4Pool  string         `cbor:"2,keyasint,omitempty"`
+	IPv6Pool  string         `cbor:"3,keyasint,omitempty"`
+	Obfs      map[string]any `cbor:"4,keyasint,omitempty"`
+}
+
+// NodeSpec configures a Node Put operation.
+type NodeSpec struct {
+	ID        []byte
+	SignKey   []byte
+	BoxKey    []byte
+	Roles     []string
+	Overlay   []byte
+	Endpoints []EndpointSpec
+	Region    string
+	Tags      []string
+	Reality   *RealityPubSpec
+	Hysteria2 *Hysteria2PubSpec
+	AWG       *AWGPubSpec
+}
+
+// DeviceSpec configures a Device Put operation.
+type DeviceSpec struct {
+	ID        []byte
+	UserID    []byte
+	BoxKey    []byte
+	Kind      uint64
+	Label     string
+	Slot      uint64
+	SlotGen   uint64
+	Manual    bool
+	SlotGrace uint64
+}
+
+// InitResult summarizes a newly created network.
+type InitResult struct {
+	NetworkID    chain.Hash
+	RootKeyID    chain.KeyID
+	AdminKeyID   chain.KeyID
+	RecoveryIDs  []chain.KeyID
+	GenesisAUM   []byte
+	AdminAUM     []byte
+	ExtraAUMs    [][]byte
+	NetworkOpRaw []byte
+	NetworkOp    *oplog.Op
+	NetworkOpID  oplog.Hash
+	Owner        *OwnerSecrets
+	AdminKey     *AdminKeyRecord
+}
+
+// InitNetwork generates root/admin/master secrets and builds Genesis, AddKey(admin),
+// optional AddKey(recovery), and the initial Network Put Op, validating them
+// with core/chain and core/oplog.
+func InitNetwork(rnd io.Reader, ts hlc.Timestamp, networkName, overlayPrefix, adminLabel string, recoveryCount int) (*InitResult, error) {
+	if networkName == "" {
+		return nil, errors.New("network name cannot be empty")
+	}
+	if overlayPrefix != "" {
+		if _, err := netip.ParsePrefix(overlayPrefix); err != nil {
+			return nil, fmt.Errorf("invalid overlay prefix %q: %w", overlayPrefix, err)
+		}
+	}
+	if recoveryCount < 0 || recoveryCount > 10 {
+		return nil, fmt.Errorf("recovery key count %d out of range (0..10)", recoveryCount)
+	}
+
+	rootPriv, rootKID, err := GenerateEd25519Key(rnd)
+	if err != nil {
+		return nil, fmt.Errorf("generate root key: %w", err)
+	}
+	adminPriv, adminKID, err := GenerateEd25519Key(rnd)
+	if err != nil {
+		return nil, fmt.Errorf("generate admin key: %w", err)
+	}
+	masterSecret := make([]byte, 32)
+	if _, err := io.ReadFull(rnd, masterSecret); err != nil {
+		return nil, fmt.Errorf("generate master_secret: %w", err)
+	}
+
+	rootPub := rootPriv.Public()
+	adminPub := adminPriv.Public()
+	rootScopes := slices.Clone(DefaultRootScopes)
+	slices.Sort(rootScopes)
+	adminScopes := slices.Clone(DefaultAdminScopes)
+	slices.Sort(adminScopes)
+
+	ch := chain.New()
+	genAUM := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindGenesis,
+		Key: &chain.KeyDef{
+			Type:   chain.KeyTypeEd25519,
+			Public: rootPub[:],
+			Role:   chain.RoleRoot,
+			Weight: 100,
+			Scopes: rootScopes,
+			Label:  "root",
+		},
+		Params:  &chain.Params{NetworkName: networkName, ChainThreshold: 100},
+		Created: ts.Uint64(),
+	}
+	if err := genAUM.Sign(rootPriv); err != nil {
+		return nil, err
+	}
+	genRaw, err := genAUM.Encode()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ch.Add(genRaw); err != nil {
+		return nil, fmt.Errorf("validate genesis AUM: %w", err)
+	}
+	netID, err := genAUM.Hash()
+	if err != nil {
+		return nil, err
+	}
+
+	prevHash := netID
+	addAdminAUM := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    bytes.Clone(prevHash[:]),
+		Key: &chain.KeyDef{
+			Type:   chain.KeyTypeEd25519,
+			Public: adminPub[:],
+			Role:   chain.RoleAdmin,
+			Weight: 10,
+			Scopes: adminScopes,
+			Label:  adminLabel,
+		},
+		Created: ts.Uint64(),
+	}
+	if err := addAdminAUM.Sign(rootPriv); err != nil {
+		return nil, err
+	}
+	adminRaw, err := addAdminAUM.Encode()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ch.Add(adminRaw); err != nil {
+		return nil, fmt.Errorf("validate add-admin AUM: %w", err)
+	}
+	prevHash, err = addAdminAUM.Hash()
+	if err != nil {
+		return nil, err
+	}
+
+	var recoverySeeds [][]byte
+	var recoveryIDs []chain.KeyID
+	var extraAUMs [][]byte
+	for i := range recoveryCount {
+		recPriv, recKID, err := GenerateEd25519Key(rnd)
+		if err != nil {
+			return nil, fmt.Errorf("generate recovery key %d: %w", i, err)
+		}
+		recPub := recPriv.Public()
+		recAUM := &chain.AUM{
+			Version: 1,
+			Kind:    chain.KindAddKey,
+			Prev:    bytes.Clone(prevHash[:]),
+			Key: &chain.KeyDef{
+				Type:   chain.KeyTypeEd25519,
+				Public: recPub[:],
+				Role:   chain.RoleRecovery,
+				Weight: 50,
+				Scopes: slices.Clone(rootScopes),
+				Label:  fmt.Sprintf("recovery-%d", i+1),
+			},
+			Created: ts.Uint64(),
+		}
+		if err := recAUM.Sign(rootPriv); err != nil {
+			return nil, err
+		}
+		recRaw, err := recAUM.Encode()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := ch.Add(recRaw); err != nil {
+			return nil, fmt.Errorf("validate recovery AUM: %w", err)
+		}
+		prevHash, err = recAUM.Hash()
+		if err != nil {
+			return nil, err
+		}
+		recoverySeeds = append(recoverySeeds, recPriv.Seed())
+		recoveryIDs = append(recoveryIDs, recKID)
+		extraAUMs = append(extraAUMs, recRaw)
+	}
+
+	fields := map[uint64]cbor.RawMessage{}
+	nameRaw, err := marshalField(networkName)
+	if err != nil {
+		return nil, err
+	}
+	fields[oplog.NetworkName] = nameRaw
+	if overlayPrefix != "" {
+		pfxRaw, err := marshalField(overlayPrefix)
+		if err != nil {
+			return nil, err
+		}
+		fields[oplog.NetworkOverlayPrefix] = pfxRaw
+	}
+
+	inc, err := randomUint63(rnd)
+	if err != nil {
+		return nil, err
+	}
+	netOp := &oplog.Op{
+		Version: 1,
+		Network: bytes.Clone(netID[:]),
+		Author: oplog.SignerID{
+			Key:         bytes.Clone(adminKID[:]),
+			Incarnation: inc,
+		},
+		Seq:       1,
+		TrustHead: bytes.Clone(prevHash[:]),
+		Time:      ts.Uint64(),
+		Body: oplog.OpBody{
+			Entity: oplog.EntityRef{
+				Type: oplog.EntityNetwork,
+				ID:   bytes.Clone(netID[:]),
+			},
+			Action: oplog.ActionPut,
+			Fields: fields,
+		},
+	}
+	if err := netOp.Sign(adminPriv); err != nil {
+		return nil, err
+	}
+	netOpRaw, err := netOp.Encode()
+	if err != nil {
+		return nil, err
+	}
+	if err := validateOpAgainstChain(ch, oplog.NewSet(), netOpRaw, ts); err != nil {
+		return nil, fmt.Errorf("validate initial network op: %w", err)
+	}
+	netOpHash, err := netOp.Hash()
+	if err != nil {
+		return nil, err
+	}
+
+	return &InitResult{
+		NetworkID:    netID,
+		RootKeyID:    rootKID,
+		AdminKeyID:   adminKID,
+		RecoveryIDs:  recoveryIDs,
+		GenesisAUM:   genRaw,
+		AdminAUM:     adminRaw,
+		ExtraAUMs:    extraAUMs,
+		NetworkOpRaw: netOpRaw,
+		NetworkOp:    netOp,
+		NetworkOpID:  netOpHash,
+		Owner: &OwnerSecrets{
+			Version:      1,
+			NetworkID:    hex.EncodeToString(netID[:]),
+			RootSeed:     rootPriv.Seed(),
+			MasterSecret: masterSecret,
+			RecoverySeed: recoverySeeds,
+		},
+		AdminKey: &AdminKeyRecord{
+			Version: 1,
+			KeyID:   hex.EncodeToString(adminKID[:]),
+			Role:    chain.RoleAdmin,
+			Weight:  10,
+			Scopes:  adminScopes,
+			Label:   adminLabel,
+			Public:  bytes.Clone(adminPub[:]),
+			Seed:    adminPriv.Seed(),
+		},
+	}, nil
+}
+
+// BuildAddKeyAUM creates and signs an AddKey AUM using rootPriv.
+func BuildAddKeyAUM(ch *chain.Chain, rootPriv crypto.PrivateKey, def *chain.KeyDef, ts hlc.Timestamp) ([]byte, chain.Hash, error) {
+	head, ok := ch.Head()
+	if !ok {
+		return nil, chain.Hash{}, errors.New("chain has no Genesis")
+	}
+	sortedScopes := slices.Clone(def.Scopes)
+	slices.Sort(sortedScopes)
+	sortedScopes = slices.Compact(sortedScopes)
+	if sortedScopes == nil {
+		sortedScopes = []string{}
+	}
+	kd := *def
+	kd.Scopes = sortedScopes
+	aum := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    bytes.Clone(head[:]),
+		Key:     &kd,
+		Created: ts.Uint64(),
+	}
+	if err := aum.Sign(rootPriv); err != nil {
+		return nil, chain.Hash{}, err
+	}
+	raw, err := aum.Encode()
+	if err != nil {
+		return nil, chain.Hash{}, err
+	}
+	if _, err := ch.Add(raw); err != nil {
+		return nil, chain.Hash{}, fmt.Errorf("chain reject: %w", err)
+	}
+	h, err := aum.Hash()
+	return raw, h, err
+}
+
+// BuildRemoveKeyAUM creates and signs a RemoveKey AUM using rootPriv.
+func BuildRemoveKeyAUM(ch *chain.Chain, rootPriv crypto.PrivateKey, target chain.KeyID, mode chain.RevokeMode, ts hlc.Timestamp) ([]byte, chain.Hash, error) {
+	head, ok := ch.Head()
+	if !ok {
+		return nil, chain.Hash{}, errors.New("chain has no Genesis")
+	}
+	aum := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindRemoveKey,
+		Prev:    bytes.Clone(head[:]),
+		KeyID:   bytes.Clone(target[:]),
+		Revoke:  &chain.RevokeSpec{Mode: mode},
+		Created: ts.Uint64(),
+	}
+	if err := aum.Sign(rootPriv); err != nil {
+		return nil, chain.Hash{}, err
+	}
+	raw, err := aum.Encode()
+	if err != nil {
+		return nil, chain.Hash{}, err
+	}
+	if _, err := ch.Add(raw); err != nil {
+		return nil, chain.Hash{}, fmt.Errorf("chain reject: %w", err)
+	}
+	h, err := aum.Hash()
+	return raw, h, err
+}
+
+// BuildProfilePutBody constructs the OpBody for a TransportProfile Put.
+func BuildProfilePutBody(id []byte, protocol string, params map[string]any) (oplog.OpBody, error) {
+	if len(id) < 1 || len(id) > 32 {
+		return oplog.OpBody{}, fmt.Errorf("profile id length %d must be 1..32 bytes", len(id))
+	}
+	if protocol == "" {
+		return oplog.OpBody{}, errors.New("profile protocol is required")
+	}
+	fields := map[uint64]cbor.RawMessage{}
+	pRaw, err := marshalField(protocol)
+	if err != nil {
+		return oplog.OpBody{}, err
+	}
+	fields[oplog.ProfileProtocol] = pRaw
+	if params != nil {
+		if err := validateScalarMap(params); err != nil {
+			return oplog.OpBody{}, fmt.Errorf("profile params: %w", err)
+		}
+		mRaw, err := marshalField(params)
+		if err != nil {
+			return oplog.OpBody{}, err
+		}
+		fields[oplog.ProfileParams] = mRaw
+	}
+	return oplog.OpBody{
+		Entity: oplog.EntityRef{Type: oplog.EntityTransportProfile, ID: bytes.Clone(id)},
+		Action: oplog.ActionPut,
+		Fields: fields,
+	}, nil
+}
+
+// BuildNodePutBody constructs the OpBody for a Node Put.
+func BuildNodePutBody(spec NodeSpec) ([]byte, oplog.OpBody, error) {
+	if err := crypto.ValidatePublicKey(spec.SignKey); err != nil {
+		return nil, oplog.OpBody{}, fmt.Errorf("invalid sign_key: %w", err)
+	}
+	if len(spec.BoxKey) != crypto.BoxKeySize {
+		return nil, oplog.OpBody{}, fmt.Errorf("box_key must be 32 bytes, got %d", len(spec.BoxKey))
+	}
+	nodeID := bytes.Clone(spec.ID)
+	if len(nodeID) == 0 {
+		var err error
+		nodeID, err = creds.NodeID(spec.SignKey)
+		if err != nil {
+			return nil, oplog.OpBody{}, err
+		}
+	}
+	if len(nodeID) < 1 || len(nodeID) > 32 {
+		return nil, oplog.OpBody{}, fmt.Errorf("node_id length %d must be 1..32 bytes", len(nodeID))
+	}
+
+	fields := map[uint64]cbor.RawMessage{}
+	var err error
+	if fields[oplog.NodeSignKey], err = marshalField(spec.SignKey); err != nil {
+		return nil, oplog.OpBody{}, err
+	}
+	if fields[oplog.NodeBoxKey], err = marshalField(spec.BoxKey); err != nil {
+		return nil, oplog.OpBody{}, err
+	}
+	if len(spec.Roles) > 0 {
+		roles := normalizeStringSet(spec.Roles)
+		for _, r := range roles {
+			if r == "" {
+				return nil, oplog.OpBody{}, errors.New("node role cannot be empty")
+			}
+		}
+		if fields[oplog.NodeRoles], err = marshalField(roles); err != nil {
+			return nil, oplog.OpBody{}, err
+		}
+	}
+	if len(spec.Overlay) > 0 {
+		if len(spec.Overlay) != 4 && len(spec.Overlay) != 16 {
+			return nil, oplog.OpBody{}, fmt.Errorf("overlay address must be 4 or 16 bytes, got %d", len(spec.Overlay))
+		}
+		if fields[oplog.NodeOverlay], err = marshalField(spec.Overlay); err != nil {
+			return nil, oplog.OpBody{}, err
+		}
+	}
+	if len(spec.Endpoints) > 0 {
+		eps := slices.Clone(spec.Endpoints)
+		for i := range eps {
+			if len(eps[i].Ref) < 1 || len(eps[i].Ref) > 32 {
+				return nil, oplog.OpBody{}, fmt.Errorf("endpoint ref length %d must be 1..32 bytes", len(eps[i].Ref))
+			}
+			if len(eps[i].Address) != 4 && len(eps[i].Address) != 16 {
+				return nil, oplog.OpBody{}, fmt.Errorf("endpoint %q address must be 4 or 16 bytes", string(eps[i].Ref))
+			}
+			if eps[i].Port == 0 {
+				return nil, oplog.OpBody{}, fmt.Errorf("endpoint %q port must be 1..65535", string(eps[i].Ref))
+			}
+			if len(eps[i].Profile) < 1 || len(eps[i].Profile) > 32 {
+				return nil, oplog.OpBody{}, fmt.Errorf("endpoint %q profile length must be 1..32 bytes", string(eps[i].Ref))
+			}
+			if len(eps[i].Bucket) > 32 {
+				return nil, oplog.OpBody{}, fmt.Errorf("endpoint %q bucket length %d exceeds 32 bytes", string(eps[i].Ref), len(eps[i].Bucket))
+			}
+		}
+		slices.SortFunc(eps, func(a, b EndpointSpec) int { return bytes.Compare(a.Ref, b.Ref) })
+		for i := 1; i < len(eps); i++ {
+			if bytes.Equal(eps[i-1].Ref, eps[i].Ref) {
+				return nil, oplog.OpBody{}, fmt.Errorf("duplicate endpoint ref %q", string(eps[i].Ref))
+			}
+		}
+		if fields[oplog.NodeEndpoints], err = marshalField(eps); err != nil {
+			return nil, oplog.OpBody{}, err
+		}
+	}
+	if spec.Region != "" {
+		if fields[oplog.NodeRegion], err = marshalField(spec.Region); err != nil {
+			return nil, oplog.OpBody{}, err
+		}
+	}
+	if len(spec.Tags) > 0 {
+		tags := normalizeStringSet(spec.Tags)
+		if fields[oplog.NodeTags], err = marshalField(tags); err != nil {
+			return nil, oplog.OpBody{}, err
+		}
+	}
+	if spec.Reality != nil {
+		if len(spec.Reality.PublicKey) != 32 {
+			return nil, oplog.OpBody{}, errors.New("reality public_key must be 32 bytes")
+		}
+		rp := RealityPubSpec{PublicKey: bytes.Clone(spec.Reality.PublicKey)}
+		if len(spec.Reality.ShortIDs) > 0 {
+			sids := make([][]byte, len(spec.Reality.ShortIDs))
+			for i, s := range spec.Reality.ShortIDs {
+				if len(s) < 1 || len(s) > 8 {
+					return nil, oplog.OpBody{}, fmt.Errorf("reality short_id length %d must be 1..8 bytes", len(s))
+				}
+				sids[i] = bytes.Clone(s)
+			}
+			slices.SortFunc(sids, bytes.Compare)
+			sids = slices.CompactFunc(sids, bytes.Equal)
+			rp.ShortIDs = sids
+		}
+		if fields[oplog.NodeReality], err = marshalField(rp); err != nil {
+			return nil, oplog.OpBody{}, err
+		}
+	}
+	if spec.Hysteria2 != nil {
+		if len(spec.Hysteria2.CertSHA256) != 32 {
+			return nil, oplog.OpBody{}, errors.New("hysteria2 cert_sha256 must be 32 bytes")
+		}
+		if len(spec.Hysteria2.PublicKey) > 256 {
+			return nil, oplog.OpBody{}, errors.New("hysteria2 public_key exceeds 256 bytes")
+		}
+		if fields[oplog.NodeHysteria2], err = marshalField(spec.Hysteria2); err != nil {
+			return nil, oplog.OpBody{}, err
+		}
+	}
+	if spec.AWG != nil {
+		if len(spec.AWG.PublicKey) != 32 {
+			return nil, oplog.OpBody{}, errors.New("awg public_key must be 32 bytes")
+		}
+		if spec.AWG.IPv4Pool != "" {
+			pfx, err := netip.ParsePrefix(spec.AWG.IPv4Pool)
+			if err != nil || !pfx.Addr().Is4() || pfx.Bits() != 16 {
+				return nil, oplog.OpBody{}, fmt.Errorf("awg ipv4_pool %q must be an IPv4 /16 CIDR", spec.AWG.IPv4Pool)
+			}
+		}
+		if spec.AWG.IPv6Pool != "" {
+			pfx, err := netip.ParsePrefix(spec.AWG.IPv6Pool)
+			if err != nil || !pfx.Addr().Is6() || pfx.Bits() != 64 {
+				return nil, oplog.OpBody{}, fmt.Errorf("awg ipv6_pool %q must be an IPv6 /64 CIDR", spec.AWG.IPv6Pool)
+			}
+		}
+		if len(spec.AWG.Obfs) > 0 {
+			if err := validateScalarMap(spec.AWG.Obfs); err != nil {
+				return nil, oplog.OpBody{}, fmt.Errorf("awg obfs: %w", err)
+			}
+		}
+		if fields[oplog.NodeAWG], err = marshalField(spec.AWG); err != nil {
+			return nil, oplog.OpBody{}, err
+		}
+	}
+	return nodeID, oplog.OpBody{
+		Entity: oplog.EntityRef{Type: oplog.EntityNode, ID: nodeID},
+		Action: oplog.ActionPut,
+		Fields: fields,
+	}, nil
+}
+
+// BuildUserPutBody constructs the OpBody for a User Put.
+func BuildUserPutBody(userID []byte, displayName string, status, credGen, credGrace uint64) (oplog.OpBody, error) {
+	if len(userID) < 1 || len(userID) > 32 {
+		return oplog.OpBody{}, fmt.Errorf("user_id length %d must be 1..32 bytes", len(userID))
+	}
+	if status != UserStatusActive && status != UserStatusSuspended {
+		return oplog.OpBody{}, fmt.Errorf("invalid user status %d (expected 1=active or 2=suspended)", status)
+	}
+	if credGen > math.MaxInt64 || credGrace > math.MaxInt64 {
+		return oplog.OpBody{}, errors.New("cred_gen/cred_grace exceeds 2^63-1")
+	}
+	fields := map[uint64]cbor.RawMessage{}
+	var err error
+	if fields[oplog.UserDisplayName], err = marshalField(displayName); err != nil {
+		return oplog.OpBody{}, err
+	}
+	if fields[oplog.UserStatus], err = marshalField(status); err != nil {
+		return oplog.OpBody{}, err
+	}
+	if fields[oplog.UserCredGen], err = marshalField(credGen); err != nil {
+		return oplog.OpBody{}, err
+	}
+	if credGrace > 0 {
+		if fields[oplog.UserCredGrace], err = marshalField(credGrace); err != nil {
+			return oplog.OpBody{}, err
+		}
+	}
+	return oplog.OpBody{
+		Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: bytes.Clone(userID)},
+		Action: oplog.ActionPut,
+		Fields: fields,
+	}, nil
+}
+
+// BuildDevicePutBody constructs the OpBody for a Device Put.
+func BuildDevicePutBody(spec DeviceSpec) (oplog.OpBody, error) {
+	if len(spec.ID) < 1 || len(spec.ID) > 32 {
+		return oplog.OpBody{}, fmt.Errorf("device_id length %d must be 1..32 bytes", len(spec.ID))
+	}
+	if len(spec.UserID) < 1 || len(spec.UserID) > 32 {
+		return oplog.OpBody{}, fmt.Errorf("user_id length %d must be 1..32 bytes", len(spec.UserID))
+	}
+	if spec.Kind < DeviceKindAndroid || spec.Kind > DeviceKindOpenWrt {
+		return oplog.OpBody{}, fmt.Errorf("invalid device kind %d (must be 1..4)", spec.Kind)
+	}
+	if !spec.Manual && len(spec.BoxKey) != crypto.BoxKeySize {
+		return oplog.OpBody{}, fmt.Errorf("box_key must be 32 bytes for non-manual device, got %d", len(spec.BoxKey))
+	}
+	if len(spec.BoxKey) != 0 && len(spec.BoxKey) != crypto.BoxKeySize {
+		return oplog.OpBody{}, fmt.Errorf("box_key must be 32 bytes, got %d", len(spec.BoxKey))
+	}
+	if spec.Slot > math.MaxInt64 || spec.SlotGen > math.MaxInt64 || spec.SlotGrace > math.MaxInt64 {
+		return oplog.OpBody{}, errors.New("slot/slot_gen/slot_grace exceeds 2^63-1")
+	}
+
+	fields := map[uint64]cbor.RawMessage{}
+	var err error
+	if fields[oplog.DeviceUser], err = marshalField(spec.UserID); err != nil {
+		return oplog.OpBody{}, err
+	}
+	if len(spec.BoxKey) > 0 {
+		if fields[oplog.DeviceBoxKey], err = marshalField(spec.BoxKey); err != nil {
+			return oplog.OpBody{}, err
+		}
+	}
+	if fields[oplog.DeviceKind], err = marshalField(spec.Kind); err != nil {
+		return oplog.OpBody{}, err
+	}
+	if fields[oplog.DeviceLabel], err = marshalField(spec.Label); err != nil {
+		return oplog.OpBody{}, err
+	}
+	if fields[oplog.DeviceSlot], err = marshalField(spec.Slot); err != nil {
+		return oplog.OpBody{}, err
+	}
+	if fields[oplog.DeviceSlotGen], err = marshalField(spec.SlotGen); err != nil {
+		return oplog.OpBody{}, err
+	}
+	if fields[oplog.DeviceManual], err = marshalField(spec.Manual); err != nil {
+		return oplog.OpBody{}, err
+	}
+	if spec.SlotGrace > 0 {
+		if fields[oplog.DeviceSlotGrace], err = marshalField(spec.SlotGrace); err != nil {
+			return oplog.OpBody{}, err
+		}
+	}
+	return oplog.OpBody{
+		Entity: oplog.EntityRef{Type: oplog.EntityDevice, ID: bytes.Clone(spec.ID)},
+		Action: oplog.ActionPut,
+		Fields: fields,
+	}, nil
+}
+
+// BuildDeviceRevokeBody constructs the OpBody for a Device Revoke.
+func BuildDeviceRevokeBody(deviceID []byte) (oplog.OpBody, error) {
+	if len(deviceID) < 1 || len(deviceID) > 32 {
+		return oplog.OpBody{}, fmt.Errorf("device_id length %d must be 1..32 bytes", len(deviceID))
+	}
+	return oplog.OpBody{
+		Entity: oplog.EntityRef{Type: oplog.EntityDevice, ID: bytes.Clone(deviceID)},
+		Action: oplog.ActionRevoke,
+	}, nil
+}
+
+// NextUserDeviceSlot returns the lowest unused slot index d for userID in st.
+func NextUserDeviceSlot(st *oplog.State, userID []byte) uint64 {
+	if st == nil {
+		return 0
+	}
+	used := map[uint64]bool{}
+	for ek, fields := range st.Entities {
+		if ek.Type != oplog.EntityDevice {
+			continue
+		}
+		uRaw, ok := fields[oplog.DeviceUser]
+		if !ok {
+			continue
+		}
+		var uid []byte
+		if err := unmarshalCBOR(uRaw, &uid); err != nil || !bytes.Equal(uid, userID) {
+			continue
+		}
+		sRaw, ok := fields[oplog.DeviceSlot]
+		if !ok {
+			continue
+		}
+		var slot uint64
+		if err := unmarshalCBOR(sRaw, &slot); err == nil {
+			used[slot] = true
+		}
+	}
+	var d uint64
+	for used[d] {
+		d++
+	}
+	return d
+}
+
+// SignAndValidateOp builds, signs, encodes, decodes, and evaluates an Op against ch and set.
+func SignAndValidateOp(
+	ch *chain.Chain,
+	set *oplog.Set,
+	netID chain.Hash,
+	signer *AdminKeyRecord,
+	inc uint64,
+	seq uint64,
+	prevByAuthor []byte,
+	trustHead chain.Hash,
+	ts hlc.Timestamp,
+	body oplog.OpBody,
+	deps [][]byte,
+) (*oplog.Op, []byte, oplog.Hash, error) {
+	if seq < 1 || seq > math.MaxInt64 {
+		return nil, nil, oplog.Hash{}, fmt.Errorf("invalid op seq %d", seq)
+	}
+	if inc > math.MaxInt64 {
+		return nil, nil, oplog.Hash{}, fmt.Errorf("invalid incarnation %d", inc)
+	}
+	if ts.Uint64() > math.MaxInt64 {
+		return nil, nil, oplog.Hash{}, fmt.Errorf("hlc %d exceeds 2^63-1", ts.Uint64())
+	}
+	priv, err := signer.PrivateKey()
+	if err != nil {
+		return nil, nil, oplog.Hash{}, fmt.Errorf("load signing key: %w", err)
+	}
+	pub := priv.Public()
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+
+	var sortedDeps [][]byte
+	if len(deps) > 0 {
+		sortedDeps = make([][]byte, len(deps))
+		for i, d := range deps {
+			if len(d) != crypto.HashSize {
+				return nil, nil, oplog.Hash{}, fmt.Errorf("dep %d must be 32 bytes", i)
+			}
+			sortedDeps[i] = bytes.Clone(d)
+		}
+		slices.SortFunc(sortedDeps, bytes.Compare)
+		sortedDeps = slices.CompactFunc(sortedDeps, bytes.Equal)
+	}
+
+	op := &oplog.Op{
+		Version: 1,
+		Network: bytes.Clone(netID[:]),
+		Author: oplog.SignerID{
+			Key:         bytes.Clone(kid[:]),
+			Incarnation: inc,
+		},
+		Seq:          seq,
+		PrevByAuthor: bytes.Clone(prevByAuthor),
+		TrustHead:    bytes.Clone(trustHead[:]),
+		Time:         ts.Uint64(),
+		Body:         body,
+		Deps:         sortedDeps,
+	}
+	if err := op.Sign(priv); err != nil {
+		return nil, nil, oplog.Hash{}, err
+	}
+	raw, err := op.Encode()
+	if err != nil {
+		return nil, nil, oplog.Hash{}, err
+	}
+	if err := validateOpAgainstChain(ch, set, raw, ts); err != nil {
+		return nil, nil, oplog.Hash{}, err
+	}
+	h, err := op.Hash()
+	if err != nil {
+		return nil, nil, oplog.Hash{}, err
+	}
+	return op, raw, h, nil
+}
+
+func validateOpAgainstChain(ch *chain.Chain, existing *oplog.Set, raw []byte, now hlc.Timestamp) error {
+	decoded, err := oplog.Decode(raw)
+	if err != nil {
+		return fmt.Errorf("oplog decode (%s): %w", oplog.Code(err), err)
+	}
+	tmp := oplog.NewSet()
+	if existing != nil {
+		tmp.Merge(existing)
+	}
+	if _, err := tmp.Add(raw); err != nil {
+		return fmt.Errorf("oplog add (%s): %w", oplog.Code(err), err)
+	}
+	ev := oplog.NewEvaluator(ch, tmp, now)
+	if st := ev.Status(decoded); st != oplog.StatusOK {
+		return fmt.Errorf("oplog validation failed: %s", st)
+	}
+	return nil
+}
+
+func normalizeStringSet(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func validateScalarMap(m map[string]any) error {
+	for k, v := range m {
+		if k == "" {
+			return errors.New("empty parameter key")
+		}
+		switch v.(type) {
+		case string, []byte, bool, uint64:
+		default:
+			return fmt.Errorf("parameter %q has unsupported type %T (must be string, bytes, uint64, or bool)", k, v)
+		}
+	}
+	return nil
+}

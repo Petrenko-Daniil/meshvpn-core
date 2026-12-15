@@ -2,20 +2,11 @@
 package main
 
 import (
-	"flag"
-	"fmt"
 	"os"
 
-	"meshvpn.local/core/internal/version"
+	"meshvpn.local/core/internal/meshctl"
 )
 
 func main() {
-	showVersion := flag.Bool("version", false, "print version and exit")
-	flag.Parse()
-	if *showVersion {
-		fmt.Println(version.String("meshctl"))
-		return
-	}
-	fmt.Fprintln(os.Stderr, "meshctl: not implemented yet")
-	os.Exit(2)
+	os.Exit(meshctl.Run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }

@@ -1,18 +1,30 @@
 package meshctl
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"slices"
+	"strings"
 
 	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
+	"meshvpn.local/core/compile"
+	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/sync"
 )
 
-// ErrNotImplemented is returned when core/compile is not yet wired.
+// ErrNotImplemented is returned by UnimplementedExporter when core/compile is not wired.
 var ErrNotImplemented = errors.New("not implemented yet: core/compile is not available")
 
 // SupportedSubscriptionFormats lists the valid format values for GetSubscription / sub export
@@ -55,8 +67,403 @@ type Exporter interface {
 	ExportSubscription(ctx context.Context, req SubExportRequest) ([]byte, error)
 }
 
-// UnimplementedExporter validates request shape and returns ErrNotImplemented
-// until core/compile is wired in.
+// CompileExporter implements Exporter using core/compile and core/bundle.
+type CompileExporter struct {
+	Rand io.Reader
+}
+
+// ExportBundle compiles, seals, signs, and encodes an offline NetworkBundle.
+func (e CompileExporter) ExportBundle(ctx context.Context, req BundleExportRequest) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if req.Audience.Kind != bundle.AudienceDevice && req.Audience.Kind != bundle.AudienceNode {
+		return nil, fmt.Errorf("bundle export: invalid audience kind %d", req.Audience.Kind)
+	}
+	if len(req.Audience.ID) < 1 || len(req.Audience.ID) > 64 {
+		return nil, fmt.Errorf("bundle export: audience id length %d must be 1..64 bytes", len(req.Audience.ID))
+	}
+	if req.State == nil {
+		return nil, errors.New("bundle export: nil materialized state")
+	}
+	if len(req.ChainAUMs) == 0 {
+		return nil, errors.New("bundle export: empty chain")
+	}
+	if len(req.MasterKey) != creds.MasterSecretSize {
+		return nil, errors.New("bundle export: 32-byte master_secret is required (ensure owner.key is unlocked)")
+	}
+	if req.Seq < 1 {
+		return nil, errors.New("bundle export: seq must be >= 1")
+	}
+	if req.NotAfterHLC <= req.CreatedHLC {
+		return nil, errors.New("bundle export: not_after must be greater than created")
+	}
+	if len(req.Signer.Seed()) != crypto.SeedSize {
+		return nil, errors.New("bundle export: invalid signing key")
+	}
+
+	rnd := e.Rand
+	if rnd == nil {
+		rnd = rand.Reader
+	}
+
+	credSec, err := creds.CredSecret(req.MasterKey, req.NetworkID[:], 0)
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: cred_secret: %w", err)
+	}
+	defer zeroBytes(credSec)
+
+	pseudoSec, err := creds.PseudoSecret(req.MasterKey, req.NetworkID[:])
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: pseudo_secret: %w", err)
+	}
+	defer zeroBytes(pseudoSec)
+
+	subSec, err := creds.SubSecret(req.MasterKey, req.NetworkID[:], 0)
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: sub_secret: %w", err)
+	}
+	defer zeroBytes(subSec)
+
+	compState, err := compile.FromOplog(req.State, compile.MetaFromOplog(req.State))
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: %w", err)
+	}
+	sec := compile.IssuerSecrets{
+		PseudoSecret: pseudoSec,
+		CredSecrets:  map[uint64][]byte{0: credSec},
+		SecretGen:    0,
+	}
+	nowSec := hlcPhysicalSec(req.CreatedHLC)
+
+	var nb *bundle.NetworkBundle
+	switch req.Audience.Kind {
+	case bundle.AudienceDevice:
+		nb, err = exportDeviceBundle(rnd, req, compState, sec, subSec, nowSec)
+	case bundle.AudienceNode:
+		nb, err = exportNodeBundle(rnd, req, compState, sec, credSec, nowSec)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := nb.Sign(req.Signer); err != nil {
+		return nil, fmt.Errorf("bundle export: sign: %w", err)
+	}
+	return nb.Encode()
+}
+
+func exportDeviceBundle(
+	rnd io.Reader,
+	req BundleExportRequest,
+	compState *compile.State,
+	sec compile.IssuerSecrets,
+	subSec []byte,
+	nowSec int64,
+) (*bundle.NetworkBundle, error) {
+	devID := req.Audience.ID
+	ek := oplog.EntityKey{Type: oplog.EntityDevice, ID: string(devID)}
+	if req.State.Revoked[ek] {
+		return nil, fmt.Errorf("bundle export: device %x is revoked", devID)
+	}
+	fields, ok := req.State.Entities[ek]
+	if !ok {
+		return nil, fmt.Errorf("bundle export: device %x not found", devID)
+	}
+	var boxPubRaw, userID []byte
+	if raw, has := fields[oplog.DeviceBoxKey]; has {
+		if err := cbor.Unmarshal(raw, &boxPubRaw); err != nil {
+			return nil, fmt.Errorf("bundle export: decode device box_key: %w", err)
+		}
+	}
+	if raw, has := fields[oplog.DeviceUser]; has {
+		if err := cbor.Unmarshal(raw, &userID); err != nil {
+			return nil, fmt.Errorf("bundle export: decode device user: %w", err)
+		}
+	}
+	if len(boxPubRaw) != crypto.BoxKeySize {
+		return nil, fmt.Errorf("bundle export: device %x has no valid 32-byte box_key (manual device?)", devID)
+	}
+	var boxPK crypto.BoxPublicKey
+	copy(boxPK[:], boxPubRaw)
+
+	bucket := req.Bucket
+	if len(bucket) == 0 {
+		bucket = []byte("default")
+	}
+	view, dc, err := compile.DeviceBundle(compState, sec, devID, compile.ViewInput{
+		Variant: bundle.VariantLogical,
+		Bucket:  bucket,
+		Tactics: defaultTactics(),
+	}, nowSec)
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: %w", err)
+	}
+	if len(userID) == creds.UserIDSize {
+		tokRaw, _, err := sync.BundleToken(subSec, userID, devID)
+		if err != nil {
+			return nil, fmt.Errorf("bundle export: bundle_token: %w", err)
+		}
+		dc.BundleToken = tokRaw
+	}
+	sealed, err := bundle.SealDeviceCreds(rnd, boxPK, req.NetworkID[:], req.Seq, dc)
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: seal device creds: %w", err)
+	}
+	return &bundle.NetworkBundle{
+		Version:     1,
+		NetworkID:   bytes.Clone(req.NetworkID[:]),
+		Audience:    bundle.Audience{Kind: bundle.AudienceDevice, ID: bytes.Clone(devID)},
+		Seq:         req.Seq,
+		Created:     req.CreatedHLC,
+		NotAfter:    req.NotAfterHLC,
+		Chain:       req.ChainAUMs,
+		ChainHead:   bytes.Clone(req.ChainHead[:]),
+		View:        view,
+		DeviceCreds: sealed,
+	}, nil
+}
+
+func exportNodeBundle(
+	rnd io.Reader,
+	req BundleExportRequest,
+	compState *compile.State,
+	sec compile.IssuerSecrets,
+	credSec []byte,
+	nowSec int64,
+) (*bundle.NetworkBundle, error) {
+	nodeID := req.Audience.ID
+	if len(nodeID) != creds.NodeIDSize {
+		return nil, fmt.Errorf("bundle export: node_id must be %d bytes", creds.NodeIDSize)
+	}
+	ek := oplog.EntityKey{Type: oplog.EntityNode, ID: string(nodeID)}
+	if req.State.Revoked[ek] {
+		return nil, fmt.Errorf("bundle export: node %x is revoked", nodeID)
+	}
+	fields, ok := req.State.Entities[ek]
+	if !ok {
+		return nil, fmt.Errorf("bundle export: node %x not found", nodeID)
+	}
+	var boxPubRaw []byte
+	if raw, has := fields[oplog.NodeBoxKey]; has {
+		if err := cbor.Unmarshal(raw, &boxPubRaw); err != nil {
+			return nil, fmt.Errorf("bundle export: decode node box_key: %w", err)
+		}
+	}
+	if len(boxPubRaw) != crypto.BoxKeySize {
+		return nil, fmt.Errorf("bundle export: node %x has no valid 32-byte box_key", nodeID)
+	}
+	var boxPK crypto.BoxPublicKey
+	copy(boxPK[:], boxPubRaw)
+
+	slots, err := compile.NodeSlots(compState, sec, nodeID, nowSec)
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: node slots: %w", err)
+	}
+	knRaw, err := creds.NodeKey(credSec, nodeID)
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: node key: %w", err)
+	}
+	var kn [bundle.NodeKeySize]byte
+	copy(kn[:], knRaw)
+	zeroBytes(knRaw)
+	defer zeroBytes(kn[:])
+
+	nk, err := bundle.SealNodeKey(rnd, boxPK, req.NetworkID[:], nodeID, sec.SecretGen, kn)
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: seal node key: %w", err)
+	}
+
+	return &bundle.NetworkBundle{
+		Version:   1,
+		NetworkID: bytes.Clone(req.NetworkID[:]),
+		Audience:  bundle.Audience{Kind: bundle.AudienceNode, ID: bytes.Clone(nodeID)},
+		Seq:       req.Seq,
+		Created:   req.CreatedHLC,
+		NotAfter:  req.NotAfterHLC,
+		Chain:     req.ChainAUMs,
+		ChainHead: bytes.Clone(req.ChainHead[:]),
+		Ops:       filterNodeOps(req.OpSet, nodeID),
+		NodeKeys:  []bundle.NodeKeyBox{nk},
+		NodeSlots: slots,
+	}, nil
+}
+
+func filterNodeOps(set *oplog.Set, nodeID []byte) [][]byte {
+	if set == nil {
+		return nil
+	}
+	var out [][]byte
+	for _, h := range set.Hashes() {
+		copies, ok := set.Copies(h)
+		if !ok || len(copies) == 0 {
+			continue
+		}
+		op, err := oplog.Decode(copies[0])
+		if err != nil {
+			continue
+		}
+		if op.Body.Entity.Type == oplog.EntityUser || op.Body.Entity.Type == oplog.EntityDevice {
+			continue
+		}
+		if op.Body.Entity.Type == oplog.EntityAwgLease {
+			if leaseNode, has := op.Body.Fields[oplog.AwgLeaseNode]; has {
+				var ln []byte
+				if cbor.Unmarshal(leaseNode, &ln) == nil && !bytes.Equal(ln, nodeID) {
+					continue
+				}
+			}
+		}
+		out = append(out, copies[0])
+	}
+	return out
+}
+
+// ExportSubscription compiles third-party client subscription output using core/compile.
+func (CompileExporter) ExportSubscription(ctx context.Context, req SubExportRequest) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(req.UserID) != creds.UserIDSize {
+		return nil, fmt.Errorf("sub export: user_id must be 16 bytes, got %d", len(req.UserID))
+	}
+	if len(req.DeviceID) > 32 {
+		return nil, fmt.Errorf("sub export: device_id length %d exceeds 32 bytes", len(req.DeviceID))
+	}
+	format := req.Format
+	if format == "" {
+		format = "links"
+	}
+	if !slices.Contains(SupportedSubscriptionFormats, format) {
+		return nil, fmt.Errorf("sub export: unsupported format %q (supported: %v)", format, SupportedSubscriptionFormats)
+	}
+	if format == "xray" || format == "clash" {
+		return nil, fmt.Errorf("sub export: format %q is not yet supported by core/compile", format)
+	}
+	if req.State == nil {
+		return nil, errors.New("sub export: nil materialized state")
+	}
+	if len(req.MasterKey) != creds.MasterSecretSize {
+		return nil, errors.New("sub export: 32-byte master_secret is required (ensure owner.key is unlocked)")
+	}
+	if req.NowUnixSec > math.MaxInt64 {
+		return nil, creds.ErrBadInteger
+	}
+
+	compState, err := compile.FromOplog(req.State, compile.MetaFromOplog(req.State))
+	if err != nil {
+		return nil, fmt.Errorf("sub export: %w", err)
+	}
+	deviceID, err := resolveSubDeviceID(compState, req.UserID, req.DeviceID)
+	if err != nil {
+		return nil, fmt.Errorf("sub export: %w", err)
+	}
+
+	credSec, err := creds.CredSecret(req.MasterKey, req.NetworkID[:], 0)
+	if err != nil {
+		return nil, fmt.Errorf("sub export: cred_secret: %w", err)
+	}
+	defer zeroBytes(credSec)
+
+	pseudoSec, err := creds.PseudoSecret(req.MasterKey, req.NetworkID[:])
+	if err != nil {
+		return nil, fmt.Errorf("sub export: pseudo_secret: %w", err)
+	}
+	defer zeroBytes(pseudoSec)
+
+	sec := compile.IssuerSecrets{
+		PseudoSecret: pseudoSec,
+		CredSecrets:  map[uint64][]byte{0: credSec},
+		SecretGen:    0,
+	}
+	view, dc, err := compile.DeviceBundle(compState, sec, deviceID, compile.ViewInput{
+		Variant: bundle.VariantLogical,
+		Bucket:  []byte("default"),
+		Tactics: defaultTactics(),
+	}, int64(req.NowUnixSec))
+	if err != nil {
+		return nil, fmt.Errorf("sub export: %w", err)
+	}
+	sub, err := compile.Subscribe(view, dc)
+	if err != nil {
+		return nil, fmt.Errorf("sub export: %w", err)
+	}
+
+	switch format {
+	case "links":
+		payload := base64.StdEncoding.EncodeToString([]byte(strings.Join(sub.Links, "\n")))
+		return []byte(payload), nil
+	case "singbox":
+		return sub.SingBox, nil
+	case "awg":
+		if len(sub.AWG) == 0 {
+			return nil, errors.New("sub export: no awg entries in subscription")
+		}
+		confs := make([]string, len(sub.AWG))
+		for i, c := range sub.AWG {
+			confs[i] = c.Conf
+		}
+		return []byte(strings.Join(confs, "\n")), nil
+	default:
+		return nil, fmt.Errorf("sub export: unsupported format %q", format)
+	}
+}
+
+func resolveSubDeviceID(st *compile.State, userID, deviceID []byte) ([]byte, error) {
+	if len(deviceID) > 0 {
+		for _, d := range st.Devices {
+			if bytes.Equal(d.ID, deviceID) {
+				if !bytes.Equal(d.User, userID) {
+					return nil, fmt.Errorf("device %x does not belong to user %x", deviceID, userID)
+				}
+				return deviceID, nil
+			}
+		}
+		return nil, compile.ErrNoDevice
+	}
+	var candidates []compile.Device
+	for _, d := range st.Devices {
+		if bytes.Equal(d.User, userID) {
+			candidates = append(candidates, d)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("user %x has no active devices", userID)
+	}
+	slices.SortFunc(candidates, func(a, b compile.Device) int {
+		return cmp.Or(cmp.Compare(a.Slot, b.Slot), bytes.Compare(a.ID, b.ID))
+	})
+	return candidates[0].ID, nil
+}
+
+func hlcPhysicalSec(t uint64) int64 {
+	p := hlc.FromUint64(t).Physical()
+	if p <= 0 {
+		return 0
+	}
+	return p / 1000
+}
+
+func defaultTactics() bundle.Tactics {
+	return bundle.Tactics{
+		SoftExpiryMs: 72 * 3600 * 1000,
+		Probe: bundle.ProbeBudget{
+			HandshakesPerHour: 12,
+			BytesPerHour:      10 << 20,
+			ParallelTLSPerSNI: 2,
+			StaggerMs:         250,
+			NewTLSIntervalMs:  60_000,
+		},
+		Switching: bundle.Switching{
+			UpgradeGainPPM: 150_000,
+			UpgradeHoldMs:  300_000,
+			MinPathLifeMs:  600_000,
+			FreezeMs:       15_000,
+			MaxHops:        3,
+		},
+	}
+}
+
+// UnimplementedExporter validates request shape and returns ErrNotImplemented.
 type UnimplementedExporter struct{}
 
 // ExportBundle returns ErrNotImplemented.

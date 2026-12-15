@@ -45,7 +45,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Stderr:   stderr,
 		Now:      func() int64 { return time.Now().UnixMilli() },
 		Rand:     rand.Reader,
-		Exporter: UnimplementedExporter{},
+		Exporter: CompileExporter{Rand: rand.Reader},
 	}
 	if err := app.Execute(context.Background(), args); err != nil {
 		var exitErr *exitCodeError
@@ -158,7 +158,7 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 		a.Rand = rand.Reader
 	}
 	if a.Exporter == nil {
-		a.Exporter = UnimplementedExporter{}
+		a.Exporter = CompileExporter{Rand: a.Rand}
 	}
 
 	var g globalOpts

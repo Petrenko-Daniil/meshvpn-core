@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
@@ -769,7 +771,7 @@ func TestBundleAndSubExportInterface(t *testing.T) {
 	userHex := strings.Repeat("aa", 16)
 	devHex := strings.Repeat("bb", 16)
 
-	// Default UnimplementedExporter returns clear "not implemented yet" error.
+	// Explicit UnimplementedExporter returns clear "not implemented yet" error.
 	_, _, err := runCLI(t, nowMs, UnimplementedExporter{},
 		"--state-dir", stateDir, "bundle", "export", "--audience", "device", "--id", devHex)
 	if !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), "not implemented yet") {
@@ -779,6 +781,13 @@ func TestBundleAndSubExportInterface(t *testing.T) {
 		"--state-dir", stateDir, "sub", "export", "--user", userHex, "--format", "xray")
 	if !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), "not implemented yet") {
 		t.Fatalf("expected ErrNotImplemented for sub export, got %v", err)
+	}
+
+	// Default (nil) exporter uses CompileExporter and fails on missing device rather than ErrNotImplemented.
+	_, _, err = runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "bundle", "export", "--audience", "device", "--id", devHex)
+	if err == nil || errors.Is(err, ErrNotImplemented) {
+		t.Fatalf("expected real compile error for unknown device when Exporter is nil, got %v", err)
 	}
 
 	// Mock Exporter exercises wiring + 0600 file output.
@@ -923,6 +932,255 @@ func TestOfflineSigningKeyListAndHelp(t *testing.T) {
 		}
 		if !strings.Contains(hErrOut, "Usage:") {
 			t.Fatalf("help %v missing Usage: %q", helpArgs, hErrOut)
+		}
+	}
+}
+
+func setupExportTestNetwork(t *testing.T, stateDir string, nowMs int64) (nodeIDHex string, nodeBoxPriv crypto.BoxPrivateKey, userIDHex, devIDHex string, devBoxPriv crypto.BoxPrivateKey) {
+	t.Helper()
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "init", "--name", "export-real-net", "--no-passphrase"); err != nil {
+		t.Fatalf("init failed: %v\nstderr: %s", err, errOut)
+	}
+
+	nowMs += 1000
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "profile", "add",
+		"--id", "reality-main",
+		"--protocol", "vless",
+		"--param", "security=reality",
+		"--param", "sni=www.example.com",
+		"--param", "short_id=hex:0102"); err != nil {
+		t.Fatalf("profile add vless failed: %v\nstderr: %s", err, errOut)
+	}
+	nowMs += 1000
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "profile", "add",
+		"--id", "awg-main",
+		"--protocol", "awg",
+		"--param", "mtu=1360"); err != nil {
+		t.Fatalf("profile add awg failed: %v\nstderr: %s", err, errOut)
+	}
+
+	nowMs += 1000
+	nodeSignPriv, _, err := GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeSignPub := nodeSignPriv.Public()
+	var nodeBoxPub crypto.BoxPublicKey
+	nodeBoxPriv, nodeBoxPub, err = crypto.GenerateBoxKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, realityPub, _ := crypto.GenerateBoxKey(rand.Reader)
+	_, awgPub, _ := crypto.GenerateBoxKey(rand.Reader)
+	out, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "--json",
+		"node", "add",
+		"--sign-key", hex.EncodeToString(nodeSignPub[:]),
+		"--box-key", hex.EncodeToString(nodeBoxPub[:]),
+		"--role", "entry,exit",
+		"--overlay", "100.64.0.10",
+		"--endpoint", "ref=ep1,addr=192.0.2.10,port=443,profile=reality-main,bucket=default",
+		"--endpoint", "ref=ep-awg,addr=192.0.2.10,port=51820,profile=awg-main,bucket=default",
+		"--region", "EU",
+		"--reality-key", hex.EncodeToString(realityPub[:]),
+		"--reality-short-id", "0102",
+		"--awg-key", hex.EncodeToString(awgPub[:]),
+		"--awg-ipv6-pool", "fd6d:6573:6876::/64",
+		"--awg-obfs", "jc=4", "--awg-obfs", "jmin=8", "--awg-obfs", "jmax=50")
+	if err != nil {
+		t.Fatalf("node add failed: %v\nstderr: %s", err, errOut)
+	}
+	var nodeResp struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &nodeResp); err != nil {
+		t.Fatal(err)
+	}
+
+	nowMs += 1000
+	out, errOut, err = runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "--json", "user", "add", "--name", "Alice")
+	if err != nil {
+		t.Fatalf("user add failed: %v\nstderr: %s", err, errOut)
+	}
+	var userResp struct {
+		UserID string `json:"user_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &userResp); err != nil {
+		t.Fatal(err)
+	}
+
+	nowMs += 1000
+	var devBoxPub crypto.BoxPublicKey
+	devBoxPriv, devBoxPub, err = crypto.GenerateBoxKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, err = runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "--json",
+		"device", "add",
+		"--user", userResp.UserID,
+		"--box-key", hex.EncodeToString(devBoxPub[:]),
+		"--kind", "linux",
+		"--label", "alice-laptop")
+	if err != nil {
+		t.Fatalf("device add failed: %v\nstderr: %s", err, errOut)
+	}
+	var devResp struct {
+		DeviceID string `json:"device_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &devResp); err != nil {
+		t.Fatal(err)
+	}
+	return nodeResp.NodeID, nodeBoxPriv, userResp.UserID, devResp.DeviceID, devBoxPriv
+}
+
+func TestBundleExportDeviceAndNodeReal(t *testing.T) {
+	nowMs := int64(1_700_000_000_000)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	nodeIDHex, nodeBoxPriv, _, devIDHex, devBoxPriv := setupExportTestNetwork(t, stateDir, nowMs)
+	nowMs += 10_000
+
+	w, err := OpenWorkspace(stateDir, func() int64 { return nowMs }, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID, err := w.NetworkID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeIDBytes, _ := hex.DecodeString(nodeIDHex)
+	devIDBytes, _ := hex.DecodeString(devIDHex)
+
+	// Export device bundle using default CompileExporter (nil passed to runCLI).
+	devBundlePath := filepath.Join(t.TempDir(), "device.bundle")
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "bundle", "export",
+		"--audience", "device", "--id", devIDHex, "--ttl", "1h", "--out", devBundlePath); err != nil {
+		t.Fatalf("device bundle export failed: %v\nstderr: %s", err, errOut)
+	}
+	assertMode0600(t, devBundlePath)
+	rawDevBundle, err := os.ReadFile(devBundlePath) //nolint:gosec // G304: test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifiedDev, err := bundle.Verify(
+		rawDevBundle,
+		bundle.Recipient{
+			NetworkID: netID[:],
+			Kind:      bundle.AudienceDevice,
+			ID:        devIDBytes,
+			BoxKey:    devBoxPriv[:],
+		},
+		nil,
+		uint64(hlc.New(nowMs+1000, 0)),
+	)
+	if err != nil {
+		t.Fatalf("verify exported device bundle: %v", err)
+	}
+	if verifiedDev.Bundle.View == nil || len(verifiedDev.Bundle.View.Entries) == 0 {
+		t.Fatalf("expected non-empty view.entries, got %+v", verifiedDev.Bundle.View)
+	}
+	if verifiedDev.Creds == nil || len(verifiedDev.Creds.Creds) == 0 {
+		t.Fatalf("expected non-empty sealed Creds")
+	}
+
+	// Export node bundle using default CompileExporter.
+	nodeBundlePath := filepath.Join(t.TempDir(), "node.bundle")
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "bundle", "export",
+		"--audience", "node", "--id", nodeIDHex, "--ttl", "1h", "--out", nodeBundlePath); err != nil {
+		t.Fatalf("node bundle export failed: %v\nstderr: %s", err, errOut)
+	}
+	assertMode0600(t, nodeBundlePath)
+	rawNodeBundle, err := os.ReadFile(nodeBundlePath) //nolint:gosec // G304: test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifiedNode, err := bundle.Verify(
+		rawNodeBundle,
+		bundle.Recipient{
+			NetworkID: netID[:],
+			Kind:      bundle.AudienceNode,
+			ID:        nodeIDBytes,
+			BoxKey:    nodeBoxPriv[:],
+		},
+		nil,
+		uint64(hlc.New(nowMs+1000, 0)),
+	)
+	if err != nil {
+		t.Fatalf("verify exported node bundle: %v", err)
+	}
+	if verifiedNode.Bundle.NodeSlots == nil || len(verifiedNode.Bundle.NodeSlots.Slots) != 1 {
+		t.Fatalf("expected 1 NodeSlots slot for node, got %+v", verifiedNode.Bundle.NodeSlots)
+	}
+	if len(verifiedNode.Bundle.Ops) == 0 {
+		t.Fatalf("expected Ops in node bundle")
+	}
+	if len(verifiedNode.NodeKeys) == 0 {
+		t.Fatalf("expected opened NodeKeys in verified node bundle")
+	}
+}
+
+func TestSubExportReal(t *testing.T) {
+	nowMs := int64(1_700_000_000_000)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	_, _, userIDHex, devIDHex, _ := setupExportTestNetwork(t, stateDir, nowMs)
+	nowMs += 10_000
+
+	// 1. links format (user-level fallback to lowest active device).
+	linksOut, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--format", "links")
+	if err != nil {
+		t.Fatalf("sub export links failed: %v\nstderr: %s", err, errOut)
+	}
+	decodedLinks, err := base64.StdEncoding.DecodeString(strings.TrimSpace(linksOut))
+	if err != nil {
+		t.Fatalf("decode base64 links output: %v\nraw: %q", err, linksOut)
+	}
+	if !strings.Contains(string(decodedLinks), "vless://") || !strings.Contains(string(decodedLinks), "192.0.2.10:443") {
+		t.Fatalf("unexpected decoded links output: %q", string(decodedLinks))
+	}
+
+	// 2. singbox format with explicit --device.
+	sbOut, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--device", devIDHex, "--format", "singbox")
+	if err != nil {
+		t.Fatalf("sub export singbox failed: %v\nstderr: %s", err, errOut)
+	}
+	var sbDoc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal([]byte(sbOut), &sbDoc); err != nil {
+		t.Fatalf("decode singbox json: %v\nraw: %s", err, sbOut)
+	}
+	if len(sbDoc.Outbounds) == 0 {
+		t.Fatalf("expected non-empty singbox outbounds: %s", sbOut)
+	}
+
+	// 3. awg format writing to 0600 file.
+	awgFile := filepath.Join(t.TempDir(), "awg.conf")
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--device", devIDHex, "--format", "awg", "--out", awgFile); err != nil {
+		t.Fatalf("sub export awg failed: %v\nstderr: %s", err, errOut)
+	}
+	assertMode0600(t, awgFile)
+	awgBytes, err := os.ReadFile(awgFile) //nolint:gosec // G304: test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(awgBytes), "[Interface]") || !strings.Contains(string(awgBytes), "[Peer]") {
+		t.Fatalf("unexpected awg output: %q", string(awgBytes))
+	}
+
+	// 4. Unsupported formats fail clearly instead of returning empty payloads.
+	for _, f := range []string{"xray", "clash"} {
+		if _, _, err := runCLI(t, nowMs, nil,
+			"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--format", f); err == nil {
+			t.Fatalf("expected unsupported error for format %s", f)
 		}
 	}
 }

@@ -30,6 +30,7 @@ const (
 	ParamFP       = "fp"       // uTLS fingerprint for third-party clients, default "chrome"
 	ParamObfs     = "obfs"     // Hysteria2 obfuscation: "" or "salamander"
 	ParamMTU      = "mtu"      // AWG MTU, default DefaultMTU
+	ParamDNS      = "dns"      // AWG tunnel DNS resolver IP literal(s), comma-separated; optional
 
 	// Public node parameters added at projection.
 	ParamPBK  = "pbk"  // bytes: Reality or AWG server public key

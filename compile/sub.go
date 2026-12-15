@@ -313,6 +313,16 @@ func hy2Outbound(e entry) (map[string]any, bool) {
 	}, true
 }
 
+// awgConf renders a wg-quick style AmneziaWG v1.0 configuration.
+//
+// DNS is emitted when the view entry supplies ParamDNS ("dns") in
+// Transport.Params. When absent, DNS is omitted: bundle.ClientView has no
+// dedicated tunnel-resolver field yet, and meshd/meshbox does not run a DNS
+// listener on the AWG host-1 server tunnel address, so pointing DNS at host 1
+// would break resolution.
+//
+// Only AWG v1.0 obfuscation parameters (Jc, Jmin, Jmax, S1, S2, H1-H4) are
+// emitted; v1.5/v2.0 parameters (S3, S4, I1-I5) are ignored by parseObfs.
 func awgConf(e entry) (string, error) {
 	if len(e.cred.Secret) != 32 {
 		return "", fmt.Errorf("awg secret must be 32 bytes")
@@ -327,6 +337,10 @@ func awgConf(e entry) (string, error) {
 	if len(addrs) == 0 {
 		return "", fmt.Errorf("awg credential has no address")
 	}
+	dnsAddrs, err := parseDNS(e.p)
+	if err != nil {
+		return "", err
+	}
 	obfs, err := parseObfs(e.p)
 	if err != nil {
 		return "", err
@@ -334,6 +348,9 @@ func awgConf(e entry) (string, error) {
 	mtu, _ := e.p[ParamMTU].Value().(uint64)
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "[Interface]\nPrivateKey = %s\nAddress = %s\n", base64.StdEncoding.EncodeToString(e.cred.Secret), strings.Join(addrs, ", "))
+	if len(dnsAddrs) > 0 {
+		fmt.Fprintf(&b, "DNS = %s\n", strings.Join(dnsAddrs, ", "))
+	}
 	if mtu != 0 {
 		fmt.Fprintf(&b, "MTU = %d\n", mtu)
 	}
@@ -344,4 +361,29 @@ func awgConf(e entry) (string, error) {
 	fmt.Fprintf(&b, "\n[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = %s\nPersistentKeepalive = %d\n",
 		base64.StdEncoding.EncodeToString(bytesParam(e.p, ParamPBK)), e.host, AWGKeepalive)
 	return b.String(), nil
+}
+
+func parseDNS(p map[string]bundle.Scalar) ([]string, error) {
+	v, ok := p[ParamDNS]
+	if !ok {
+		return nil, nil
+	}
+	raw, ok := v.Value().(string)
+	if !ok {
+		return nil, fmt.Errorf("awg dns: must be a string")
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		s := strings.TrimSpace(part)
+		addr, err := netip.ParseAddr(s)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("awg dns: invalid address %q", s)
+		}
+		out = append(out, addr.String())
+	}
+	return out, nil
 }

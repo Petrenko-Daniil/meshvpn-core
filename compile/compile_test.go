@@ -465,6 +465,82 @@ func TestSingBoxProfile(t *testing.T) {
 	}
 }
 
+func TestAWGDNSAndV1Params(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	baseView, c := out.views[string(devA)], out.creds[string(devA)]
+	awgIdx := slices.IndexFunc(baseView.Entries, func(e bundle.EntryPoint) bool { return e.Transport.Protocol == ProtoAWG })
+	if awgIdx < 0 {
+		t.Fatal("fixture has no AWG entry")
+	}
+
+	withParams := func(extra map[string]bundle.Scalar) (*Subscription, error) {
+		v := *baseView
+		v.Entries = slices.Clone(baseView.Entries)
+		e := v.Entries[awgIdx]
+		e.Transport.Params = maps.Clone(e.Transport.Params)
+		maps.Copy(e.Transport.Params, extra)
+		v.Entries[awgIdx] = e
+		return Subscribe(&v, c)
+	}
+
+	// Without ParamDNS in the view, DNS line is omitted (node does not serve DNS on host 1).
+	baseSub := must(Subscribe(baseView, c))
+	if strings.Contains(baseSub.AWG[0].Conf, "DNS =") {
+		t.Fatalf("unexpected DNS line when view has no dns param:\n%s", baseSub.AWG[0].Conf)
+	}
+
+	// With ParamDNS set on the entry, DNS = line is emitted with canonical IP literals.
+	subSingle := must(withParams(map[string]bundle.Scalar{ParamDNS: bundle.Text("192.0.2.53")}))
+	if !strings.Contains(subSingle.AWG[0].Conf, "\nDNS = 192.0.2.53\n") {
+		t.Fatalf("missing DNS line:\n%s", subSingle.AWG[0].Conf)
+	}
+	subMulti := must(withParams(map[string]bundle.Scalar{ParamDNS: bundle.Text(" 192.0.2.53 , 2001:db8::53 ")}))
+	if !strings.Contains(subMulti.AWG[0].Conf, "\nDNS = 192.0.2.53, 2001:db8::53\n") {
+		t.Fatalf("missing multi-DNS line:\n%s", subMulti.AWG[0].Conf)
+	}
+	subBlank := must(withParams(map[string]bundle.Scalar{ParamDNS: bundle.Text("   ")}))
+	if strings.Contains(subBlank.AWG[0].Conf, "DNS =") {
+		t.Fatalf("blank DNS param should omit DNS line:\n%s", subBlank.AWG[0].Conf)
+	}
+
+	// Invalid ParamDNS values are rejected (no INI injection or non-IP text).
+	for _, bad := range []bundle.Scalar{
+		bundle.Text("dns.example.com"),
+		bundle.Text("192.0.2.53\nPostUp = evil"),
+		bundle.Text("fe80::1%eth0"),
+		bundle.Uint(53),
+	} {
+		if _, err := withParams(map[string]bundle.Scalar{ParamDNS: bad}); err == nil {
+			t.Fatalf("expected error for invalid ParamDNS %#v", bad)
+		}
+	}
+
+	// Only AWG v1.0 parameters (Jc, Jmin, Jmax, S1, S2, H1-H4) are emitted;
+	// v1.5/v2.0 keys (S3, S4, I1-I5) are ignored.
+	subExtra := must(withParams(map[string]bundle.Scalar{
+		"S3": bundle.Uint(10),
+		"S4": bundle.Uint(20),
+		"s3": bundle.Uint(11),
+		"I1": bundle.Text("<b 0xdeadbeef>"),
+		"I2": bundle.Text("<t>"),
+		"I3": bundle.Text("<r 16>"),
+		"I4": bundle.Text("<c>"),
+		"I5": bundle.Text("<b 0x00>"),
+	}))
+	conf := subExtra.AWG[0].Conf
+	for _, want := range []string{"Jc = 4", "Jmin = 40", "Jmax = 70", "S1 = 15", "S2 = 30", "H1 = 11", "H2 = 22", "H3 = 33", "H4 = 44"} {
+		if !strings.Contains(conf, "\n"+want+"\n") {
+			t.Fatalf("missing v1.0 param %q in:\n%s", want, conf)
+		}
+	}
+	for _, forbid := range []string{"S3", "S4", "I1", "I2", "I3", "I4", "I5"} {
+		if strings.Contains(conf, forbid+" =") || strings.Contains(conf, strings.ToLower(forbid)+" =") {
+			t.Fatalf("unexpected non-v1.0 AWG param %q in:\n%s", forbid, conf)
+		}
+	}
+}
+
 func TestMetaFromOplogMatchesManualMeta(t *testing.T) {
 	f := newFixture(t)
 	s := oplog.NewSet()

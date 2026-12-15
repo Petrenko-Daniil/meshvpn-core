@@ -1,5 +1,53 @@
 {
+  "dns": {
+    "final": "tunnel",
+    "servers": [
+      {
+        "detour": "proxy",
+        "server": "1.1.1.1",
+        "server_port": 53,
+        "tag": "tunnel",
+        "type": "tcp"
+      }
+    ]
+  },
+  "inbounds": [
+    {
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "auto_route": true,
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+    }
+  ],
+  "log": {
+    "level": "warn"
+  },
   "outbounds": [
+    {
+      "default": "auto",
+      "outbounds": [
+        "auto",
+        "EU-hysteria2-652d687932",
+        "EU-reality-vision-652d766973696f6e"
+      ],
+      "tag": "proxy",
+      "type": "selector"
+    },
+    {
+      "interval": "3m",
+      "outbounds": [
+        "EU-hysteria2-652d687932",
+        "EU-reality-vision-652d766973696f6e"
+      ],
+      "tag": "auto",
+      "tolerance": 50,
+      "type": "urltest",
+      "url": "https://www.gstatic.com/generate_204"
+    },
     {
       "password": "<secret-032>",
       "server": "192.0.2.10",
@@ -39,29 +87,26 @@
       "uuid": "<secret-034>"
     },
     {
-      "server": "192.0.2.10",
-      "server_port": 2053,
-      "tag": "EU-xhttp-652d7868747470",
-      "tls": {
-        "enabled": true,
-        "reality": {
-          "enabled": true,
-          "public_key": "ERERERERERERERERERERERERERERERERERERERERERE",
-          "short_id": "abcd"
-        },
-        "server_name": "www.example.com",
-        "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
-        }
-      },
-      "transport": {
-        "mode": "packet-up",
-        "path": "/x7",
-        "type": "xhttp"
-      },
-      "type": "vless",
-      "uuid": "<secret-034>"
+      "tag": "direct",
+      "type": "direct"
     }
-  ]
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "final": "proxy",
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "action": "hijack-dns",
+        "protocol": "dns"
+      },
+      {
+        "action": "route",
+        "ip_is_private": true,
+        "outbound": "direct"
+      }
+    ]
+  }
 }

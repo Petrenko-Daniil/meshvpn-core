@@ -357,6 +357,11 @@ func TestSubscribeSkips(t *testing.T) {
 	f := newFixture(t)
 	out := compileAll(t, f, f.state(t, f.ops), tNow)
 	v, c := *out.views[string(devA)], out.creds[string(devA)]
+	// Baseline fixture skips XHTTP from sing-box while keeping its share link.
+	base := must(Subscribe(&v, c))
+	if len(base.Skipped) != 1 || !strings.Contains(base.Skipped[0], "xhttp") || len(base.Links) != 3 {
+		t.Fatalf("baseline: skipped %q, %d links", base.Skipped, len(base.Links))
+	}
 	v.Entries = slices.Clone(v.Entries)
 	hy := slices.IndexFunc(v.Entries, func(e bundle.EntryPoint) bool { return e.Transport.Protocol == ProtoHysteria2 })
 	e := v.Entries[hy]
@@ -364,13 +369,99 @@ func TestSubscribeSkips(t *testing.T) {
 	delete(e.Transport.Params, ParamSPKI)
 	v.Entries[hy] = e
 	sub := must(Subscribe(&v, c))
-	if len(sub.Skipped) != 1 || !strings.Contains(sub.Skipped[0], "SPKI") || len(sub.Links) != 3 {
+	if len(sub.Skipped) != 2 || !strings.Contains(sub.Skipped[0], "SPKI") || !strings.Contains(sub.Skipped[1], "xhttp") || len(sub.Links) != 3 {
 		t.Fatalf("no SPKI: skipped %q, %d links", sub.Skipped, len(sub.Links))
 	}
 	e.Transport.Params[ParamObfs] = bundle.Text("salamander")
 	sub = must(Subscribe(&v, c))
-	if len(sub.Skipped) != 1 || !strings.Contains(sub.Skipped[0], "obfs") || len(sub.Links) != 2 {
+	if len(sub.Skipped) != 2 || !strings.Contains(sub.Skipped[0], "obfs") || !strings.Contains(sub.Skipped[1], "xhttp") || len(sub.Links) != 2 {
 		t.Fatalf("salamander: skipped %q, %d links", sub.Skipped, len(sub.Links))
+	}
+}
+
+func TestSingBoxProfile(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	v, c := out.views[string(devA)], out.creds[string(devA)]
+	sub := must(Subscribe(v, c))
+
+	// Determinism: repeated calls produce identical bytes.
+	if again := must(Subscribe(v, c)); !bytes.Equal(sub.SingBox, again.SingBox) {
+		t.Fatalf("SingBox output is not deterministic")
+	}
+
+	var cfg struct {
+		Log       map[string]any   `json:"log"`
+		DNS       map[string]any   `json:"dns"`
+		Inbounds  []map[string]any `json:"inbounds"`
+		Outbounds []map[string]any `json:"outbounds"`
+		Route     map[string]any   `json:"route"`
+	}
+	if err := json.Unmarshal(sub.SingBox, &cfg); err != nil {
+		t.Fatalf("unmarshal SingBox: %v", err)
+	}
+
+	// TUN inbound with auto_route and strict_route.
+	if len(cfg.Inbounds) != 1 || cfg.Inbounds[0]["type"] != "tun" ||
+		cfg.Inbounds[0]["auto_route"] != true || cfg.Inbounds[0]["strict_route"] != true {
+		t.Fatalf("unexpected tun inbound: %#v", cfg.Inbounds)
+	}
+
+	// Outbounds: selector("proxy"), urltest("auto"), hysteria2, vless reality-vision, direct; no xhttp.
+	var tags []string
+	for _, ob := range cfg.Outbounds {
+		tag, _ := ob["tag"].(string)
+		tags = append(tags, tag)
+		if tr, ok := ob["transport"].(map[string]any); ok && tr["type"] == "xhttp" {
+			t.Fatalf("xhttp outbound must be excluded from SingBox: %#v", ob)
+		}
+	}
+	wantTags := []string{"proxy", "auto", "EU-hysteria2-652d687932", "EU-reality-vision-652d766973696f6e", "direct"}
+	if !slices.Equal(tags, wantTags) {
+		t.Fatalf("outbound tags = %v, want %v", tags, wantTags)
+	}
+	// XHTTP link is still present in Links.
+	if !slices.ContainsFunc(sub.Links, func(l string) bool { return strings.Contains(l, "type=xhttp") }) {
+		t.Fatalf("xhttp link missing from sub.Links: %v", sub.Links)
+	}
+
+	// DNS section routes the tunnel resolver through the selector.
+	servers, _ := cfg.DNS["servers"].([]any)
+	if len(servers) != 1 {
+		t.Fatalf("dns servers = %#v", cfg.DNS)
+	}
+	srv, _ := servers[0].(map[string]any)
+	if srv["detour"] != "proxy" || srv["server"] != DefaultTunnelDNS || cfg.DNS["final"] != srv["tag"] {
+		t.Fatalf("unexpected dns config: %#v", cfg.DNS)
+	}
+
+	// Route has auto_detect_interface and final = selector.
+	if cfg.Route["auto_detect_interface"] != true || cfg.Route["final"] != "proxy" {
+		t.Fatalf("unexpected route: %#v", cfg.Route)
+	}
+
+	// Zero-proxy edge case: only AWG + XHTTP entries produce valid JSON with no empty urltest or direct detour.
+	vOnly := *v
+	vOnly.Entries = nil
+	for _, e := range v.Entries {
+		if e.Transport.Protocol == ProtoAWG || text(e.Transport.Params, ParamNetwork) == "xhttp" {
+			vOnly.Entries = append(vOnly.Entries, e)
+		}
+	}
+	subOnly := must(Subscribe(&vOnly, c))
+	var emptyCfg map[string]any
+	if err := json.Unmarshal(subOnly.SingBox, &emptyCfg); err != nil {
+		t.Fatalf("zero-proxy SingBox invalid JSON: %v", err)
+	}
+	for _, rawOb := range emptyCfg["outbounds"].([]any) {
+		ob := rawOb.(map[string]any)
+		if ob["type"] == "urltest" {
+			t.Fatalf("zero-proxy SingBox must not emit empty urltest: %#v", ob)
+		}
+	}
+	emptyDNS := emptyCfg["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+	if _, hasDetour := emptyDNS["detour"]; hasDetour {
+		t.Fatalf("zero-proxy SingBox must not detour DNS to direct: %#v", emptyDNS)
 	}
 }
 

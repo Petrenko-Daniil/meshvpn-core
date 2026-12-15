@@ -23,8 +23,11 @@ type Subscription struct {
 	Links []string
 	// AWG holds one wg-quick style .conf per AmneziaWG entry.
 	AWG []AWGConfig
-	// SingBox is a sing-box JSON document {"outbounds": [...]} with the
-	// VLESS and Hysteria2 outbounds (AWG is delivered as .conf only).
+	// SingBox is a complete runnable sing-box (>= 1.13) JSON profile with a
+	// tun inbound, selector/urltest groups over the VLESS Reality-Vision and
+	// Hysteria2 outbounds plus direct, a tunnel DNS resolver, and route rules
+	// (XHTTP is excluded because upstream sing-box has no xhttp transport; AWG
+	// is delivered as .conf only).
 	SingBox []byte
 	// Skipped lists entries that could not be expressed for third-party
 	// clients, as "<name>: <reason>".
@@ -37,18 +40,26 @@ type AWGConfig struct {
 	Conf string
 }
 
-// AWGKeepalive is the PersistentKeepalive written into AWG configs.
-const AWGKeepalive = 25
+// Defaults used in rendered third-party subscriptions.
+const (
+	// AWGKeepalive is the PersistentKeepalive written into AWG configs.
+	AWGKeepalive = 25
+	// DefaultTunnelDNS is the IP-literal DNS resolver reached through the
+	// tunnel in sing-box profiles (matches docs/CLIENT.md §11.2).
+	DefaultTunnelDNS = "1.1.1.1"
+)
 
 // Subscribe renders the third-party subscription of a device from its view
 // and credentials (as produced by DeviceBundle). Entries without a
 // credential are left out silently; entries that a third-party client
 // cannot use are listed in Skipped:
+//   - VLESS + XHTTP in sing-box (upstream sing-box has no xhttp transport;
+//     the vless:// link is still emitted);
 //   - Hysteria2 with salamander obfuscation (the obfs password is node-local,
 //     never in the log or the view);
 //   - Hysteria2 in sing-box without the SPKI pin (Node.hysteria2.public_key):
-//     sing-box pins public keys, not certificates, and insecure TLS is never
-//     emitted.
+//     sing-box pins public keys (requires sing-box >= 1.13), not leaf
+//     certificates, and insecure TLS is never emitted.
 func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, error) {
 	byTarget := map[string]*bundle.NodeCred{}
 	for i := range c.Creds {
@@ -59,7 +70,8 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 		regions[string(n.Ref)] = n.Region
 	}
 	sub := &Subscription{}
-	outbounds := []map[string]any{}
+	var proxies []map[string]any
+	var proxyTags []string
 	for _, e := range v.Entries {
 		nc := byTarget[string(e.Ref)]
 		if nc == nil {
@@ -79,13 +91,21 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 			addr: addr, port: e.Port, p: e.Transport.Params, cred: nc,
 		}
 		switch kind {
-		case node.RealityVision, node.XHTTP:
+		case node.RealityVision:
 			id, err := uuidOf(nc.Secret)
 			if err != nil {
 				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
 			}
 			sub.Links = append(sub.Links, vlessLink(ep, kind, id))
-			outbounds = append(outbounds, vlessOutbound(ep, kind, id))
+			proxies = append(proxies, vlessOutbound(ep, id))
+			proxyTags = append(proxyTags, ep.name)
+		case node.XHTTP:
+			id, err := uuidOf(nc.Secret)
+			if err != nil {
+				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
+			}
+			sub.Links = append(sub.Links, vlessLink(ep, kind, id))
+			sub.Skipped = append(sub.Skipped, ep.name+": sing-box: xhttp transport is not supported by upstream sing-box")
 		case node.Hysteria2:
 			if text(ep.p, ParamObfs) != "" {
 				sub.Skipped = append(sub.Skipped, ep.name+": hysteria2 obfs password is not available to clients")
@@ -93,7 +113,8 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 			}
 			sub.Links = append(sub.Links, hy2Link(ep))
 			if ob, ok := hy2Outbound(ep); ok {
-				outbounds = append(outbounds, ob)
+				proxies = append(proxies, ob)
+				proxyTags = append(proxyTags, ep.name)
 			} else {
 				sub.Skipped = append(sub.Skipped, ep.name+": sing-box: no hysteria2 SPKI pin")
 			}
@@ -105,12 +126,90 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 			sub.AWG = append(sub.AWG, AWGConfig{Name: ep.name, Conf: conf})
 		}
 	}
-	doc, err := json.MarshalIndent(map[string]any{"outbounds": outbounds}, "", "  ")
+	doc, err := json.MarshalIndent(singBoxProfile(proxies, proxyTags), "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("compile: sing-box: %w", err)
 	}
 	sub.SingBox = append(doc, '\n')
 	return sub, nil
+}
+
+const (
+	sbTagTUN    = "tun-in"
+	sbTagProxy  = "proxy"
+	sbTagAuto   = "auto"
+	sbTagDirect = "direct"
+	sbTagDNS    = "tunnel"
+)
+
+func singBoxProfile(proxies []map[string]any, proxyTags []string) map[string]any {
+	outbounds := make([]map[string]any, 0, len(proxies)+3)
+	dnsServer := map[string]any{
+		"type":        "tcp",
+		"tag":         sbTagDNS,
+		"server":      DefaultTunnelDNS,
+		"server_port": 53,
+	}
+	if len(proxyTags) > 0 {
+		selTags := make([]string, 0, len(proxyTags)+1)
+		selTags = append(selTags, sbTagAuto)
+		selTags = append(selTags, proxyTags...)
+		outbounds = append(outbounds,
+			map[string]any{
+				"type":      "selector",
+				"tag":       sbTagProxy,
+				"outbounds": selTags,
+				"default":   sbTagAuto,
+			},
+			map[string]any{
+				"type":      "urltest",
+				"tag":       sbTagAuto,
+				"outbounds": proxyTags,
+				"url":       "https://www.gstatic.com/generate_204",
+				"interval":  "3m",
+				"tolerance": 50,
+			},
+		)
+		outbounds = append(outbounds, proxies...)
+		dnsServer["detour"] = sbTagProxy
+	} else {
+		outbounds = append(outbounds, map[string]any{
+			"type":      "selector",
+			"tag":       sbTagProxy,
+			"outbounds": []string{sbTagDirect},
+			"default":   sbTagDirect,
+		})
+	}
+	outbounds = append(outbounds, map[string]any{
+		"type": "direct",
+		"tag":  sbTagDirect,
+	})
+	return map[string]any{
+		"log": map[string]any{"level": "warn"},
+		"dns": map[string]any{
+			"servers": []map[string]any{dnsServer},
+			"final":   sbTagDNS,
+		},
+		"inbounds": []map[string]any{
+			{
+				"type":         "tun",
+				"tag":          sbTagTUN,
+				"address":      []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
+				"auto_route":   true,
+				"strict_route": true,
+			},
+		},
+		"outbounds": outbounds,
+		"route": map[string]any{
+			"auto_detect_interface": true,
+			"rules": []map[string]any{
+				{"action": "sniff"},
+				{"protocol": "dns", "action": "hijack-dns"},
+				{"ip_is_private": true, "action": "route", "outbound": sbTagDirect},
+			},
+			"final": sbTagProxy,
+		},
+	}
 }
 
 type entry struct {
@@ -169,9 +268,10 @@ func vlessLink(e entry, kind node.TransportKind, id string) string {
 	return "vless://" + id + "@" + e.host.String() + "?" + q.Encode() + "#" + url.PathEscape(e.name)
 }
 
-func vlessOutbound(e entry, kind node.TransportKind, id string) map[string]any {
-	ob := map[string]any{
+func vlessOutbound(e entry, id string) map[string]any {
+	return map[string]any{
 		"type": "vless", "tag": e.name, "server": e.addr.String(), "server_port": e.port, "uuid": id,
+		"flow": orDefault(text(e.p, ParamFlow), DefaultFlow),
 		"tls": map[string]any{
 			"enabled": true, "server_name": text(e.p, ParamSNI),
 			"utls": map[string]any{"enabled": true, "fingerprint": orDefault(text(e.p, ParamFP), DefaultFP)},
@@ -182,12 +282,6 @@ func vlessOutbound(e entry, kind node.TransportKind, id string) map[string]any {
 			},
 		},
 	}
-	if kind == node.XHTTP {
-		ob["transport"] = map[string]any{"type": "xhttp", "path": text(e.p, ParamPath), "mode": text(e.p, ParamMode)}
-	} else {
-		ob["flow"] = orDefault(text(e.p, ParamFlow), DefaultFlow)
-	}
-	return ob
 }
 
 func hy2Link(e entry) string {

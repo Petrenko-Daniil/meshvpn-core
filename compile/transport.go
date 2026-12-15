@@ -205,7 +205,12 @@ func serverParams(n *Node, kind node.TransportKind, params map[string]bundle.Sca
 		}
 		tp.Reality = r
 		if kind == node.XHTTP {
-			tp.XHTTP = &node.XHTTPParams{Path: text(params, ParamPath), Mode: node.XHTTPMode(text(params, ParamMode))}
+			mode := node.XHTTPMode(text(params, ParamMode))
+			if mode != node.XHTTPStreamUp && mode != node.XHTTPPacketUp {
+				// One bad profile must not invalidate the whole DesiredNode.
+				return tp, fmt.Errorf("%w: xhttp mode %q unknown", errSkip, mode)
+			}
+			tp.XHTTP = &node.XHTTPParams{Path: text(params, ParamPath), Mode: mode}
 		}
 	case node.Hysteria2:
 		if n.Hysteria2 == nil {

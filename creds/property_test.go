@@ -250,6 +250,7 @@ func TestPropAWGAllocateAndResolve(t *testing.T) {
 				OpHash: genN(32).Draw(t, "op_hash"), HLC: uint64(rapid.IntRange(0, 3).Draw(t, "hlc")), //nolint:gosec // G115: small
 				Author: genN(32).Draw(t, "author"), UID: uid, D: d, CD: cd, IPv4: ip,
 				Tombstone: i > 0 && rapid.Bool().Draw(t, "tombstone"),
+				Anchored:  rapid.Bool().Draw(t, "anchored"),
 			})
 		}
 		inst1, conf1 := must2(t, pool, leases)
@@ -257,6 +258,22 @@ func TestPropAWGAllocateAndResolve(t *testing.T) {
 		inst2, conf2 := must2(t, pool, perm)
 		if !reflect.DeepEqual(inst1, inst2) || !reflect.DeepEqual(conf1, conf2) {
 			t.Fatal("Resolve depends on lease order")
+		}
+		// Compute each peer's LWW winner to verify anchored beats unanchored in conflicts.
+		winners := map[Peer]Lease{}
+		for _, l := range leases {
+			var peer Peer
+			copy(peer.UID[:], l.UID)
+			peer.D, peer.CD = l.D, l.CD
+			cur, ok := winners[peer]
+			if !ok || compareLWW(leaseKey{l.HLC, l.Author, l.OpHash}, leaseKey{cur.HLC, cur.Author, cur.OpHash}) > 0 {
+				winners[peer] = l
+			}
+		}
+		for _, c := range conf1 {
+			if !winners[c.LostTo].Anchored && winners[c.Peer].Anchored {
+				t.Fatalf("unanchored peer %v beat anchored peer %v on %v", c.LostTo, c.Peer, c.IPv4)
+			}
 		}
 		seen := map[netip.Addr]bool{}
 		for _, e := range inst1 {

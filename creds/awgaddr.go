@@ -165,6 +165,7 @@ type Lease struct {
 	CD        uint64     // per-slot rotation counter c_d
 	IPv4      netip.Addr // ignored when Tombstone is set
 	Tombstone bool
+	Anchored  bool // true iff Put satisfies the HLC lower bound (spec/oplog §5.1)
 }
 
 // Installed is a peer the node installs with its addresses.
@@ -216,9 +217,11 @@ func checkLease(p Pool, l Lease) error {
 
 // Resolve computes the node view of pinned leases (ADR-0018). Per peer the
 // lease with the larger (HLC, author, op hash) wins (LWW, §4.5). Per address
-// the peer whose winning lease has the smaller (HLC, op hash) is installed;
-// the others are returned as conflicts. Both results are sorted by
-// (uid, d, c_d). The result does not depend on the order of leases.
+// an anchored lease beats any unanchored lease regardless of HLC (HLC lower
+// bound, spec/oplog §5.1); within one class the peer whose winning lease has
+// the smaller (HLC, op hash, peer) is installed; the others are returned as
+// conflicts. Both results are sorted by (uid, d, c_d). The result does not
+// depend on the order of leases.
 func (p Pool) Resolve(leases []Lease) ([]Installed, []Conflict, error) {
 	best := make(map[Peer]Lease)
 	for _, l := range leases {
@@ -247,6 +250,12 @@ func (p Pool) Resolve(leases []Lease) ([]Installed, []Conflict, error) {
 	var conflicts []Conflict
 	for addr, hs := range byAddr {
 		slices.SortFunc(hs, func(a, b holder) int {
+			if a.l.Anchored != b.l.Anchored {
+				if a.l.Anchored {
+					return -1
+				}
+				return 1
+			}
 			if r := cmp.Compare(a.l.HLC, b.l.HLC); r != 0 {
 				return r
 			}

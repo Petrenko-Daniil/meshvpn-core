@@ -332,13 +332,14 @@ type leaseJSON struct {
 	CD        uint64      `json:"c_d"`
 	IPv4      string      `json:"ipv4"`
 	Tombstone bool        `json:"tombstone"`
+	Anchored  bool        `json:"anchored"`
 }
 
 func TestVectorsAWGPinned(t *testing.T) {
 	vectors.MustLoad(t, "creds/awg_pinned").Run(t, func(t *testing.T, c vectors.Case) {
 		var leases []Lease
 		for _, o := range in[[]leaseJSON](t, c, "ops") {
-			l := Lease{OpHash: o.OpHash, HLC: o.HLC, Author: o.Author, UID: o.UID, D: o.D, CD: o.CD, Tombstone: o.Tombstone}
+			l := Lease{OpHash: o.OpHash, HLC: o.HLC, Author: o.Author, UID: o.UID, D: o.D, CD: o.CD, Tombstone: o.Tombstone, Anchored: o.Anchored}
 			if !o.Tombstone {
 				l.IPv4 = parseAddr(t, o.IPv4)
 			}

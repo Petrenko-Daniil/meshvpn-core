@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/chain"
+	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/internal/version"
@@ -212,6 +214,8 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 		return a.cmdBundle(ctx, &g, rest)
 	case "sub":
 		return a.cmdSub(ctx, &g, rest)
+	case "sync":
+		return a.cmdSync(ctx, &g, rest)
 	case "status":
 		return a.cmdStatus(ctx, &g, rest)
 	default:
@@ -229,13 +233,14 @@ Usage:
 Commands:
   init              Initialize a new network root, keys, and chain
   key               Manage trust-chain and local signing keys (list, add, revoke)
-  authority         Manage configured authority endpoints (list, add, remove)
+  authority         Manage configured authority endpoints and secrets (list, add, remove, secrets)
   profile           Manage transport profiles (add)
   node              Manage network nodes (add)
   user              Manage users (add)
   device            Manage user devices (add, revoke)
   bundle            Export offline NetworkBundle (export)
   sub               Export third-party subscription (export)
+  sync              Synchronize local ops and chain AUMs with authorities (push)
   status            Show local state and query authority health
   version           Print version information
 
@@ -710,10 +715,15 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 
 func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 	if len(args) == 0 {
-		return &exitCodeError{code: 2, msg: "usage: meshctl authority <list|add|remove> [flags]"}
+		return &exitCodeError{code: 2, msg: "usage: meshctl authority <list|add|remove|secrets> [flags]"}
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
+	case "-h", "--help", "help":
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl authority <list|add|remove|secrets> [flags]")
+		return nil
+	case "secrets":
+		return a.cmdAuthoritySecrets(g, rest)
 	case "list":
 		fs := flag.NewFlagSet("meshctl authority list", flag.ContinueOnError)
 		g.register(fs)
@@ -826,6 +836,197 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 	default:
 		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown authority subcommand %q", sub)}
 	}
+}
+
+type exportedAuthoritySecrets struct {
+	Version         uint8  `json:"version"`
+	NetworkID       string `json:"network_id"`
+	SecretGen       uint64 `json:"secret_gen"`
+	CredSecretHex   string `json:"cred_secret_hex"`
+	PseudoSecretHex string `json:"pseudo_secret_hex"`
+	SubSecretHex    string `json:"sub_secret_hex"`
+}
+
+// String redacts all secret fields.
+func (s exportedAuthoritySecrets) String() string {
+	return fmt.Sprintf("exportedAuthoritySecrets{network=%s gen=%d [REDACTED]}", s.NetworkID, s.SecretGen)
+}
+
+// GoString redacts all secret fields.
+func (s exportedAuthoritySecrets) GoString() string { return s.String() }
+
+func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
+	if len(args) == 0 || args[0] != "export" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl authority secrets export --out FILE [--secret-gen 0]")
+			return nil
+		}
+		return &exitCodeError{code: 2, msg: "usage: meshctl authority secrets export --out FILE [--secret-gen 0]"}
+	}
+	fs := flag.NewFlagSet("meshctl authority secrets export", flag.ContinueOnError)
+	g.register(fs)
+	outPath := fs.String("out", "", "output file path (required; written with mode 0600)")
+	secretGen := fs.Uint64("secret-gen", 0, "secret generation g to derive")
+	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
+		return err
+	}
+	if strings.TrimSpace(*outPath) == "" {
+		return errors.New("--out FILE is required (authority secrets are never printed to stdout)")
+	}
+	if *secretGen > math.MaxInt64 {
+		return errors.New("secret-gen exceeds 2^63-1")
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	netID, err := w.NetworkID()
+	if err != nil {
+		return err
+	}
+	owner, err := LoadOwnerSecrets(dir, pass, a.Stderr)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(owner.MasterSecret)
+	defer zeroBytes(owner.RootSeed)
+
+	credSec, err := creds.CredSecret(owner.MasterSecret, netID[:], *secretGen)
+	if err != nil {
+		return fmt.Errorf("derive cred_secret: %w", err)
+	}
+	defer zeroBytes(credSec)
+
+	pseudoSec, err := creds.PseudoSecret(owner.MasterSecret, netID[:])
+	if err != nil {
+		return fmt.Errorf("derive pseudo_secret: %w", err)
+	}
+	defer zeroBytes(pseudoSec)
+
+	subSec, err := creds.SubSecret(owner.MasterSecret, netID[:], *secretGen)
+	if err != nil {
+		return fmt.Errorf("derive sub_secret: %w", err)
+	}
+	defer zeroBytes(subSec)
+
+	doc := exportedAuthoritySecrets{
+		Version:         1,
+		NetworkID:       hex.EncodeToString(netID[:]),
+		SecretGen:       *secretGen,
+		CredSecretHex:   hex.EncodeToString(credSec),
+		PseudoSecretHex: hex.EncodeToString(pseudoSec),
+		SubSecretHex:    hex.EncodeToString(subSec),
+	}
+	payload, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(payload)
+	payload = append(payload, '\n')
+	if err := writeFile0600(*outPath, payload); err != nil {
+		return err
+	}
+
+	if g.jsonOut {
+		return a.writeJSON(map[string]any{
+			"network_id": doc.NetworkID,
+			"secret_gen": doc.SecretGen,
+			"file":       *outPath,
+		})
+	}
+	_, _ = fmt.Fprintf(a.Stdout, "Exported authority secrets (gen=%d) to %s (mode 0600)\n", doc.SecretGen, *outPath)
+	return nil
+}
+
+func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string) error {
+	if len(args) == 0 || args[0] != "push" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sync push [flags]")
+			return nil
+		}
+		return &exitCodeError{code: 2, msg: "usage: meshctl sync push [flags]"}
+	}
+	fs := flag.NewFlagSet("meshctl sync push", flag.ContinueOnError)
+	g.register(fs)
+	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
+		return err
+	}
+	if g.offline {
+		return errors.New("sync push cannot run with --offline")
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	auths, err := g.resolvedAuthorities(w.Config)
+	if err != nil {
+		return err
+	}
+	if len(auths) == 0 {
+		return errors.New("no authorities configured (run 'meshctl authority add' first)")
+	}
+	adminRec, err := w.ResolveAdminKey(g.adminKey, pass, a.Stderr)
+	if err != nil {
+		return err
+	}
+	adminPriv, err := adminRec.PrivateKey()
+	if err != nil {
+		return err
+	}
+	client, err := NewAuthorityClient(ClientConfig{
+		ClientKey:          &adminPriv,
+		KnownAuthorityKeys: w.KnownAuthoritySignKeys(),
+		RootCAs:            a.RootCAs,
+	})
+	if err != nil {
+		return err
+	}
+
+	results, pushErr := client.PushToAuthorities(ctx, w, auths)
+	netID, _ := w.NetworkID()
+	if g.jsonOut {
+		if err := a.writeJSON(map[string]any{
+			"network_id":  hex.EncodeToString(netID[:]),
+			"authorities": results,
+			"ok":          pushErr == nil,
+		}); err != nil {
+			return err
+		}
+	} else {
+		for _, r := range results {
+			switch {
+			case r.Error != "":
+				_, _ = fmt.Fprintf(a.Stdout, "  %s  status=ERROR err=%s\n", r.URL, r.Error)
+			case r.UpToDate:
+				_, _ = fmt.Fprintf(a.Stdout, "  %s  status=up_to_date\n", r.URL)
+			default:
+				_, _ = fmt.Fprintf(a.Stdout, "  %s  status=OK aums=%d accepted=%d stored=%d duplicate=%d\n",
+					r.URL, r.AUMsSent, r.Accepted, r.Stored, r.Duplicate)
+			}
+		}
+	}
+	if pushErr != nil {
+		return &exitCodeError{code: 1, msg: pushErr.Error()}
+	}
+	return nil
 }
 
 func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) error {
@@ -974,6 +1175,8 @@ func (a *App) cmdNode(ctx context.Context, g *globalOpts, args []string) error {
 			}
 		}
 		spec.Hysteria2 = hp
+	} else if *hy2PubHex != "" {
+		return errors.New("hy2-pubkey requires --hy2-cert-sha256")
 	}
 	if *awgKeyHex != "" {
 		ak, err := decodeHexLen(*awgKeyHex, 32)

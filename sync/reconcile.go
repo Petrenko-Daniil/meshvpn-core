@@ -1,0 +1,867 @@
+package sync
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/env/rpc"
+	"meshvpn.local/core/oplog"
+)
+
+// Transport is the client-side RPC abstraction used by PeerSession to
+// reconcile with a remote authority. Implementations must invoke cb at most
+// once on the caller's logical thread.
+type Transport interface {
+	SyncDigest(peer env.NodeID, req *SyncDigestRequest, cb func(*SyncDigestResponse, error))
+	SyncOps(peer env.NodeID, req *SyncOpsRequest, cb func(*SyncOpsResponse, error))
+}
+
+// SessionState identifies the current step of a PeerSession state machine.
+type SessionState uint8
+
+// PeerSession states.
+const (
+	SessionIdle SessionState = iota
+	SessionSummary
+	SessionChainDigest
+	SessionChainPull
+	SessionOpRanges
+	SessionOpBuckets
+	SessionOpHashes
+	SessionOpPull
+	SessionDone
+	SessionFailed
+)
+
+// Result summarizes one completed PeerSession round.
+type Result struct {
+	Peer        env.NodeID
+	Converged   bool
+	AUMsAdded   int
+	OpsAdded    int
+	DeferredOps int
+	WithheldIDs [][]byte
+	PeerHead    chain.Hash
+	PeerOpsDig  crypto.Hash
+	PeerOpCount uint64
+	Err         error
+}
+
+// PeerSession runs one chain-first anti-entropy reconciliation round against a
+// single peer authority (spec/proto/authority/README.md §7.1).
+type PeerSession struct {
+	netID        chain.Hash
+	peer         env.NodeID
+	store        Store
+	transport    Transport
+	splitAt      uint64
+	directHashes uint64
+	maxRetries   int
+
+	state       SessionState
+	onDone      func(Result)
+	result      Result
+	peerHead    chain.Hash
+	peerTreeDig crypto.Hash
+	peerOpsDig  crypto.Hash
+	peerOpCount uint64
+
+	peerAuthors []AuthorFrontier
+	peerChain   []ChainDigestEntry
+	missingAUMs [][]byte
+	triedRanges bool
+
+	bucketQueue [][]byte
+	hashesQueue [][]byte
+	peerHashes  map[oplog.Hash]crypto.Hash
+	missingOps  [][]byte
+	negCache    *NegativeCache
+
+	// Active batch state for paginated SyncOps calls.
+	pendingOpReqIDs [][]byte
+}
+
+// NewPeerSession creates a reconciliation session targeting peer.
+func NewPeerSession(netID chain.Hash, peer env.NodeID, store Store, transport Transport) *PeerSession {
+	return &PeerSession{
+		netID:        netID,
+		peer:         peer,
+		store:        store,
+		transport:    transport,
+		splitAt:      DefaultBucketSplitThresh,
+		directHashes: MaxSyncDigestHashesLimit,
+		maxRetries:   2,
+		state:        SessionIdle,
+		peerHashes:   map[oplog.Hash]crypto.Hash{},
+		result:       Result{Peer: peer},
+	}
+}
+
+// WithNegativeCache attaches a shared negative cache to skip re-fetching op
+// copies that previously failed the storage rule.
+func (ps *PeerSession) WithNegativeCache(nc *NegativeCache) *PeerSession {
+	ps.negCache = nc
+	return ps
+}
+
+func (ps *PeerSession) callDigest(req *SyncDigestRequest, cb func(*SyncDigestResponse, error)) {
+	var attempt func(rem int)
+	attempt = func(rem int) {
+		ps.transport.SyncDigest(ps.peer, req, func(resp *SyncDigestResponse, err error) {
+			if err != nil && rem > 0 && errors.Is(err, rpc.ErrTimeout) {
+				attempt(rem - 1)
+				return
+			}
+			cb(resp, err)
+		})
+	}
+	attempt(ps.maxRetries)
+}
+
+func (ps *PeerSession) callOps(req *SyncOpsRequest, cb func(*SyncOpsResponse, error)) {
+	var attempt func(rem int)
+	attempt = func(rem int) {
+		ps.transport.SyncOps(ps.peer, req, func(resp *SyncOpsResponse, err error) {
+			if err != nil && rem > 0 && errors.Is(err, rpc.ErrTimeout) {
+				attempt(rem - 1)
+				return
+			}
+			cb(resp, err)
+		})
+	}
+	attempt(ps.maxRetries)
+}
+
+// State returns the session's current state.
+func (ps *PeerSession) State() SessionState { return ps.state }
+
+// Start begins reconciliation and calls onDone once when finished or failed.
+func (ps *PeerSession) Start(onDone func(Result)) {
+	if ps.state != SessionIdle {
+		return
+	}
+	ps.onDone = onDone
+	ps.state = SessionSummary
+	ps.fetchSummary(nil)
+}
+
+func (ps *PeerSession) finish(err error) {
+	if ps.state == SessionDone || ps.state == SessionFailed {
+		return
+	}
+	if err != nil {
+		ps.state = SessionFailed
+		ps.result.Err = err
+	} else {
+		ps.state = SessionDone
+		treeDig, _ := ps.store.ChainTreeDigest()
+		opsDig, _ := ps.store.OpsDigest()
+		ps.result.Converged = treeDig == ps.peerTreeDig && opsDig == ps.peerOpsDig
+	}
+	if ps.onDone != nil {
+		ps.onDone(ps.result)
+	}
+}
+
+func (ps *PeerSession) fetchSummary(cursor []byte) {
+	req := &SyncDigestRequest{
+		Version:   ProtocolVersion,
+		NetworkID: bytes.Clone(ps.netID[:]),
+		Mode:      DigestSummary,
+		Cursor:    cursor,
+		Limit:     MaxSyncDigestAuthorsLimit,
+	}
+	ps.callDigest(req, func(resp *SyncDigestResponse, err error) {
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		if err := ps.checkDigestResponse(resp); err != nil {
+			ps.finish(err)
+			return
+		}
+		ps.peerHead = chain.Hash(resp.ChainHead)
+		ps.peerTreeDig = crypto.Hash(resp.ChainTreeDigest)
+		ps.peerOpsDig = crypto.Hash(resp.OpsDigest)
+		ps.peerOpCount = resp.OpCount
+		ps.result.PeerHead = ps.peerHead
+		ps.result.PeerOpsDig = ps.peerOpsDig
+		ps.result.PeerOpCount = ps.peerOpCount
+		ps.peerAuthors = append(ps.peerAuthors, resp.Authors...)
+
+		if len(resp.NextCursor) > 0 {
+			ps.fetchSummary(resp.NextCursor)
+			return
+		}
+
+		localTree, err := ps.store.ChainTreeDigest()
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		localOps, err := ps.store.OpsDigest()
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		if ps.peerTreeDig == localTree && ps.peerOpsDig == localOps {
+			ps.finish(nil)
+			return
+		}
+		if ps.peerTreeDig != localTree {
+			ps.state = SessionChainDigest
+			ps.fetchChainDigest(nil)
+			return
+		}
+		ps.startOpSync()
+	})
+}
+
+func (ps *PeerSession) checkDigestResponse(resp *SyncDigestResponse) error {
+	if resp == nil {
+		return fail(CodeUnavailable, HTTPStatusServiceUnavailable, "nil digest response")
+	}
+	if !bytes.Equal(resp.NetworkID, ps.netID[:]) {
+		return ErrWrongNetwork
+	}
+	return nil
+}
+
+func (ps *PeerSession) fetchChainDigest(cursor []byte) {
+	req := &SyncDigestRequest{
+		Version:   ProtocolVersion,
+		NetworkID: bytes.Clone(ps.netID[:]),
+		Mode:      DigestChain,
+		Cursor:    cursor,
+		Limit:     MaxSyncDigestChainLimit,
+	}
+	ps.callDigest(req, func(resp *SyncDigestResponse, err error) {
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		if err := ps.checkDigestResponse(resp); err != nil {
+			ps.finish(err)
+			return
+		}
+		ps.peerChain = append(ps.peerChain, resp.ChainEntries...)
+		if len(resp.NextCursor) > 0 {
+			ps.fetchChainDigest(resp.NextCursor)
+			return
+		}
+
+		localEntries, err := ps.store.ChainEntries()
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		localSigs := make(map[chain.Hash][]byte, len(localEntries))
+		for _, e := range localEntries {
+			localSigs[chain.Hash(e.AUMHash)] = e.SigsHash
+		}
+		for _, pe := range ps.peerChain {
+			ah := chain.Hash(pe.AUMHash)
+			if lsh, ok := localSigs[ah]; !ok || !bytes.Equal(lsh, pe.SigsHash) {
+				ps.missingAUMs = append(ps.missingAUMs, bytes.Clone(pe.AUMHash))
+			}
+		}
+		slices.SortFunc(ps.missingAUMs, bytes.Compare)
+		ps.missingAUMs = slices.CompactFunc(ps.missingAUMs, bytes.Equal)
+
+		if len(ps.missingAUMs) == 0 {
+			ps.afterChainSync()
+			return
+		}
+		ps.state = SessionChainPull
+		ps.pullNextAUMBatch(nil)
+	})
+}
+
+func (ps *PeerSession) pullNextAUMBatch(cursor []byte) {
+	var req *SyncOpsRequest
+	if len(cursor) > 0 {
+		req = &SyncOpsRequest{
+			Version:   ProtocolVersion,
+			NetworkID: bytes.Clone(ps.netID[:]),
+			Cursor:    cursor,
+			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxBytes:  DefaultSyncOpsMaxBytes,
+		}
+	} else {
+		if len(ps.missingAUMs) == 0 {
+			ps.afterChainSync()
+			return
+		}
+		n := min(len(ps.missingAUMs), MaxSyncOpsAUMIDs)
+		batch := ps.missingAUMs[:n]
+		ps.missingAUMs = ps.missingAUMs[n:]
+		req = &SyncOpsRequest{
+			Version:   ProtocolVersion,
+			NetworkID: bytes.Clone(ps.netID[:]),
+			AUMIDs:    batch,
+			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxBytes:  DefaultSyncOpsMaxBytes,
+		}
+	}
+	ps.callOps(req, func(resp *SyncOpsResponse, err error) {
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		if resp == nil || !bytes.Equal(resp.NetworkID, ps.netID[:]) {
+			ps.finish(ErrWrongNetwork)
+			return
+		}
+		for _, raw := range resp.AUMs {
+			if _, _, err := ps.store.AddAUM(raw); err == nil {
+				ps.result.AUMsAdded++
+			}
+		}
+		for _, mid := range resp.MissingIDs {
+			ps.result.WithheldIDs = append(ps.result.WithheldIDs, bytes.Clone(mid))
+		}
+		if len(resp.NextCursor) > 0 {
+			ps.pullNextAUMBatch(resp.NextCursor)
+			return
+		}
+		ps.pullNextAUMBatch(nil)
+	})
+}
+
+func (ps *PeerSession) afterChainSync() {
+	localOps, err := ps.store.OpsDigest()
+	if err != nil {
+		ps.finish(err)
+		return
+	}
+	if localOps == ps.peerOpsDig {
+		ps.finish(nil)
+		return
+	}
+	ps.startOpSync()
+}
+
+func (ps *PeerSession) startOpSync() {
+	localOps, err := ps.store.OpsDigest()
+	if err != nil {
+		ps.finish(err)
+		return
+	}
+	if localOps == ps.peerOpsDig {
+		ps.finish(nil)
+		return
+	}
+
+	if !ps.triedRanges {
+		ps.triedRanges = true
+		ranges, err := ps.computeFastPathRanges()
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		if len(ranges) > 0 {
+			ps.state = SessionOpRanges
+			ps.pullRanges(ranges, nil)
+			return
+		}
+	}
+	ps.startBucketSync()
+}
+
+func (ps *PeerSession) computeFastPathRanges() ([]AuthorRange, error) {
+	localFrontiers, err := ps.store.AuthorFrontiers()
+	if err != nil {
+		return nil, err
+	}
+	type keyInc struct {
+		key [32]byte
+		inc uint64
+	}
+	localMap := make(map[keyInc]AuthorFrontier, len(localFrontiers))
+	for _, lf := range localFrontiers {
+		localMap[keyInc{key: [32]byte(lf.Key), inc: lf.Incarnation}] = lf
+	}
+	var ranges []AuthorRange
+	for _, pf := range ps.peerAuthors {
+		if pf.ContiguousSeq != pf.MaxSeq {
+			continue
+		}
+		lf, ok := localMap[keyInc{key: [32]byte(pf.Key), inc: pf.Incarnation}]
+		if !ok {
+			ranges = append(ranges, AuthorRange{
+				Key:         bytes.Clone(pf.Key),
+				Incarnation: pf.Incarnation,
+				AfterSeq:    0,
+			})
+			continue
+		}
+		if !bytes.Equal(pf.FrontierHash, lf.FrontierHash) && lf.ContiguousSeq == lf.MaxSeq && pf.MaxSeq > lf.MaxSeq {
+			ranges = append(ranges, AuthorRange{
+				Key:         bytes.Clone(pf.Key),
+				Incarnation: pf.Incarnation,
+				AfterSeq:    lf.MaxSeq,
+			})
+		}
+	}
+	slices.SortFunc(ranges, func(a, b AuthorRange) int {
+		return compareKeyInc(a.Key, a.Incarnation, b.Key, b.Incarnation)
+	})
+	return ranges, nil
+}
+
+func (ps *PeerSession) pullRanges(remaining []AuthorRange, cursor []byte) {
+	var req *SyncOpsRequest
+	if len(cursor) > 0 {
+		req = &SyncOpsRequest{
+			Version:   ProtocolVersion,
+			NetworkID: bytes.Clone(ps.netID[:]),
+			Cursor:    cursor,
+			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxBytes:  DefaultSyncOpsMaxBytes,
+		}
+	} else {
+		if len(remaining) == 0 {
+			localOps, err := ps.store.OpsDigest()
+			if err != nil {
+				ps.finish(err)
+				return
+			}
+			if localOps == ps.peerOpsDig {
+				ps.finish(nil)
+				return
+			}
+			ps.startBucketSync()
+			return
+		}
+		n := min(len(remaining), MaxSyncOpsRanges)
+		batch := remaining[:n]
+		remaining = remaining[n:]
+		req = &SyncOpsRequest{
+			Version:   ProtocolVersion,
+			NetworkID: bytes.Clone(ps.netID[:]),
+			Ranges:    batch,
+			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxBytes:  DefaultSyncOpsMaxBytes,
+		}
+	}
+	ps.callOps(req, func(resp *SyncOpsResponse, err error) {
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		if resp == nil || !bytes.Equal(resp.NetworkID, ps.netID[:]) {
+			ps.finish(ErrWrongNetwork)
+			return
+		}
+		ps.ingestOps(resp.Ops)
+		if len(resp.NextCursor) > 0 {
+			ps.pullRanges(remaining, resp.NextCursor)
+			return
+		}
+		ps.pullRanges(remaining, nil)
+	})
+}
+
+func (ps *PeerSession) startBucketSync() {
+	ps.peerHashes = map[oplog.Hash]crypto.Hash{}
+	// When the peer's total op count fits in a single hashes page, query
+	// ModeHashes directly (1 RTT) instead of scanning 256 buckets first.
+	if ps.peerOpCount > 0 && ps.peerOpCount <= ps.directHashes {
+		ps.hashesQueue = [][]byte{nil}
+		ps.startHashesScan()
+		return
+	}
+	ps.state = SessionOpBuckets
+	ps.bucketQueue = [][]byte{nil}
+	ps.hashesQueue = nil
+	ps.nextBucketPrefix(nil)
+}
+
+func (ps *PeerSession) nextBucketPrefix(cursor []byte) {
+	if len(cursor) == 0 {
+		if len(ps.bucketQueue) == 0 {
+			ps.startHashesScan()
+			return
+		}
+	}
+	prefix := ps.bucketQueue[0]
+	req := &SyncDigestRequest{
+		Version:   ProtocolVersion,
+		NetworkID: bytes.Clone(ps.netID[:]),
+		Mode:      DigestBuckets,
+		Prefix:    prefix,
+		Cursor:    cursor,
+	}
+	ps.callDigest(req, func(resp *SyncDigestResponse, err error) {
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		if err := ps.checkDigestResponse(resp); err != nil {
+			ps.finish(err)
+			return
+		}
+		localEntries, err := ps.store.OpDigestEntries()
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		for _, pb := range resp.Buckets {
+			cnt, dig, bErr := BucketHash(pb.Prefix, localEntries)
+			if bErr != nil || cnt != pb.Count || !bytes.Equal(dig[:], pb.Hash) {
+				if pb.Count > ps.splitAt && len(pb.Prefix) < 4 {
+					ps.bucketQueue = append(ps.bucketQueue, bytes.Clone(pb.Prefix))
+				} else {
+					ps.hashesQueue = append(ps.hashesQueue, bytes.Clone(pb.Prefix))
+				}
+			}
+		}
+		if len(resp.NextCursor) > 0 {
+			ps.nextBucketPrefix(resp.NextCursor)
+			return
+		}
+		ps.bucketQueue = ps.bucketQueue[1:]
+		ps.nextBucketPrefix(nil)
+	})
+}
+
+func (ps *PeerSession) startHashesScan() {
+	if len(ps.hashesQueue) == 0 {
+		ps.finish(nil)
+		return
+	}
+	ps.state = SessionOpHashes
+	ps.nextHashPrefix(nil)
+}
+
+func (ps *PeerSession) nextHashPrefix(cursor []byte) {
+	if len(cursor) == 0 && len(ps.hashesQueue) == 0 {
+		ps.collectMissingOps()
+		return
+	}
+	prefix := ps.hashesQueue[0]
+	req := &SyncDigestRequest{
+		Version:   ProtocolVersion,
+		NetworkID: bytes.Clone(ps.netID[:]),
+		Mode:      DigestHashes,
+		Prefix:    prefix,
+		Cursor:    cursor,
+		Limit:     MaxSyncDigestHashesLimit,
+	}
+	ps.callDigest(req, func(resp *SyncDigestResponse, err error) {
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		if err := ps.checkDigestResponse(resp); err != nil {
+			ps.finish(err)
+			return
+		}
+		for _, entry := range resp.Hashes {
+			if len(entry.OpHash) == crypto.HashSize && len(entry.CopiesHash) == crypto.HashSize {
+				ps.peerHashes[oplog.Hash(entry.OpHash)] = crypto.Hash(entry.CopiesHash)
+			}
+		}
+		if len(resp.NextCursor) > 0 {
+			ps.nextHashPrefix(resp.NextCursor)
+			return
+		}
+		ps.hashesQueue = ps.hashesQueue[1:]
+		ps.nextHashPrefix(nil)
+	})
+}
+
+func (ps *PeerSession) collectMissingOps() {
+	treeDig, _ := ps.store.ChainTreeDigest()
+	var missing [][]byte
+	for h, peerCH := range ps.peerHashes {
+		if localCH, ok := ps.store.CopiesHash(h); ok && localCH == peerCH {
+			continue
+		}
+		if ps.negCache != nil && ps.negCache.Contains(h, peerCH, treeDig) {
+			continue
+		}
+		hc := h
+		missing = append(missing, bytes.Clone(hc[:]))
+	}
+	slices.SortFunc(missing, bytes.Compare)
+	ps.missingOps = missing
+	if len(ps.missingOps) == 0 {
+		ps.finish(nil)
+		return
+	}
+	ps.state = SessionOpPull
+	ps.pullNextOpBatch(nil)
+}
+
+func (ps *PeerSession) pullNextOpBatch(cursor []byte) {
+	var req *SyncOpsRequest
+	if len(cursor) > 0 {
+		req = &SyncOpsRequest{
+			Version:   ProtocolVersion,
+			NetworkID: bytes.Clone(ps.netID[:]),
+			Cursor:    cursor,
+			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxBytes:  DefaultSyncOpsMaxBytes,
+		}
+	} else {
+		if len(ps.missingOps) == 0 {
+			ps.finish(nil)
+			return
+		}
+		n := min(len(ps.missingOps), MaxSyncOpsOpIDs)
+		batch := ps.missingOps[:n]
+		ps.missingOps = ps.missingOps[n:]
+		ps.pendingOpReqIDs = batch
+		req = &SyncOpsRequest{
+			Version:   ProtocolVersion,
+			NetworkID: bytes.Clone(ps.netID[:]),
+			OpIDs:     batch,
+			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxBytes:  DefaultSyncOpsMaxBytes,
+		}
+	}
+	ps.callOps(req, func(resp *SyncOpsResponse, err error) {
+		if err != nil {
+			ps.finish(err)
+			return
+		}
+		if resp == nil || !bytes.Equal(resp.NetworkID, ps.netID[:]) {
+			ps.finish(ErrWrongNetwork)
+			return
+		}
+		gotHashes := ps.ingestOps(resp.Ops)
+		for _, mid := range resp.MissingIDs {
+			ps.result.WithheldIDs = append(ps.result.WithheldIDs, bytes.Clone(mid))
+		}
+		if len(resp.NextCursor) > 0 {
+			// Remove satisfied IDs from pendingOpReqIDs; remaining may arrive on next page.
+			ps.removeSatisfiedPending(gotHashes, resp.MissingIDs)
+			ps.pullNextOpBatch(resp.NextCursor)
+			return
+		}
+		// Any ID in pendingOpReqIDs neither returned in Ops nor listed in MissingIDs
+		// was silently withheld by the peer.
+		ps.removeSatisfiedPending(gotHashes, resp.MissingIDs)
+		for _, id := range ps.pendingOpReqIDs {
+			ps.result.WithheldIDs = append(ps.result.WithheldIDs, bytes.Clone(id))
+		}
+		ps.pendingOpReqIDs = nil
+		ps.pullNextOpBatch(nil)
+	})
+}
+
+func (ps *PeerSession) removeSatisfiedPending(gotHashes map[oplog.Hash]bool, missingIDs [][]byte) {
+	if len(ps.pendingOpReqIDs) == 0 {
+		return
+	}
+	miss := make(map[oplog.Hash]bool, len(missingIDs))
+	for _, m := range missingIDs {
+		if len(m) == crypto.HashSize {
+			miss[oplog.Hash(m)] = true
+		}
+	}
+	var rem [][]byte
+	for _, id := range ps.pendingOpReqIDs {
+		h := oplog.Hash(id)
+		if !gotHashes[h] && !miss[h] {
+			rem = append(rem, id)
+		}
+	}
+	ps.pendingOpReqIDs = rem
+}
+
+func (ps *PeerSession) ingestOps(rawOps [][]byte) map[oplog.Hash]bool {
+	got := make(map[oplog.Hash]bool, len(rawOps))
+	treeDig, _ := ps.store.ChainTreeDigest()
+	failedPeerKind := make(map[oplog.Hash]NegKind)
+	decodeFailures := 0
+	for _, raw := range rawOps {
+		res, err := ps.store.IngestOp(ps.netID, raw)
+		if err != nil {
+			continue
+		}
+		if res.DecodeErr != nil {
+			decodeFailures++
+			ps.result.DeferredOps++
+			continue
+		}
+		got[res.OpHash] = true
+		if res.RejectReason != "" {
+			ps.result.DeferredOps++
+			kind := NegPermanent
+			if res.RejectReason == CodeUnknownAuthor || res.RejectReason == CodeBadSignature {
+				kind = NegChain
+			}
+			if prev, ok := failedPeerKind[res.OpHash]; !ok || (prev == NegPermanent && kind == NegChain) {
+				failedPeerKind[res.OpHash] = kind
+			}
+			if ps.negCache != nil && res.HasCopiesSig {
+				ps.negCache.Add(res.OpHash, res.CopiesHash, kind, treeDig)
+			}
+			continue
+		}
+		if res.Added {
+			ps.result.OpsAdded++
+		}
+	}
+	if ps.negCache != nil {
+		for h, kind := range failedPeerKind {
+			if peerCH, ok := ps.peerHashes[h]; ok {
+				ps.negCache.Add(h, peerCH, kind, treeDig)
+			}
+		}
+		if decodeFailures > 0 && len(got) == 0 && len(ps.pendingOpReqIDs) == 1 {
+			onlyID := oplog.Hash(ps.pendingOpReqIDs[0])
+			if peerCH, ok := ps.peerHashes[onlyID]; ok {
+				ps.negCache.Add(onlyID, peerCH, NegPermanent, treeDig)
+			}
+		}
+	}
+	return got
+}
+
+// AuthorityDigest is a point-in-time digest snapshot from one authority,
+// collected via Health or SyncDigest for cross-authority auditing (§8.3).
+type AuthorityDigest struct {
+	AuthorityID env.NodeID
+	ChainHead   chain.Hash
+	OpsDigest   crypto.Hash
+	OpCount     uint64
+	ObservedAt  int64
+}
+
+// DigestDiscrepancy identifies an authority whose digests disagree with peers.
+type DigestDiscrepancy struct {
+	AuthorityID env.NodeID
+	GotHead     chain.Hash
+	GotOps      crypto.Hash
+	GotOpCount  uint64
+	WantHead    chain.Hash
+	WantOps     crypto.Hash
+	WantOpCount uint64
+	Reason      string
+}
+
+// AuditResult summarizes cross-authority digest comparison across live authorities.
+type AuditResult struct {
+	Converged     bool
+	ConsensusHead chain.Hash
+	ConsensusOps  crypto.Hash
+	Outliers      []DigestDiscrepancy
+}
+
+// AuditDigests compares (ChainHead, OpsDigest) across a set of authorities to
+// detect lagging, split, or withholding replicas (spec/proto/authority/README.md §8.3).
+func AuditDigests(snapshots []AuthorityDigest) AuditResult {
+	if len(snapshots) <= 1 {
+		var res AuditResult
+		res.Converged = true
+		if len(snapshots) == 1 {
+			res.ConsensusHead = snapshots[0].ChainHead
+			res.ConsensusOps = snapshots[0].OpsDigest
+		}
+		return res
+	}
+
+	sorted := slices.Clone(snapshots)
+	slices.SortFunc(sorted, func(a, b AuthorityDigest) int {
+		if a.AuthorityID < b.AuthorityID {
+			return -1
+		}
+		if a.AuthorityID > b.AuthorityID {
+			return 1
+		}
+		return 0
+	})
+
+	type digestPair struct {
+		head chain.Hash
+		ops  crypto.Hash
+	}
+	type vote struct {
+		pair     digestPair
+		count    int
+		maxOpsCt uint64
+	}
+	counts := map[digestPair]*vote{}
+	var order []digestPair
+	for _, s := range sorted {
+		p := digestPair{head: s.ChainHead, ops: s.OpsDigest}
+		v, ok := counts[p]
+		if !ok {
+			v = &vote{pair: p}
+			counts[p] = v
+			order = append(order, p)
+		}
+		v.count++
+		if s.OpCount > v.maxOpsCt {
+			v.maxOpsCt = s.OpCount
+		}
+	}
+
+	if len(order) == 1 {
+		return AuditResult{
+			Converged:     true,
+			ConsensusHead: order[0].head,
+			ConsensusOps:  order[0].ops,
+		}
+	}
+
+	// Pick consensus/reference pair: highest vote count, then highest OpCount,
+	// then deterministic lexicographic digest order.
+	slices.SortFunc(order, func(a, b digestPair) int {
+		va, vb := counts[a], counts[b]
+		if va.count != vb.count {
+			if va.count > vb.count {
+				return -1
+			}
+			return 1
+		}
+		if va.maxOpsCt != vb.maxOpsCt {
+			if va.maxOpsCt > vb.maxOpsCt {
+				return -1
+			}
+			return 1
+		}
+		if c := bytes.Compare(a.head[:], b.head[:]); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.ops[:], b.ops[:])
+	})
+
+	want := order[0]
+	wantVote := counts[want]
+	var outliers []DigestDiscrepancy
+	for _, s := range sorted {
+		if s.ChainHead == want.head && s.OpsDigest == want.ops {
+			continue
+		}
+		reason := "divergent_digest"
+		if s.ChainHead != want.head {
+			reason = "lagging_chain"
+		} else if s.OpCount < wantVote.maxOpsCt || s.OpsDigest != want.ops {
+			reason = "lagging_ops"
+		}
+		outliers = append(outliers, DigestDiscrepancy{
+			AuthorityID: s.AuthorityID,
+			GotHead:     s.ChainHead,
+			GotOps:      s.OpsDigest,
+			GotOpCount:  s.OpCount,
+			WantHead:    want.head,
+			WantOps:     want.ops,
+			WantOpCount: wantVote.maxOpsCt,
+			Reason:      reason,
+		})
+	}
+	return AuditResult{
+		Converged:     false,
+		ConsensusHead: want.head,
+		ConsensusOps:  want.ops,
+		Outliers:      outliers,
+	}
+}

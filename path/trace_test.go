@@ -1,0 +1,119 @@
+package path
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDrainTraceBoundedAndResets(t *testing.T) {
+	e := New(DefaultConfig(), &fakeClock{}, nil)
+	for i := range traceCap + 10 {
+		e.trace(TraceRecord{Kind: TraceCost, Num: map[string]float64{"i": float64(i)}})
+	}
+	recs, dropped := e.DrainTrace()
+	if len(recs) != traceCap || dropped != 10 {
+		t.Fatalf("got %d records, %d dropped; want %d, 10", len(recs), dropped, traceCap)
+	}
+	if recs[0].Num["i"] != 10 || recs[len(recs)-1].Num["i"] != float64(traceCap+9) {
+		t.Fatalf("wrong ring order: first=%v last=%v; want 10..%d", recs[0].Num["i"], recs[len(recs)-1].Num["i"], traceCap+9)
+	}
+	if recs, dropped = e.DrainTrace(); len(recs) != 0 || dropped != 0 {
+		t.Fatalf("second drain: %d records, %d dropped; want empty", len(recs), dropped)
+	}
+}
+
+func findTrace(recs []TraceRecord, kind TraceKind, match func(TraceRecord) bool) (TraceRecord, bool) {
+	for _, r := range recs {
+		if r.Kind == kind && (match == nil || match(r)) {
+			return r, true
+		}
+	}
+	return TraceRecord{}, false
+}
+
+func TestTraceEmitsProbesFreezeChecksAndUpgradeCost(t *testing.T) {
+	e, clk := newEng(t)
+	verifyAll(t, e)
+	recs, _ := e.DrainTrace()
+	if r, ok := findTrace(recs, TraceProbeRequested, func(r TraceRecord) bool {
+		return r.Path == "A" && r.Reason == ReasonVerify && r.Num["new_handshake"] == 1
+	}); !ok {
+		t.Fatalf("missing probe.requested for A verify: %+v", recs)
+	} else if !strings.Contains(r.Detail, string(ReasonVerify)) {
+		t.Fatalf("probe.requested detail %q missing reason", r.Detail)
+	}
+	if _, ok := findTrace(recs, TraceProbeResult, func(r TraceRecord) bool {
+		return r.Path == "A" && r.Num["ok"] == 1 && r.Num["rtt_ms"] == 100
+	}); !ok {
+		t.Fatalf("missing probe.result for A: %+v", recs)
+	}
+
+	// Freeze check: requested -> in-flight suppression -> deep passed -> soft backoff suppression.
+	mustRoute(t, e, "A")
+	opened(e, 1, "A")
+	last := clk.T()
+	clk.Advance(time.Second)
+	idleSample(e, 1, "A", last)
+	recs, _ = e.DrainTrace()
+	if _, ok := findTrace(recs, TraceFreezeCheck, func(r TraceRecord) bool {
+		return r.Path == "A" && r.Reason == ReasonRxGap && r.Detail == "requested"
+	}); !ok {
+		t.Fatalf("missing requested freeze.check: %+v", recs)
+	}
+	e.Tick() // probe now in flight
+	_, _ = e.DrainTrace()
+	clk.Advance(250 * time.Millisecond)
+	idleSample(e, 1, "A", last)
+	recs, _ = e.DrainTrace()
+	if _, ok := findTrace(recs, TraceFreezeCheck, func(r TraceRecord) bool {
+		return r.Path == "A" && strings.Contains(r.Detail, "suppressed: in flight")
+	}); !ok {
+		t.Fatalf("missing in-flight freeze.check suppression: %+v", recs)
+	}
+	probeOK(e, "A", ProbeDeep, 100*time.Millisecond)
+	_, _ = e.DrainTrace()
+	// New conn goes silent within the 2 s soft backoff -> suppressed: soft backoff.
+	opened(e, 2, "A")
+	last2 := clk.T()
+	clk.Advance(time.Second)
+	idleSample(e, 2, "A", last2)
+	recs, _ = e.DrainTrace()
+	if r, ok := findTrace(recs, TraceFreezeCheck, func(r TraceRecord) bool {
+		return r.Path == "A" && r.Detail == "suppressed: soft backoff"
+	}); !ok {
+		t.Fatalf("missing soft-backoff freeze.check suppression: %+v", recs)
+	} else if r.Num["backoff_rem_ms"] <= 0 {
+		t.Fatalf("expected positive backoff_rem_ms, got %+v", r.Num)
+	}
+
+	// Upgrade evaluation emits TraceCost with primary_cost_ms, cand_cost_ms, gain_pct, held_s.
+	e2, clk2 := newEng(t)
+	e2.SetPaths([]Candidate{
+		{Spec: spec("A", "n1", "reality", false), Prior: 100 * time.Millisecond},
+		{Spec: spec("C", "n3", "hy2", false), Prior: 300 * time.Millisecond},
+	})
+	verifyAll(t, e2)
+	mustRoute(t, e2, "A")
+	for range 60 {
+		probeOK(e2, "C", ProbeLight, 80*time.Millisecond)
+	}
+	_, _ = e2.DrainTrace()
+	clk2.Advance(30 * time.Second)
+	e2.Tick()
+	recs, _ = e2.DrainTrace()
+	r, ok := findTrace(recs, TraceCost, func(r TraceRecord) bool {
+		return r.Path == "C" && strings.HasPrefix(r.Detail, "hold-start")
+	})
+	if !ok {
+		t.Fatalf("missing TraceCost on upgrade evaluation: %+v", recs)
+	}
+	for _, k := range []string{"primary_cost_ms", "cand_cost_ms", "gain_pct", "held_s"} {
+		if _, exists := r.Num[k]; !exists {
+			t.Fatalf("TraceCost missing Num[%q]: %+v", k, r.Num)
+		}
+	}
+	if r.Num["gain_pct"] < 15 {
+		t.Fatalf("expected gain_pct >= 15, got %v", r.Num["gain_pct"])
+	}
+}

@@ -1,0 +1,282 @@
+package sync
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"slices"
+
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/env/rpc"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
+)
+
+// RPC message type tags over env/rpc.
+const (
+	rpcMsgSubmitOp   byte = 1
+	rpcMsgSyncDigest byte = 2
+	rpcMsgSyncOps    byte = 3
+	rpcMsgHealth     byte = 4
+	rpcOnewayNotify  byte = 1
+)
+
+// NodeConfig configures an authority Node running on env.Env (both in
+// deterministic simulation and production datagram-RPC deployments).
+type NodeConfig struct {
+	NetworkID          chain.Hash
+	AuthorityID        [32]byte
+	Peers              []env.NodeID
+	InitialAUMs        [][]byte
+	SyncIntervalMs     int64
+	RequestTimeoutMs   int64
+	SyncOpsTimeoutMs   int64
+	RateLimiter        *RateLimiter
+	IncludeStateDigest bool
+}
+
+// Node combines an Authority, Store, PeerSession reconciler, and rpc.Endpoint
+// over an injected env.Env. It satisfies sim.Node.
+type Node struct {
+	cfg       NodeConfig
+	env       env.Env
+	store     *MemStore
+	auth      *Authority
+	ep        *rpc.Endpoint
+	hlc       *hlc.Clock
+	peers     []env.NodeID
+	inFlight  map[env.NodeID]bool
+	withheld  []Result
+	negCache  *NegativeCache
+	syncTimer env.Timer
+}
+
+// NewNode constructs an authority Node with the given config. Call Start(e)
+// to boot it against an env.Env.
+func NewNode(cfg NodeConfig) *Node {
+	if cfg.SyncIntervalMs <= 0 {
+		cfg.SyncIntervalMs = DefaultSyncIntervalMs
+	}
+	if cfg.RequestTimeoutMs <= 0 {
+		cfg.RequestTimeoutMs = DefaultRequestTimeoutMs
+	}
+	if cfg.SyncOpsTimeoutMs <= 0 {
+		cfg.SyncOpsTimeoutMs = DefaultSyncOpsTimeoutMs
+	}
+	peers := slices.Clone(cfg.Peers)
+	slices.Sort(peers)
+	return &Node{
+		cfg:      cfg,
+		peers:    peers,
+		inFlight: map[env.NodeID]bool{},
+	}
+}
+
+// Start initializes storage, RPC handlers, and the periodic anti-entropy loop.
+func (n *Node) Start(e env.Env) {
+	n.env = e
+	n.inFlight = map[env.NodeID]bool{}
+	st, err := OpenStorageStore(e.Storage)
+	if err != nil {
+		st = NewMemStore()
+	}
+	for _, raw := range n.cfg.InitialAUMs {
+		_, _, _ = st.AddAUM(raw)
+	}
+	n.store = st
+	n.negCache = NewNegativeCache(DefaultNegativeCacheCap)
+	n.hlc = hlc.NewClock(e.Clock.Now)
+	n.auth = NewAuthority(AuthorityConfig{
+		NetworkID:          n.cfg.NetworkID,
+		AuthorityID:        n.cfg.AuthorityID,
+		Store:              n.store,
+		Clock:              e.Clock,
+		HLC:                n.hlc,
+		RateLimiter:        n.cfg.RateLimiter,
+		NegCache:           n.negCache,
+		IncludeStateDigest: n.cfg.IncludeStateDigest,
+		OnAccepted: func(oplog.Hash) {
+			n.notifyPeers()
+		},
+	})
+	n.ep = rpc.New(e)
+	n.ep.Serve(n.handleRPC)
+	n.ep.HandleOneway(n.handleOneway)
+	n.scheduleNextSync()
+}
+
+// Authority returns the node's Authority handler.
+func (n *Node) Authority() *Authority { return n.auth }
+
+// Store returns the node's Store.
+func (n *Node) Store() *MemStore { return n.store }
+
+// Endpoint returns the underlying rpc.Endpoint.
+func (n *Node) Endpoint() *rpc.Endpoint { return n.ep }
+
+// WithheldReports returns any Results in which a peer withheld ops/AUMs.
+func (n *Node) WithheldReports() []Result { return slices.Clone(n.withheld) }
+
+// NegativeCache returns the node's bounded negative cache for failed op copies.
+func (n *Node) NegativeCache() *NegativeCache { return n.negCache }
+
+// SubmitLocal submits a signed Op (and optional AUMs) directly to this node's
+// Authority as an admin caller, triggering peer sync notification on accept.
+func (n *Node) SubmitLocal(op []byte, aums [][]byte) (*SubmitOpResponse, error) {
+	req := &SubmitOpRequest{
+		Version:   ProtocolVersion,
+		NetworkID: bytes.Clone(n.cfg.NetworkID[:]),
+		Op:        op,
+		AUMs:      aums,
+	}
+	return n.auth.SubmitOp(Caller{Role: CallerAdmin, ID: string(n.env.Network.Self())}, req)
+}
+
+// TriggerSync immediately starts a reconciliation session with every peer that
+// does not already have one in flight.
+func (n *Node) TriggerSync() {
+	for _, p := range n.peers {
+		if p == n.env.Network.Self() || n.inFlight[p] {
+			continue
+		}
+		n.startPeerSync(p)
+	}
+}
+
+func (n *Node) notifyPeers() {
+	for _, p := range n.peers {
+		if p == n.env.Network.Self() {
+			continue
+		}
+		n.ep.Send(p, []byte{rpcOnewayNotify})
+	}
+}
+
+func (n *Node) scheduleNextSync() {
+	jitter := int64(n.env.Rand.IntN(max(1, int(n.cfg.SyncIntervalMs/5))))
+	n.syncTimer = n.env.Clock.AfterFunc(n.cfg.SyncIntervalMs+jitter, func() {
+		n.TriggerSync()
+		n.scheduleNextSync()
+	})
+}
+
+func (n *Node) startPeerSync(peer env.NodeID) {
+	n.inFlight[peer] = true
+	ps := NewPeerSession(n.cfg.NetworkID, peer, n.store, (*nodeTransport)(n)).WithNegativeCache(n.negCache)
+	ps.Start(func(res Result) {
+		delete(n.inFlight, peer)
+		if len(res.WithheldIDs) > 0 {
+			n.withheld = append(n.withheld, res)
+		}
+	})
+}
+
+func (n *Node) handleOneway(from env.NodeID, msg []byte) {
+	if len(msg) > 0 && msg[0] == rpcOnewayNotify && !n.inFlight[from] {
+		n.startPeerSync(from)
+	}
+}
+
+func (n *Node) handleRPC(from env.NodeID, req []byte, reply func([]byte)) {
+	if len(req) == 0 {
+		return
+	}
+	caller := Caller{Role: CallerPeerAuthority, ID: string(from)}
+	var status int
+	var body []byte
+	switch req[0] {
+	case rpcMsgSubmitOp:
+		status, body = n.auth.HandleSubmitOpRaw(caller, req[1:])
+	case rpcMsgSyncDigest:
+		status, body = n.auth.HandleSyncDigestRaw(caller, req[1:])
+	case rpcMsgSyncOps:
+		status, body = n.auth.HandleSyncOpsRaw(caller, req[1:])
+	case rpcMsgHealth:
+		status, body = n.auth.HandleHealthRaw(caller)
+	default:
+		status, body = encodeErrResp(fail(CodeBadFormat, HTTPStatusBadRequest, "unknown rpc message type"))
+	}
+	reply(frameRPCResponse(status, body))
+}
+
+func frameRPCResponse(status int, body []byte) []byte {
+	out := make([]byte, 2+len(body))
+	binary.BigEndian.PutUint16(out[:2], uint16(status)) //nolint:gosec // G115: HTTP status fits in uint16
+	copy(out[2:], body)
+	return out
+}
+
+func unframeRPCResponse(raw []byte) (int, []byte, error) {
+	if len(raw) < 2 {
+		return 0, nil, fail(CodeBadCBOR, HTTPStatusBadRequest, "truncated rpc frame")
+	}
+	status := int(binary.BigEndian.Uint16(raw[:2]))
+	return status, raw[2:], nil
+}
+
+type nodeTransport Node
+
+func (t *nodeTransport) SyncDigest(peer env.NodeID, req *SyncDigestRequest, cb func(*SyncDigestResponse, error)) {
+	raw, err := req.Encode()
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	frame := make([]byte, 1+len(raw))
+	frame[0] = rpcMsgSyncDigest
+	copy(frame[1:], raw)
+	t.ep.Call(peer, frame, t.cfg.RequestTimeoutMs, func(respBytes []byte, callErr error) {
+		if callErr != nil {
+			cb(nil, callErr)
+			return
+		}
+		status, body, err := unframeRPCResponse(respBytes)
+		if err != nil {
+			cb(nil, err)
+			return
+		}
+		if status != HTTPStatusOK {
+			cb(nil, decodeRemoteError(status, body))
+			return
+		}
+		resp, err := DecodeSyncDigestResponse(body)
+		cb(resp, err)
+	})
+}
+
+func (t *nodeTransport) SyncOps(peer env.NodeID, req *SyncOpsRequest, cb func(*SyncOpsResponse, error)) {
+	raw, err := req.Encode()
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	frame := make([]byte, 1+len(raw))
+	frame[0] = rpcMsgSyncOps
+	copy(frame[1:], raw)
+	t.ep.Call(peer, frame, t.cfg.SyncOpsTimeoutMs, func(respBytes []byte, callErr error) {
+		if callErr != nil {
+			cb(nil, callErr)
+			return
+		}
+		status, body, err := unframeRPCResponse(respBytes)
+		if err != nil {
+			cb(nil, err)
+			return
+		}
+		if status != HTTPStatusOK {
+			cb(nil, decodeRemoteError(status, body))
+			return
+		}
+		resp, err := DecodeSyncOpsResponse(body)
+		cb(resp, err)
+	})
+}
+
+func decodeRemoteError(status int, body []byte) error {
+	er, err := DecodeErrorResponse(body)
+	if err != nil {
+		return errors.Join(fail(CodeBadCBOR, status, "malformed error response"), err)
+	}
+	return &Error{Code: er.Code, Detail: er.Detail, HTTPStatus: status}
+}

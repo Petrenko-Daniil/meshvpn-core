@@ -1,0 +1,343 @@
+package oplog
+
+import (
+	"bytes"
+	"slices"
+
+	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/hlc"
+)
+
+// MaxFutureMs is Δ of CONTROL_PLANE §4.5: ops further ahead of now wait.
+const MaxFutureMs = 300_000
+
+// StatusOK is the status of an op copy that passes every check.
+const StatusOK = "ok"
+
+// scopes maps (entity type, action) to the scope it needs (README §5).
+var scopes = map[[2]uint8]string{
+	{EntityNetwork, ActionPut}:                "network:write",
+	{EntityNode, ActionPut}:                   "nodes:write",
+	{EntityNode, ActionTombstone}:             "nodes:write",
+	{EntityNode, ActionRevoke}:                "nodes:revoke",
+	{EntityTransportProfile, ActionPut}:       "nodes:write",
+	{EntityTransportProfile, ActionTombstone}: "nodes:write",
+	{EntityUser, ActionPut}:                   "users:write",
+	{EntityUser, ActionTombstone}:             "users:write",
+	{EntityDevice, ActionPut}:                 "users:write",
+	{EntityDevice, ActionTombstone}:           "users:write",
+	{EntityDevice, ActionRevoke}:              "users:write",
+	{EntityAwgLease, ActionPut}:               "awg:lease",
+	{EntityAwgLease, ActionTombstone}:         "awg:lease",
+}
+
+type opCopy struct {
+	op  *Op
+	raw string
+}
+
+// Set is a set of decoded op copies, keyed by op_hash. Copies of one op that
+// differ only in field 23 are kept side by side. The zero value is not
+// usable; call NewSet.
+type Set struct {
+	ops map[Hash][]opCopy
+}
+
+// NewSet returns an empty set.
+func NewSet() *Set { return &Set{ops: map[Hash][]opCopy{}} }
+
+// Add decodes raw and adds it. It returns the op_hash, or a decode error (the
+// op is then not stored). Adding the same bytes twice is a no-op.
+func (s *Set) Add(raw []byte) (Hash, error) {
+	op, err := Decode(raw)
+	if err != nil {
+		return Hash{}, err
+	}
+	h, err := op.Hash()
+	if err != nil {
+		return Hash{}, err
+	}
+	for _, c := range s.ops[h] {
+		if c.raw == string(raw) {
+			return h, nil
+		}
+	}
+	s.ops[h] = append(s.ops[h], opCopy{op: op, raw: string(raw)})
+	slices.SortFunc(s.ops[h], func(a, b opCopy) int { return bytes.Compare([]byte(a.raw), []byte(b.raw)) })
+	return h, nil
+}
+
+// Merge adds every copy of o to s.
+func (s *Set) Merge(o *Set) {
+	for _, h := range o.Hashes() {
+		for _, c := range o.ops[h] {
+			if _, err := s.Add([]byte(c.raw)); err != nil {
+				panic("oplog: a stored copy no longer decodes: " + err.Error())
+			}
+		}
+	}
+}
+
+// Hashes returns the op hashes of s in ascending order.
+func (s *Set) Hashes() []Hash {
+	out := make([]Hash, 0, len(s.ops))
+	for h := range s.ops {
+		out = append(out, h)
+	}
+	slices.SortFunc(out, func(a, b Hash) int { return bytes.Compare(a[:], b[:]) })
+	return out
+}
+
+// Len returns the number of distinct ops.
+func (s *Set) Len() int { return len(s.ops) }
+
+// Evaluator validates the ops of a set against a chain at a given now
+// (README §6) and computes the state (README §7). It is a pure function of
+// its inputs; build a new one when any of them changes.
+type Evaluator struct {
+	chain *chain.Chain
+	set   *Set
+	now   hlc.Timestamp
+	head  chain.Hash
+	valid map[Hash]bool
+}
+
+// NewEvaluator returns an evaluator over c, s and now. c must have a head.
+func NewEvaluator(c *chain.Chain, s *Set, now hlc.Timestamp) *Evaluator {
+	head, _ := c.Head()
+	return &Evaluator{chain: c, set: s, now: now, head: head, valid: map[Hash]bool{}}
+}
+
+// Valid reports whether op h is in the set and one of its copies is ok.
+func (e *Evaluator) Valid(h Hash) bool { return e.validIn(h, map[Hash]bool{}) }
+
+func (e *Evaluator) validIn(h Hash, stack map[Hash]bool) bool {
+	if v, ok := e.valid[h]; ok {
+		return v
+	}
+	copies, ok := e.set.ops[h]
+	if !ok || stack[h] {
+		return false
+	}
+	stack[h] = true
+	v := false
+	for _, c := range copies {
+		if e.check(c.op, h, stack) == StatusOK {
+			v = true
+			break
+		}
+	}
+	delete(stack, h)
+	e.valid[h] = v
+	return v
+}
+
+// Status returns the status of one decoded copy: StatusOK or the code of
+// the first failing check of README §6.
+func (e *Evaluator) Status(op *Op) string {
+	h, err := op.Hash()
+	if err != nil {
+		return "bad_body"
+	}
+	return e.check(op, h, map[Hash]bool{h: true})
+}
+
+func (e *Evaluator) check(op *Op, h Hash, stack map[Hash]bool) string {
+	netID, _ := e.chain.NetworkID()
+	if !bytes.Equal(op.Network, netID[:]) {
+		return "wrong_network"
+	}
+	if op.Delegation != nil {
+		return "unsupported_delegation"
+	}
+	th := chain.Hash(op.TrustHead)
+	kid := chain.KeyID(op.Author.Key)
+	status := e.chain.SignerStatus(th, kid)
+	if status == chain.StatusUnknownTrustHead {
+		return "unknown_trust_head"
+	}
+	st, _ := e.chain.State(th)
+	kd, ok := st.Key(kid)
+	if !ok {
+		return "not_authorized"
+	}
+	if !e.signed(op, h, kid, kd) {
+		return "bad_signature"
+	}
+	if status == chain.StatusRevokedFull {
+		return "author_revoked"
+	}
+	if kd.NotAfter != 0 && op.Time > kd.NotAfter {
+		return "key_expired"
+	}
+	scope, ok := scopes[[2]uint8{op.Body.Entity.Type, op.Body.Action}]
+	if !ok {
+		return "unsupported_body"
+	}
+	if !kd.HasScope(scope) {
+		return "no_scope"
+	}
+	if op.PrevByAuthor != nil {
+		if prev, ok := e.set.ops[Hash(op.PrevByAuthor)]; ok {
+			p := prev[0].op
+			if !bytes.Equal(p.Author.Key, op.Author.Key) || p.Author.Incarnation != op.Author.Incarnation ||
+				p.Seq+1 != op.Seq {
+				return "bad_prev"
+			}
+		}
+	}
+	for _, d := range op.Deps {
+		if !e.validIn(Hash(d), stack) {
+			return "missing_deps"
+		}
+	}
+	if hlc.FromUint64(op.Time).Physical() > e.now.Physical()+MaxFutureMs {
+		return "future"
+	}
+	if !bodyOK(op) {
+		return "bad_body"
+	}
+	return StatusOK
+}
+
+func (e *Evaluator) signed(op *Op, h Hash, kid chain.KeyID, kd chain.KeyDef) bool {
+	pk, err := crypto.PublicKeyFromBytes(kd.Public)
+	if err != nil {
+		return false
+	}
+	for _, p := range op.Signatures {
+		if bytes.Equal(p.KeyID, kid[:]) {
+			return crypto.Verify(pk, SigMsg(h), crypto.Signature(p.Sig))
+		}
+	}
+	return false
+}
+
+// EntityKey names an entity in the state.
+type EntityKey struct {
+	Type uint8
+	ID   string
+}
+
+type register struct {
+	key   orderKey
+	value cbor.RawMessage
+}
+
+type entityAcc struct {
+	revoked bool
+	tomb    *orderKey
+	fields  map[uint64]register
+}
+
+// State is the materialised state of README §7.
+type State struct {
+	Network  []byte
+	Entities map[EntityKey]map[uint64]cbor.RawMessage
+	Revoked  map[EntityKey]bool
+}
+
+// State computes the state from the valid ops of the set.
+func (e *Evaluator) State() *State {
+	acc := map[EntityKey]*entityAcc{}
+	for _, h := range e.set.Hashes() {
+		if !e.Valid(h) {
+			continue
+		}
+		op := e.set.ops[h][0].op
+		k := EntityKey{op.Body.Entity.Type, string(op.Body.Entity.ID)}
+		a := acc[k]
+		if a == nil {
+			a = &entityAcc{fields: map[uint64]register{}}
+			acc[k] = a
+		}
+		ok := op.orderKey(h)
+		switch op.Body.Action {
+		case ActionRevoke:
+			a.revoked = true
+		case ActionTombstone:
+			if a.tomb == nil || a.tomb.compare(ok) < 0 {
+				a.tomb = &ok
+			}
+		case ActionPut:
+			for f, v := range op.Body.Fields {
+				if cur, has := a.fields[f]; !has || cur.key.compare(ok) < 0 {
+					a.fields[f] = register{key: ok, value: v}
+				}
+			}
+		}
+	}
+	netID, _ := e.chain.NetworkID()
+	st := &State{Network: netID[:], Entities: map[EntityKey]map[uint64]cbor.RawMessage{}, Revoked: map[EntityKey]bool{}}
+	for k, a := range acc {
+		if a.revoked {
+			st.Revoked[k] = true
+			continue
+		}
+		vis := map[uint64]cbor.RawMessage{}
+		for f, r := range a.fields {
+			if a.tomb == nil || r.key.compare(*a.tomb) > 0 {
+				vis[f] = r.value
+			}
+		}
+		if len(vis) > 0 {
+			st.Entities[k] = vis
+		}
+	}
+	return st
+}
+
+type stateRecord struct {
+	Network  []byte        `cbor:"1,keyasint"`
+	Entities []entityState `cbor:"2,keyasint"`
+	Revoked  []revokedRef  `cbor:"3,keyasint,omitempty"`
+}
+
+type entityState struct {
+	Type   uint8                      `cbor:"1,keyasint"`
+	ID     []byte                     `cbor:"2,keyasint"`
+	Fields map[uint64]cbor.RawMessage `cbor:"3,keyasint"`
+}
+
+type revokedRef struct {
+	_    struct{} `cbor:",toarray"`
+	Type uint8
+	ID   []byte
+}
+
+func sortedKeys[V any](m map[EntityKey]V) []EntityKey {
+	out := make([]EntityKey, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.SortFunc(out, func(a, b EntityKey) int {
+		if a.Type != b.Type {
+			return int(a.Type) - int(b.Type)
+		}
+		return bytes.Compare([]byte(a.ID), []byte(b.ID))
+	})
+	return out
+}
+
+// Encode returns the canonical CBOR of the State record.
+func (s *State) Encode() ([]byte, error) {
+	r := stateRecord{Network: s.Network, Entities: []entityState{}}
+	for _, k := range sortedKeys(s.Entities) {
+		r.Entities = append(r.Entities, entityState{Type: k.Type, ID: []byte(k.ID), Fields: s.Entities[k]})
+	}
+	for _, k := range sortedKeys(s.Revoked) {
+		r.Revoked = append(r.Revoked, revokedRef{Type: k.Type, ID: []byte(k.ID)})
+	}
+	return cbor.Marshal(r)
+}
+
+// Digest returns state_digest = BLAKE2b-256(Encode()).
+func (s *State) Digest() (Hash, error) {
+	b, err := s.Encode()
+	if err != nil {
+		return Hash{}, err
+	}
+	return crypto.Sum(b), nil
+}

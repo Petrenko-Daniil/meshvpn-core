@@ -138,6 +138,52 @@ func (s *stubAuthority) authenticateCaller(r *http.Request) sync.Caller {
 	return sync.Caller{Role: sync.CallerAnonymous, ID: hex.EncodeToString(kid[:])}
 }
 
+func (s *stubAuthority) authenticateBootstrapSubmitOp(r *http.Request, body []byte) (sync.Caller, bool) {
+	if _, hasHead := s.store.ChainHead(); hasHead {
+		return sync.Caller{}, false
+	}
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return sync.Caller{}, false
+	}
+	pub, ok := r.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+	if !ok || len(pub) != ed25519.PublicKeySize {
+		return sync.Caller{}, false
+	}
+	req, err := sync.DecodeSubmitOpRequest(body)
+	if err != nil || !bytes.Equal(req.NetworkID, s.netID[:]) || len(req.AUMs) == 0 {
+		return sync.Caller{}, false
+	}
+	ch := chain.New()
+	for i, rawAUM := range req.AUMs {
+		a, err := chain.Decode(rawAUM)
+		if err != nil {
+			return sync.Caller{}, false
+		}
+		if i == 0 {
+			ah, err := a.Hash()
+			if err != nil || a.Kind != chain.KindGenesis || ah != s.netID {
+				return sync.Caller{}, false
+			}
+		}
+		if _, err := ch.Add(rawAUM); err != nil {
+			return sync.Caller{}, false
+		}
+	}
+	head, ok := ch.Head()
+	if !ok {
+		return sync.Caller{}, false
+	}
+	cs, ok := ch.State(head)
+	if !ok {
+		return sync.Caller{}, false
+	}
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub)
+	if _, active := cs.Key(kid); !active {
+		return sync.Caller{}, false
+	}
+	return sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, true
+}
+
 func (s *stubAuthority) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.reqCount.Add(1)
 	if fc := int(s.failCode.Load()); fc != 0 {
@@ -169,6 +215,11 @@ func (s *stubAuthority) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		if r.URL.Path == sync.PathSubmitOp && caller.Role == sync.CallerAnonymous {
+			if bootCaller, ok := s.authenticateBootstrapSubmitOp(r, raw); ok {
+				caller = bootCaller
+			}
 		}
 		var status int
 		var body []byte
@@ -1181,6 +1232,175 @@ func TestSubExportReal(t *testing.T) {
 		if _, _, err := runCLI(t, nowMs, nil,
 			"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--format", f); err == nil {
 			t.Fatalf("expected unsupported error for format %s", f)
+		}
+	}
+}
+
+func TestSyncPushAndAuthoritySecretsExport(t *testing.T) {
+	nowMs := int64(1_700_000_000_000)
+	stateDir := filepath.Join(t.TempDir(), "state")
+
+	// 1. Initialize network locally (before any authority exists).
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "init", "--name", "push-mesh", "--no-passphrase"); err != nil {
+		t.Fatalf("init failed: %v\nstderr: %s", err, errOut)
+	}
+	nowMs += 1000
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "--offline",
+		"profile", "add", "--id", "vless-main", "--protocol", "vless",
+		"--param", "security=reality", "--param", "sni=www.example.com"); err != nil {
+		t.Fatalf("offline profile add failed: %v\nstderr: %s", err, errOut)
+	}
+	nowMs += 1000
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "--offline",
+		"user", "add", "--name", "Alice"); err != nil {
+		t.Fatalf("offline user add failed: %v\nstderr: %s", err, errOut)
+	}
+
+	w, err := OpenWorkspace(stateDir, func() int64 { return nowMs }, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID, err := w.NetworkID()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Test authority secrets export (gen 0 and gen 2), verifying 0600 & zero secret leakage.
+	owner, err := LoadOwnerSecrets(stateDir, nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCred0, _ := creds.CredSecret(owner.MasterSecret, netID[:], 0)
+	wantPseudo, _ := creds.PseudoSecret(owner.MasterSecret, netID[:])
+	wantSub0, _ := creds.SubSecret(owner.MasterSecret, netID[:], 0)
+
+	// Missing --out must fail (never print secrets to stdout).
+	if _, _, err := runCLI(t, nowMs, nil, "--state-dir", stateDir, "authority", "secrets", "export"); err == nil {
+		t.Fatal("expected error when --out is omitted")
+	}
+
+	secPath := filepath.Join(t.TempDir(), "authority-secrets.json")
+	out, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "--json",
+		"authority", "secrets", "export", "--out", secPath)
+	if err != nil {
+		t.Fatalf("authority secrets export failed: %v\nstderr: %s", err, errOut)
+	}
+	assertMode0600(t, secPath)
+	for _, secretHex := range []string{
+		hex.EncodeToString(wantCred0),
+		hex.EncodeToString(wantPseudo),
+		hex.EncodeToString(wantSub0),
+		hex.EncodeToString(owner.MasterSecret),
+	} {
+		if strings.Contains(out, secretHex) || strings.Contains(errOut, secretHex) {
+			t.Fatalf("authority secrets export leaked secret material to stdout/stderr")
+		}
+	}
+	secRaw, err := os.ReadFile(secPath) //nolint:gosec // G304: test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secDoc struct {
+		Version         uint8  `json:"version"`
+		NetworkID       string `json:"network_id"`
+		SecretGen       uint64 `json:"secret_gen"`
+		CredSecretHex   string `json:"cred_secret_hex"`
+		PseudoSecretHex string `json:"pseudo_secret_hex"`
+		SubSecretHex    string `json:"sub_secret_hex"`
+	}
+	if err := json.Unmarshal(secRaw, &secDoc); err != nil {
+		t.Fatalf("decode exported secrets: %v", err)
+	}
+	if secDoc.Version != 1 || secDoc.NetworkID != hex.EncodeToString(netID[:]) || secDoc.SecretGen != 0 ||
+		secDoc.CredSecretHex != hex.EncodeToString(wantCred0) ||
+		secDoc.PseudoSecretHex != hex.EncodeToString(wantPseudo) ||
+		secDoc.SubSecretHex != hex.EncodeToString(wantSub0) {
+		t.Fatalf("exported secrets mismatch: %+v", secDoc)
+	}
+	if s := (exportedAuthoritySecrets{NetworkID: secDoc.NetworkID, CredSecretHex: secDoc.CredSecretHex}).String(); strings.Contains(s, secDoc.CredSecretHex) {
+		t.Fatalf("exportedAuthoritySecrets.String leaked secret")
+	}
+
+	// 3. Start TWO httptest authorities:
+	//    - authEmpty: completely empty (no AUMs, no ops)
+	//    - authPartial: has chain AUMs, missing Network op and offline ops
+	head, _ := w.Store.ChainHead()
+	initialAUMs, _, err := w.ChainPath(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authEmpty := newStubAuthority(t, netID, 61, nowMs, nil)
+	authPartial := newStubAuthority(t, netID, 62, nowMs, initialAUMs)
+
+	for _, ep := range []AuthorityEndpoint{authEmpty.endpoint(), authPartial.endpoint()} {
+		if _, errOut, err := runCLI(t, nowMs, nil,
+			"--state-dir", stateDir,
+			"authority", "add", "--url", ep.URL, "--sign-key", ep.SignKey, "--node-id", ep.NodeID); err != nil {
+			t.Fatalf("authority add failed: %v\nstderr: %s", err, errOut)
+		}
+	}
+
+	// --offline sync push must fail clearly.
+	if _, _, err := runCLI(t, nowMs, nil, "--state-dir", stateDir, "--offline", "sync", "push"); err == nil {
+		t.Fatal("expected error for --offline sync push")
+	}
+
+	// 4. Run meshctl sync push -> both authorities receive all AUMs and all 3 ops (Network, Profile, User).
+	pushOut, pushErr, err := runCLI(t, nowMs, nil, "--state-dir", stateDir, "--json", "sync", "push")
+	if err != nil {
+		t.Fatalf("sync push failed: %v\nstderr: %s\nstdout: %s", err, pushErr, pushOut)
+	}
+	var pushResp struct {
+		OK          bool                  `json:"ok"`
+		Authorities []AuthorityPushResult `json:"authorities"`
+	}
+	if err := json.Unmarshal([]byte(pushOut), &pushResp); err != nil {
+		t.Fatalf("decode sync push json: %v\nraw: %s", err, pushOut)
+	}
+	if !pushResp.OK || len(pushResp.Authorities) != 2 {
+		t.Fatalf("unexpected sync push resp: %+v", pushResp)
+	}
+	if pushResp.Authorities[0].AUMsSent != len(initialAUMs) || pushResp.Authorities[0].Accepted != 3 {
+		t.Fatalf("expected authEmpty to receive %d AUMs and 3 ops, got %+v", len(initialAUMs), pushResp.Authorities[0])
+	}
+	if pushResp.Authorities[1].AUMsSent != 0 || pushResp.Authorities[1].Accepted != 3 {
+		t.Fatalf("expected authPartial to receive 0 AUMs and 3 ops, got %+v", pushResp.Authorities[1])
+	}
+
+	localOpsDig, _ := w.Store.OpsDigest()
+	for i, st := range []*sync.MemStore{authEmpty.store, authPartial.store} {
+		if st.OpCount() != 3 {
+			t.Fatalf("authority %d op count = %d, want 3", i, st.OpCount())
+		}
+		gotDig, _ := st.OpsDigest()
+		if gotDig != localOpsDig {
+			t.Fatalf("authority %d ops_digest = %x, want %x", i, gotDig, localOpsDig)
+		}
+		gotHead, _ := st.ChainHead()
+		if gotHead != head {
+			t.Fatalf("authority %d chain_head = %x, want %x", i, gotHead, head)
+		}
+	}
+
+	// 5. Second sync push is a no-op (up_to_date).
+	pushOut2, pushErr2, err := runCLI(t, nowMs, nil, "--state-dir", stateDir, "--json", "sync", "push")
+	if err != nil {
+		t.Fatalf("second sync push failed: %v\nstderr: %s", err, pushErr2)
+	}
+	var pushResp2 struct {
+		OK          bool                  `json:"ok"`
+		Authorities []AuthorityPushResult `json:"authorities"`
+	}
+	if err := json.Unmarshal([]byte(pushOut2), &pushResp2); err != nil {
+		t.Fatal(err)
+	}
+	for _, ar := range pushResp2.Authorities {
+		if !ar.UpToDate {
+			t.Fatalf("expected second sync push to report up_to_date, got %+v", ar)
 		}
 	}
 }

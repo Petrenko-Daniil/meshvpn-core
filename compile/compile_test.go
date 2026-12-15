@@ -18,6 +18,7 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/creds"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/node"
 	"meshvpn.local/core/oplog"
 	"pgregory.net/rapid"
@@ -370,5 +371,43 @@ func TestSubscribeSkips(t *testing.T) {
 	sub = must(Subscribe(&v, c))
 	if len(sub.Skipped) != 1 || !strings.Contains(sub.Skipped[0], "obfs") || len(sub.Links) != 2 {
 		t.Fatalf("salamander: skipped %q, %d links", sub.Skipped, len(sub.Links))
+	}
+}
+
+func TestMetaFromOplogMatchesManualMeta(t *testing.T) {
+	f := newFixture(t)
+	s := oplog.NewSet()
+	for _, r := range f.ops {
+		if _, err := s.Add(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ost := oplog.NewEvaluator(f.chain, s, hlc.New((tLater+86_400)*1000, 0)).State()
+	stManual := must(FromOplog(ost, f.meta))
+	stAuto := must(FromOplog(ost, MetaFromOplog(ost)))
+	if !bytes.Equal(jsonOf(stAuto), jsonOf(stManual)) {
+		t.Fatalf("MetaFromOplog mismatch:\ngot:\n%s\nwant:\n%s", jsonOf(stAuto), jsonOf(stManual))
+	}
+}
+
+func TestDesiredNodeWithNext(t *testing.T) {
+	f := newFixture(t)
+	st := f.state(t, f.ops)
+	ns := must(NodeSlots(st, f.sec, nodeE, tNow))
+	out := must(DesiredNodeWithNext(NodeInput{
+		State: st, NodeID: nodeE, Generation: 7, BundleDigest: [32]byte{7}, Slots: ns,
+		NodeKeys: f.keys[string(nodeE)], Now: tNow, Overlay: fixtureOverlay(), ProbeSink: fixtureSink,
+	}))
+	// Earliest expiring grace in fixture is u2 cred_grace = tChange + 3600.
+	if want := int64(tChange + 3600); out.NextChangeAt != want {
+		t.Fatalf("NextChangeAt = %d, want %d", out.NextChangeAt, want)
+	}
+	nsLater := must(NodeSlots(st, f.sec, nodeE, tLater))
+	outLater := must(DesiredNodeWithNext(NodeInput{
+		State: st, NodeID: nodeE, Generation: 7, BundleDigest: [32]byte{7}, Slots: nsLater,
+		NodeKeys: f.keys[string(nodeE)], Now: tLater, Overlay: fixtureOverlay(), ProbeSink: fixtureSink,
+	}))
+	if outLater.NextChangeAt != 0 {
+		t.Fatalf("NextChangeAt after all graces = %d, want 0", outLater.NextChangeAt)
 	}
 }

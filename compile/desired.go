@@ -66,6 +66,14 @@ func InboundTag(ref []byte) string { return hex.EncodeToString(ref) }
 
 func outboundTag(exit []byte) string { return "via-" + hex.EncodeToString(exit)[:16] }
 
+// DesiredNodeOutput holds a compiled DesiredNode and the earliest Unix
+// timestamp (> Now) at which any slot's installed credential set changes
+// without new operations (0 if none).
+type DesiredNodeOutput struct {
+	Desired      node.DesiredNode
+	NextChangeAt int64
+}
+
 // DesiredNode compiles the desired data-plane state of one node (contract
 // C8). Endpoints whose profile is missing or not served by meshbox, or
 // whose node lacks the public record the transport needs, are skipped.
@@ -75,14 +83,23 @@ func outboundTag(exit []byte) string { return "via-" + hex.EncodeToString(exit)[
 // AWG peers without an address are left out; a slot left without any
 // credential is not listed. The result is canonical and passes Validate.
 func DesiredNode(in NodeInput) (node.DesiredNode, error) {
+	out, err := DesiredNodeWithNext(in)
+	return out.Desired, err
+}
+
+// DesiredNodeWithNext compiles DesiredNode and also returns the earliest
+// Unix seconds (> Now) at which any slot's installed credential set changes
+// without new operations (0 if none).
+func DesiredNodeWithNext(in NodeInput) (DesiredNodeOutput, error) {
+	var res DesiredNodeOutput
 	var d node.DesiredNode
 	x := newIndex(in.State)
 	n := x.nodes[string(in.NodeID)]
 	if n == nil || len(in.NodeID) != creds.NodeIDSize {
-		return d, ErrNodeID
+		return res, ErrNodeID
 	}
 	if in.Slots == nil {
-		return d, errors.New("compile: no node slots")
+		return res, errors.New("compile: no node slots")
 	}
 	d.NodeID = hex.EncodeToString(in.NodeID)
 	d.Generation = in.Generation
@@ -90,7 +107,7 @@ func DesiredNode(in NodeInput) (node.DesiredNode, error) {
 
 	outbound, err := compileOverlay(&d, in, x, n)
 	if err != nil {
-		return d, err
+		return res, err
 	}
 	b := credBuilder{in: in, cache: map[credKey]creds.Credential{}}
 	eps := slices.Clone(n.Endpoints)
@@ -112,17 +129,22 @@ func DesiredNode(in NodeInput) (node.DesiredNode, error) {
 			Tag: InboundTag(ep.Ref), Transport: kind, ListenPort: ep.Port,
 			Params: params, Outbound: outbound,
 		}
-		if ib.Users, err = b.users(kind, proto, params); err != nil {
-			return d, err
+		var nextAt int64
+		if ib.Users, nextAt, err = b.users(kind, proto, params); err != nil {
+			return res, err
+		}
+		if nextAt > 0 && (res.NextChangeAt == 0 || nextAt < res.NextChangeAt) {
+			res.NextChangeAt = nextAt
 		}
 		d.Inbounds = append(d.Inbounds, ib)
 	}
 	compileProbeSink(&d, in, n)
 	d.Canonicalize()
 	if err := d.Validate(); err != nil {
-		return d, fmt.Errorf("compile: %w", err)
+		return res, fmt.Errorf("compile: %w", err)
 	}
-	return d, nil
+	res.Desired = d
+	return res, nil
 }
 
 type credKey struct {
@@ -157,21 +179,25 @@ func (b *credBuilder) derive(i int, s *bundle.NodeSlot, proto creds.Protocol, t 
 	return c, true, nil
 }
 
-func (b *credBuilder) users(kind node.TransportKind, proto creds.Protocol, params node.TransportParams) ([]node.User, error) {
+func (b *credBuilder) users(kind node.TransportKind, proto creds.Protocol, params node.TransportParams) ([]node.User, int64, error) {
 	var out []node.User
+	var nextChange int64
 	ns := b.in.Slots
 	for i := range ns.Slots {
 		s := &ns.Slots[i]
 		if len(s.UID) != creds.UIDSize {
-			return nil, fmt.Errorf("compile: node slot %d: uid must be 16 bytes", i)
+			return nil, 0, fmt.Errorf("compile: node slot %d: uid must be 16 bytes", i)
 		}
 		ws, err := windowOf(ns, s, b.in.Now)
 		if err != nil {
-			return nil, fmt.Errorf("compile: node slot %d: %w", i, err)
+			return nil, 0, fmt.Errorf("compile: node slot %d: %w", i, err)
 		}
 		set, err := creds.InstalledSet(ws, proto)
 		if err != nil {
-			return nil, fmt.Errorf("compile: node slot %d: %w", i, err)
+			return nil, 0, fmt.Errorf("compile: node slot %d: %w", i, err)
+		}
+		if set.HasNext && (nextChange == 0 || set.NextChangeAt < nextChange) {
+			nextChange = set.NextChangeAt
 		}
 		var uid [16]byte
 		copy(uid[:], s.UID)
@@ -179,7 +205,7 @@ func (b *credBuilder) users(kind node.TransportKind, proto creds.Protocol, param
 		for _, t := range set.Tuples {
 			c, ok, err := b.derive(i, s, proto, t)
 			if err != nil {
-				return nil, fmt.Errorf("compile: node slot %d: %w", i, err)
+				return nil, 0, fmt.Errorf("compile: node slot %d: %w", i, err)
 			}
 			if !ok {
 				continue
@@ -203,7 +229,7 @@ func (b *credBuilder) users(kind node.TransportKind, proto creds.Protocol, param
 			out = append(out, u)
 		}
 	}
-	return out, nil
+	return out, nextChange, nil
 }
 
 // awgPeerAddrs returns the AllowedAddrs of peer (uid, d, cd) from NodeSlots,

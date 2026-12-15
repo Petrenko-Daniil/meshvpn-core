@@ -8,6 +8,7 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 )
 
@@ -164,6 +165,58 @@ type LeaseOp struct {
 type Plan struct {
 	Interval   uint64
 	SoftExpiry uint64
+}
+
+func unixSecFromHLC(t uint64) uint64 {
+	p := hlc.FromUint64(t).Physical()
+	if p <= 0 {
+		return 0
+	}
+	return uint64(p / 1000)
+}
+
+// MetaFromOplog extracts winning-op metadata (CredGen, SlotGen, Leases) from
+// st.Winners as populated by oplog.Evaluator.State (spec/oplog §5 "Grace fields").
+func MetaFromOplog(st *oplog.State) Meta {
+	m := Meta{
+		CredGen: map[string]Change{},
+		SlotGen: map[string]Change{},
+		Leases:  map[string]LeaseOp{},
+		Plans:   map[string]Plan{},
+	}
+	if st == nil {
+		return m
+	}
+	for ek, wf := range st.Winners {
+		switch ek.Type {
+		case oplog.EntityUser:
+			if w, ok := wf[oplog.UserCredGen]; ok {
+				var grace uint64
+				if raw, has := w.Fields[oplog.UserCredGrace]; has {
+					_ = cbor.Unmarshal(raw, &grace)
+				}
+				m.CredGen[ek.ID] = Change{At: unixSecFromHLC(w.Time), Grace: grace}
+			}
+		case oplog.EntityDevice:
+			if w, ok := wf[oplog.DeviceSlotGen]; ok {
+				var grace uint64
+				if raw, has := w.Fields[oplog.DeviceSlotGrace]; has {
+					_ = cbor.Unmarshal(raw, &grace)
+				}
+				m.SlotGen[ek.ID] = Change{At: unixSecFromHLC(w.Time), Grace: grace}
+			}
+		case oplog.EntityAwgLease:
+			if w, ok := wf[oplog.AwgLeaseIPv4]; ok {
+				h := w.OpHash
+				m.Leases[ek.ID] = LeaseOp{
+					HLC:    w.Time,
+					Author: bytes.Clone(w.Author),
+					OpHash: bytes.Clone(h[:]),
+				}
+			}
+		}
+	}
+	return m
 }
 
 type endpointRec struct {

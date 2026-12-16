@@ -252,6 +252,11 @@ type FieldWinner struct {
 	Author []byte
 	OpHash Hash
 	Fields map[uint64]cbor.RawMessage
+	// Deps are the op's Deps (strictly ascending) and MaxDepTime is the
+	// largest Time among them (0 without Deps). They let consumers check
+	// the AwgLease HLC lower bound (README §5.1) without the op set.
+	Deps       []Hash
+	MaxDepTime uint64
 }
 
 // State is the materialised state of README §7.
@@ -292,6 +297,13 @@ func (e *Evaluator) State() *State {
 				Author: bytes.Clone(op.Author.Key),
 				OpHash: h,
 				Fields: op.Body.Fields,
+			}
+			for _, d := range op.Deps {
+				dh := Hash(d)
+				fw.Deps = append(fw.Deps, dh)
+				if cs, ok := e.set.ops[dh]; ok && cs[0].op.Time > fw.MaxDepTime {
+					fw.MaxDepTime = cs[0].op.Time
+				}
 			}
 			for f, v := range op.Body.Fields {
 				if cur, has := a.fields[f]; !has || cur.key.compare(ok) < 0 {

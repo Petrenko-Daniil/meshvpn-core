@@ -81,6 +81,10 @@ type AWGPub struct {
 	PublicKey    []byte
 	Pool4, Pool6 netip.Prefix
 	Obfs         map[string]bundle.Scalar
+	// Op is the order key of the op that won Node field 10 (the pool):
+	// the anchor of the AwgLease HLC lower bound (spec/oplog §5.1). Its
+	// OpHash is nil when unknown.
+	Op LeaseOp
 }
 
 // Profile is a decoded TransportProfile entity.
@@ -129,6 +133,13 @@ type Lease struct {
 	HLC     uint64
 	Author  []byte // 32 bytes or nil
 	OpHash  []byte // 32 bytes or nil
+	// Deps of the winning ipv4 op and the largest HLC among them.
+	Deps      [][]byte
+	MaxDepHLC uint64
+	// Anchored reports the HLC lower bound of spec/oplog §5.1: the winning
+	// ipv4 op depends on the op that won the node's pool and is later than
+	// every op it depends on. FromOplog sets it.
+	Anchored bool
 }
 
 // Meta carries what oplog.State does not: metadata of winning ops and inputs
@@ -142,6 +153,8 @@ type Meta struct {
 	SlotGen map[string]Change
 	// Leases is the order key of the winning AwgLease.ipv4 op per lease id.
 	Leases map[string]LeaseOp
+	// NodeAWG is the order key of the winning Node.awg op per node id.
+	NodeAWG map[string]LeaseOp
 	// Plans holds the timer rotation parameters per user (Plan has no v0
 	// entity).
 	Plans map[string]Plan
@@ -154,11 +167,23 @@ type Change struct {
 	Grace uint64
 }
 
-// LeaseOp is the order key of an AwgLease op.
+// LeaseOp is the order key of an op (an AwgLease op or the Node op that
+// won the AWG pool) with its Deps and the largest HLC among them.
 type LeaseOp struct {
-	HLC    uint64
-	Author []byte
-	OpHash []byte
+	HLC       uint64
+	Author    []byte
+	OpHash    []byte
+	Deps      [][]byte
+	MaxDepHLC uint64
+}
+
+func leaseOpOf(w oplog.FieldWinner) LeaseOp {
+	h := w.OpHash
+	lo := LeaseOp{HLC: w.Time, Author: bytes.Clone(w.Author), OpHash: bytes.Clone(h[:]), MaxDepHLC: w.MaxDepTime}
+	for _, d := range w.Deps {
+		lo.Deps = append(lo.Deps, bytes.Clone(d[:]))
+	}
+	return lo
 }
 
 // Plan holds the timer rotation parameters of a user (CONTROL_PLANE §5.2).
@@ -182,6 +207,7 @@ func MetaFromOplog(st *oplog.State) Meta {
 		CredGen: map[string]Change{},
 		SlotGen: map[string]Change{},
 		Leases:  map[string]LeaseOp{},
+		NodeAWG: map[string]LeaseOp{},
 		Plans:   map[string]Plan{},
 	}
 	if st == nil {
@@ -205,14 +231,13 @@ func MetaFromOplog(st *oplog.State) Meta {
 				}
 				m.SlotGen[ek.ID] = Change{At: unixSecFromHLC(w.Time), Grace: grace}
 			}
+		case oplog.EntityNode:
+			if w, ok := wf[oplog.NodeAWG]; ok {
+				m.NodeAWG[ek.ID] = leaseOpOf(w)
+			}
 		case oplog.EntityAwgLease:
 			if w, ok := wf[oplog.AwgLeaseIPv4]; ok {
-				h := w.OpHash
-				m.Leases[ek.ID] = LeaseOp{
-					HLC:    w.Time,
-					Author: bytes.Clone(w.Author),
-					OpHash: bytes.Clone(h[:]),
-				}
+				m.Leases[ek.ID] = leaseOpOf(w)
 			}
 		}
 	}
@@ -293,6 +318,9 @@ func FromOplog(st *oplog.State, meta Meta) (*State, error) {
 		case oplog.EntityNode:
 			var n Node
 			n, err = decodeNode([]byte(k.ID), fs)
+			if n.AWG != nil {
+				n.AWG.Op = meta.NodeAWG[k.ID]
+			}
 			out.Nodes = append(out.Nodes, n)
 		case oplog.EntityTransportProfile:
 			p := Profile{ID: []byte(k.ID)}
@@ -326,7 +354,28 @@ func FromOplog(st *oplog.State, meta Meta) (*State, error) {
 			return nil, fmt.Errorf("compile: entity %d/%x: %w", k.Type, k.ID, err)
 		}
 	}
+	markAnchored(out)
 	return out, nil
+}
+
+// markAnchored sets Lease.Anchored (spec/oplog §5.1): the winning ipv4 op
+// of the lease lists the op that won its node's pool in Deps, and its HLC is
+// greater than the HLC of every op in its Deps. The rule that a re-lease
+// also depends on both conflicting leases is a duty of the writer
+// (PlanLeases) and is not checked here.
+func markAnchored(st *State) {
+	pools := map[string][]byte{}
+	for i := range st.Nodes {
+		if a := st.Nodes[i].AWG; a != nil && len(a.Op.OpHash) == 32 {
+			pools[string(st.Nodes[i].ID)] = a.Op.OpHash
+		}
+	}
+	for i := range st.Leases {
+		l := &st.Leases[i]
+		anchor, ok := pools[string(l.Node)]
+		l.Anchored = ok && l.HLC > l.MaxDepHLC &&
+			slices.ContainsFunc(l.Deps, func(d []byte) bool { return bytes.Equal(d, anchor) })
+	}
 }
 
 func decodeNetwork(out *State, fs fields) error {
@@ -444,6 +493,7 @@ func decodeLease(id []byte, fs fields, meta Meta) (Lease, bool, error) {
 	l.IPv4, _ = addrFrom(ip)
 	m := meta.Leases[string(id)]
 	l.HLC, l.Author, l.OpHash = m.HLC, m.Author, m.OpHash
+	l.Deps, l.MaxDepHLC = m.Deps, m.MaxDepHLC
 	return l, true, nil
 }
 

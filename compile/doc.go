@@ -12,6 +12,11 @@
 //     bundle.Project) and its plaintext bundle.DeviceCreds;
 //   - Subscribe: third-party subscriptions (vless://, hysteria2://, AWG
 //     .conf, sing-box JSON) derived from a ClientView and its DeviceCreds.
+//   - PlanLeases (issuer side): the AwgLease ops (grant, relocate after a
+//     lost conflict, release) an authority holding awg:lease writes so that
+//     every active device slot has an AWG address on every node serving AWG
+//     (ADR-0018, ADR-0030, spec/oplog §5.1). FromOplog marks leases that
+//     meet the HLC lower bound as Anchored.
 //
 // Every function is a pure function of its arguments. Nothing here reads the
 // clock, the network, the filesystem or global randomness: the current time

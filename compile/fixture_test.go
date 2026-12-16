@@ -152,6 +152,7 @@ func newFixture(t testing.TB) *fixture {
 	netID, _ := c.NetworkID()
 	f := &fixture{chain: c, owner: owner, head: head, meta: Meta{
 		CredGen: map[string]Change{}, SlotGen: map[string]Change{}, Leases: map[string]LeaseOp{},
+		NodeAWG: map[string]LeaseOp{},
 	}}
 	f.sec = IssuerSecrets{
 		PseudoSecret: must(creds.PseudoSecret(master, netID[:])),
@@ -187,6 +188,11 @@ func newFixture(t testing.TB) *fixture {
 		9:  map[uint64]any{1: rep(0x22), 2: bytes.Repeat([]byte{0x30}, 44)},
 		10: map[uint64]any{1: rep(0x33), 2: pool4.String(), 3: pool6.String(), 4: map[string]any{"Jc": uint64(4), "Jmin": uint64(40), "Jmax": uint64(70), "S1": uint64(15), "S2": uint64(30), "H1": uint64(11), "H2": uint64(22), "H3": uint64(33), "H4": uint64(44)}},
 	})
+	{
+		o := must(oplog.Decode(f.ops[len(f.ops)-1]))
+		h := must(o.Hash())
+		f.meta.NodeAWG[string(nodeE)] = LeaseOp{HLC: o.Time, Author: o.Author.Key, OpHash: h[:]}
+	}
 	f.put(t, oplog.EntityNode, nodeX, t0, map[uint64]any{
 		1: rep(0x03), 2: rep(0x04), 3: []any{"exit"}, 4: netip.MustParseAddr("100.64.0.2").AsSlice(),
 		5: []any{endpoint("x-vision", "198.51.100.20", 443, "p-vision", nil)},

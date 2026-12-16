@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"maps"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -692,5 +693,35 @@ func TestDesiredNodeWithNext(t *testing.T) {
 	}))
 	if outLater.NextChangeAt != 0 {
 		t.Fatalf("NextChangeAt after all graces = %d, want 0", outLater.NextChangeAt)
+	}
+}
+
+// TestProbeSinkLoopbackAlsoOnOverlay: with a loopback ProbeSink.Address an
+// overlay exit answers the sink on loopback and on its overlay address, the
+// target of clients on awg paths (spec/bundle §4.2.1, issue #22).
+func TestProbeSinkLoopbackAlsoOnOverlay(t *testing.T) {
+	f := newFixture(t)
+	st := f.state(t, f.ops)
+	ns := must(NodeSlots(st, f.sec, nodeX, tNow))
+	sink := &bundle.ProbeSink{Address: []byte{127, 0, 0, 1}, Port: 8080}
+	x := must(DesiredNode(NodeInput{
+		State: st, NodeID: nodeX, Generation: 7, BundleDigest: [32]byte{7}, Slots: ns,
+		NodeKeys: f.keys[string(nodeX)], Now: tNow, Overlay: fixtureOverlay(), ProbeSink: sink,
+	}))
+	if x.Overlay == nil {
+		t.Fatal("exit has no overlay")
+	}
+	lo := netip.MustParseAddr("127.0.0.1")
+	want := []netip.Addr{x.Overlay.Addr4.Addr(), lo}
+	if !x.ProbeSink.Enabled || !slices.Equal(x.ProbeSink.Addrs, want) {
+		t.Fatalf("probe sink = %+v, want addrs %v", x.ProbeSink, want)
+	}
+	// Without the overlay only the loopback address is served.
+	y := must(DesiredNode(NodeInput{
+		State: st, NodeID: nodeX, Generation: 7, BundleDigest: [32]byte{7}, Slots: ns,
+		NodeKeys: f.keys[string(nodeX)], Now: tNow, ProbeSink: sink,
+	}))
+	if !slices.Equal(y.ProbeSink.Addrs, []netip.Addr{lo}) {
+		t.Fatalf("probe sink without overlay = %+v, want addrs [%v]", y.ProbeSink, lo)
 	}
 }

@@ -336,30 +336,35 @@ func compileOverlay(d *node.DesiredNode, in NodeInput, x *index, n *Node) (strin
 }
 
 // compileProbeSink enables the probe sink on exit nodes: on ProbeSink.Address
-// when it is a loopback address, otherwise on the node's overlay address
-// (spec/bundle §4.2.1). A sink the node cannot serve stays disabled.
+// when it is a loopback address, and on the node's overlay address when the
+// node is in the overlay. Clients on awg paths dial the overlay address,
+// since a loopback address is unreachable through an IP tunnel (spec/bundle
+// §4.2.1). A sink the node cannot serve stays disabled.
 func compileProbeSink(d *node.DesiredNode, in NodeInput, n *Node) {
 	ps := in.ProbeSink
 	if ps == nil || !n.HasRole(RoleExit) || ps.Port == 0 {
 		return
 	}
-	var addr netip.Addr
+	var addrs []netip.Addr
 	if a, ok := netip.AddrFromSlice(ps.Address); ok {
 		if !a.IsLoopback() {
 			return
 		}
-		addr = a
-	} else {
-		if d.Overlay == nil {
-			return
-		}
-		addr = n.Overlay
+		addrs = append(addrs, a)
 	}
+	if d.Overlay != nil && n.Overlay.IsValid() {
+		addrs = append(addrs, n.Overlay)
+	}
+	if len(addrs) == 0 {
+		return
+	}
+	slices.SortFunc(addrs, netip.Addr.Compare)
+	addrs = slices.Compact(addrs)
 	var paths []string
 	for _, p := range ps.Paths {
 		if slices.Contains(node.DefaultProbePaths(), p) {
 			paths = append(paths, p)
 		}
 	}
-	d.ProbeSink = node.ProbeSink{Enabled: true, Port: ps.Port, Addrs: []netip.Addr{addr}, Paths: paths}
+	d.ProbeSink = node.ProbeSink{Enabled: true, Port: ps.Port, Addrs: addrs, Paths: paths}
 }

@@ -31,6 +31,17 @@ var scopes = map[[2]uint8]string{
 	{EntityDevice, ActionRevoke}:              "users:write",
 	{EntityAwgLease, ActionPut}:               "awg:lease",
 	{EntityAwgLease, ActionTombstone}:         "awg:lease",
+	{EntityResource, ActionPut}:               "res:write",
+	{EntityResource, ActionTombstone}:         "res:write",
+	{EntityResource, ActionRevoke}:            "res:write",
+	{EntitySeatLease, ActionPut}:              "res:lease",
+	{EntitySeatLease, ActionTombstone}:        "res:lease",
+	{EntityGroup, ActionPut}:                  "users:write",
+	{EntityGroup, ActionTombstone}:            "users:write",
+	{EntityResourcePolicy, ActionPut}:         "res:policy",
+	{EntityResourcePolicy, ActionTombstone}:   "res:policy",
+	{EntityQuotaPool, ActionPut}:              "res:policy",
+	{EntityQuotaPool, ActionTombstone}:        "res:policy",
 }
 
 type opCopy struct {
@@ -189,7 +200,8 @@ func (e *Evaluator) check(op *Op, h Hash, stack map[Hash]bool) string {
 	if !ok {
 		return "unsupported_body"
 	}
-	if !kd.HasScope(scope) {
+	scoped, ownOnly := hasScope(&kd, scope)
+	if !scoped {
 		return "no_scope"
 	}
 	if op.PrevByAuthor != nil {
@@ -211,6 +223,9 @@ func (e *Evaluator) check(op *Op, h Hash, stack map[Hash]bool) string {
 	}
 	if !bodyOK(op) {
 		return "bad_body"
+	}
+	if code := e.contentAuth(op, kd, ownOnly); code != "" {
+		return code
 	}
 	return StatusOK
 }

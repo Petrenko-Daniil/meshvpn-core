@@ -132,45 +132,85 @@ func TestPropertyRecordRoundTrip(t *testing.T) {
 	})
 }
 
-// genRecordMap generates canonical CBOR maps that look like testRecord but
-// may break its schema: missing required fields, explicit empty optional
-// fields, nulls, wrong types, nested children and unknown fields.
+// genValidRecordMap generates canonical CBOR maps that conform to testRecord,
+// including edge values (zero A, empty B), optional fields, nested children
+// and arbitrary unknown fields.
+func genValidRecordMap(depth int) *rapid.Generator[map[any]any] {
+	return rapid.Custom(func(t *rapid.T) map[any]any {
+		m := map[any]any{
+			uint64(1): rapid.OneOf(
+				rapid.Just[any](uint64(0)),
+				rapid.Map(rapid.Uint64(), func(n uint64) any { return n }),
+			).Draw(t, "a"),
+			uint64(2): rapid.OneOf(
+				rapid.Just[any](""),
+				rapid.Map(rapid.StringN(1, 5, -1), func(s string) any { return s }),
+			).Draw(t, "b"),
+		}
+		if rapid.Bool().Draw(t, "hasC") {
+			m[uint64(3)] = rapid.SliceOfN(rapid.Byte(), 1, 4).Draw(t, "c")
+		}
+		if depth > 0 && rapid.Bool().Draw(t, "hasChild") {
+			m[uint64(4)] = genValidRecordMap(depth-1).Draw(t, "child")
+		}
+		nUnknown := rapid.IntRange(0, 3).Draw(t, "nUnknown")
+		for range nUnknown {
+			k := rapid.Uint64Min(5).Draw(t, "ukey")
+			m[k] = genValue(1).Draw(t, "uval")
+		}
+		return m
+	})
+}
+
+func mutateRecordMap(t *rapid.T, m map[any]any, depth int) {
+	maxKind := 5
+	if depth > 0 {
+		maxKind = 6
+	}
+	switch rapid.IntRange(0, maxKind).Draw(t, "mutation") {
+	case 0: // missing required field A
+		delete(m, uint64(1))
+	case 1: // missing required field B
+		delete(m, uint64(2))
+	case 2: // explicit empty optional field C
+		m[uint64(3)] = []byte{}
+	case 3: // null in a known field
+		k := rapid.Uint64Range(1, 4).Draw(t, "nullKey")
+		m[k] = nil
+	case 4: // wrong type in a known field
+		switch rapid.IntRange(1, 4).Draw(t, "wrongKey") {
+		case 1:
+			m[uint64(1)] = "wrong"
+		case 2:
+			m[uint64(2)] = uint64(1)
+		case 3:
+			m[uint64(3)] = "wrong"
+		case 4:
+			m[uint64(4)] = uint64(1)
+		}
+	case 5: // non-unsigned-integer key
+		k := rapid.OneOf(
+			rapid.Map(rapid.Int64Max(-1), func(n int64) any { return n }),
+			rapid.Just[any]("bad"),
+			rapid.Map(genBytes(), func(b []byte) any { return ByteString(b) }),
+		).Draw(t, "badKey")
+		m[k] = genValue(0).Draw(t, "badVal")
+	case 6: // invalid nested child
+		child := genValidRecordMap(depth-1).Draw(t, "badChild")
+		mutateRecordMap(t, child, depth-1)
+		m[uint64(4)] = child
+	}
+}
+
+// genRecordMap generates canonical CBOR maps that look like testRecord:
+// most are valid records and roughly a third break its schema via missing
+// required fields, explicit empty optional fields, nulls, wrong types,
+// invalid nested children, or non-unsigned-integer keys.
 func genRecordMap(depth int) *rapid.Generator[map[any]any] {
 	return rapid.Custom(func(t *rapid.T) map[any]any {
-		m := map[any]any{}
-		vals := []*rapid.Generator[any]{
-			rapid.Just[any](nil),
-			rapid.Just[any](uint64(0)),
-			rapid.Map(rapid.Uint64(), func(n uint64) any { return n }),
-			rapid.Just[any](""),
-			rapid.Map(rapid.StringN(1, 5, -1), func(s string) any { return s }),
-			rapid.Just[any]([]byte{}),
-			rapid.Map(rapid.SliceOfN(rapid.Byte(), 1, 4), func(b []byte) any { return b }),
-		}
-		if depth > 0 {
-			vals = append(vals, rapid.Map(genRecordMap(depth-1), func(c map[any]any) any { return c }))
-		}
-		// Schema-typed values for keys 1..4 keep acceptance frequent.
-		typed := map[uint64]*rapid.Generator[any]{
-			1: rapid.Map(rapid.Uint64(), func(n uint64) any { return n }),
-			2: rapid.Map(rapid.StringN(0, 5, -1), func(s string) any { return s }),
-			3: rapid.Map(rapid.SliceOfN(rapid.Byte(), 0, 4), func(b []byte) any { return b }),
-		}
-		if depth > 0 {
-			typed[4] = vals[len(vals)-1]
-		}
-		for k := uint64(1); k <= 6; k++ {
-			switch rapid.IntRange(0, 3).Draw(t, "how") {
-			case 0: // absent
-			case 1:
-				m[k] = rapid.OneOf(vals...).Draw(t, "any")
-			default:
-				if g, ok := typed[k]; ok {
-					m[k] = g.Draw(t, "typed")
-				} else {
-					m[k] = rapid.OneOf(vals...).Draw(t, "unknown")
-				}
-			}
+		m := genValidRecordMap(depth).Draw(t, "valid")
+		if rapid.IntRange(0, 2).Draw(t, "mutate") == 0 {
+			mutateRecordMap(t, m, depth)
 		}
 		return m
 	})

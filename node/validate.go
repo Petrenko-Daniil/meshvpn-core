@@ -67,6 +67,14 @@ func (d DesiredNode) Validate() error {
 			return err
 		}
 	}
+	for i, x := range d.ExtOutbounds {
+		if i > 0 && strings.Compare(d.ExtOutbounds[i-1].Tag, x.Tag) >= 0 {
+			return invalid("ext_outbounds not strictly sorted by tag")
+		}
+		if err := v.extOutbound(i, x); err != nil {
+			return err
+		}
+	}
 	if err := v.overlaps(); err != nil {
 		return err
 	}

@@ -32,6 +32,9 @@ type ViewInput struct {
 	ExitClasses []bundle.ExitClass
 	Tactics     bundle.Tactics
 	ProbeSink   *bundle.ProbeSink
+	// Gateway are the delivered gateway seats (GatewaySeats): each becomes a
+	// logical exit with a path through its gateway (spec/bundle §4.2.3).
+	Gateway []GatewaySeat
 }
 
 // Model compiles the issuer's network model (bundle.Model, spec/bundle §9)
@@ -72,6 +75,7 @@ func Model(st *State, in ViewInput) *bundle.Model {
 		}
 		m.Nodes = append(m.Nodes, mn)
 	}
+	gatewayModel(m, in.Gateway)
 	return m
 }
 
@@ -122,6 +126,7 @@ func DeviceBundle(st *State, sec IssuerSecrets, deviceID []byte, in ViewInput, n
 	if err != nil {
 		return nil, nil, fmt.Errorf("compile: %w", err)
 	}
+	markReserve(view, in.Gateway, slot.user.ID)
 	credSecret, ok := sec.CredSecrets[sec.SecretGen]
 	if !ok {
 		return nil, nil, fmt.Errorf("compile: no cred_secret for generation %d", sec.SecretGen)

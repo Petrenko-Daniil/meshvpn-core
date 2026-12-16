@@ -11,6 +11,7 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/creds"
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/node"
 )
 
@@ -57,6 +58,9 @@ type NodeInput struct {
 	// ProbeSink is the network-wide probe-sink convention; it is enabled on
 	// exit nodes.
 	ProbeSink *bundle.ProbeSink
+	// Ext are the opened NodeExtCreds of the bundle (bundle.Verified
+	// ExtOutbounds): the gateway seats this node holds (ADR-0032 §6).
+	Ext []*extsub.NodeExtOutbound
 }
 
 // ErrBadOverlay reports an inconsistent Overlay input.
@@ -140,6 +144,11 @@ func DesiredNodeWithNext(in NodeInput) (DesiredNodeOutput, error) {
 		d.Inbounds = append(d.Inbounds, ib)
 	}
 	compileProbeSink(&d, in, n)
+	var extNext int64
+	d.ExtOutbounds, extNext = extDesired(in.Ext, in.Now)
+	if extNext > 0 && (res.NextChangeAt == 0 || extNext < res.NextChangeAt) {
+		res.NextChangeAt = extNext
+	}
 	d.Canonicalize()
 	if err := d.Validate(); err != nil {
 		return res, fmt.Errorf("compile: %w", err)

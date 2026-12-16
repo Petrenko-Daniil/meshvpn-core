@@ -7,6 +7,7 @@ import (
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/extsub"
 )
 
 // Recipient is what the receiver of a bundle knows about itself (README §6).
@@ -51,6 +52,9 @@ type Verified struct {
 	Creds      *DeviceCreds // device audience: opened credentials
 	CredsRaw   []byte       // device audience: their plaintext encoding
 	NodeKeys   []NodeKey    // node audience with field 14
+	// ExtOutbounds are the opened NodeExtCreds (node audience with field
+	// 16), in the order of the field. They hold provider credentials.
+	ExtOutbounds []*extsub.NodeExtOutbound
 }
 
 // Verify runs README §6 on raw for recipient r at time now (an HLC value).
@@ -156,6 +160,13 @@ func Verify(raw []byte, r Recipient, local *Local, now uint64) (*Verified, error
 				return nil, err
 			}
 		}
+		if b.NodeExtCreds != nil {
+			ext, err := OpenAllNodeExtCreds(r.BoxKey, b)
+			if err != nil {
+				return nil, err
+			}
+			out.ExtOutbounds = ext
+		}
 	}
 	// 8. anti-rollback.
 	out.Result = ResultOK
@@ -255,6 +266,26 @@ func checkOps(ops [][]byte) error {
 		return fail(CodeOpsOrder)
 	}
 	return nil
+}
+
+// OpenAllNodeExtCreds runs README §6.5 on the NodeExtCreds of node bundle b
+// with the node's X25519 private key sk.
+func OpenAllNodeExtCreds(sk []byte, b *NetworkBundle) ([]*extsub.NodeExtOutbound, error) {
+	xs := b.NodeExtCreds
+	for i := 1; i < len(xs); i++ {
+		if c := bytes.Compare(xs[i-1].ResourceID, xs[i].ResourceID); c > 0 || c == 0 && xs[i-1].SeatIdx >= xs[i].SeatIdx {
+			return nil, fail(CodeBadOrder)
+		}
+	}
+	out := make([]*extsub.NodeExtOutbound, 0, len(xs))
+	for i := range xs {
+		o, err := OpenNodeExtCreds(sk, &xs[i], b.NetworkID, b.Audience.ID, b.Seq)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, nil
 }
 
 // CheckNodeSlots runs the node-slot checks of README §6.4 on a NodeSlots that

@@ -33,10 +33,14 @@ const (
 	CodeNodeKeyOpenFailed  = "node_key_open_failed"
 	CodeBadNodeKey         = "bad_node_key"
 	CodeBadNodeSlots       = "bad_node_slots"
-	CodeStaleChain         = "stale_chain"
-	CodeChainDiverged      = "chain_diverged"
-	CodeRollback           = "rollback"
-	CodeSeqConflict        = "seq_conflict"
+	// CodeNodeExtCredsOpenFailed and CodeBadNodeExtCreds are the README
+	// §6.5 codes (ADR-0032).
+	CodeNodeExtCredsOpenFailed = "node_ext_creds_open_failed" //nolint:gosec // error code constant, not a credential
+	CodeBadNodeExtCreds        = "bad_node_ext_creds"         //nolint:gosec // error code constant, not a credential
+	CodeStaleChain             = "stale_chain"
+	CodeChainDiverged          = "chain_diverged"
+	CodeRollback               = "rollback"
+	CodeSeqConflict            = "seq_conflict"
 )
 
 // Chain detail codes of README §6 step 4 that core/chain does not produce.

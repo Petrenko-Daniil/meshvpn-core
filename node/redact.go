@@ -77,7 +77,7 @@ func (d DesiredNode) String() string {
 	if d.Overlay != nil {
 		fmt.Fprintf(&b, " overlay=%s(peers=%d routes=%d)", d.Overlay.Interface, len(d.Overlay.Peers), len(d.Overlay.Routes))
 	}
-	fmt.Fprintf(&b, " outbounds=%d probe_sink=%t}", len(d.Outbounds), d.ProbeSink.Enabled)
+	fmt.Fprintf(&b, " outbounds=%d ext_outbounds=%d probe_sink=%t}", len(d.Outbounds), len(d.ExtOutbounds), d.ProbeSink.Enabled)
 	return b.String()
 }
 
@@ -99,6 +99,7 @@ func (d DesiredNode) LogValue() slog.Value {
 		slog.Int("users", users),
 		slog.Int("creds", creds),
 		slog.Int("outbounds", len(d.Outbounds)),
+		slog.Int("ext_outbounds", len(d.ExtOutbounds)),
 		slog.Bool("probe_sink", d.ProbeSink.Enabled),
 	}
 	if d.Overlay != nil {

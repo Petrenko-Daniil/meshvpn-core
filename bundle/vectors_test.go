@@ -12,6 +12,7 @@ import (
 
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/spec/vectors"
 )
 
@@ -67,7 +68,8 @@ func named(v reflect.Value) any {
 			if strings.Contains(f.Tag.Get("cbor"), "omitempty") && v.Field(i).IsZero() {
 				continue
 			}
-			out[f.Tag.Get("json")] = named(v.Field(i))
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			out[name] = named(v.Field(i))
 		}
 		if uf := v.FieldByName("Unknown"); uf.IsValid() && uf.Len() > 0 {
 			unk := map[string]any{}
@@ -135,6 +137,9 @@ func TestVectorsEncoding(t *testing.T) {
 		var record string
 		c.MustInput(t, "record", &record)
 		switch record {
+		case "node-ext-creds-box":
+			testNodeExtCredsBox(t, c)
+			return
 		case "sealedbox", "k-node-box":
 			testSealedVector(t, c, record)
 			return
@@ -225,6 +230,88 @@ func testSealedVector(t *testing.T, c vectors.Case, record string) {
 	}
 }
 
+func testNodeExtCredsBox(t *testing.T, c vectors.Case) {
+	var box, nid, rid, sk, aad, pk, pt vectors.Hex
+	var seq uint64
+	c.MustInput(t, "box", &box)
+	c.MustInput(t, "network_id", &nid)
+	c.MustInput(t, "node_id", &rid)
+	c.MustInput(t, "node_sk", &sk)
+	c.MustInput(t, "seq", &seq)
+	c.MustExpect(t, "aad", &aad)
+	c.MustExpect(t, "node_pk", &pk)
+	c.MustExpect(t, "plaintext", &pt)
+	var o extsub.NodeExtOutbound
+	if err := extsub.Decode(pt, &o); err != nil {
+		t.Fatal(err)
+	}
+	got, err := OpenNodeExtCreds(sk, &NodeExtCredBox{ResourceID: o.ResourceID, SeatIdx: o.SeatIdx, Box: box}, nid, rid, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enc, _ := extsub.Encode(got); !bytes.Equal(enc, pt) {
+		t.Fatalf("plaintext %x, want %x", enc, pt)
+	}
+	if gotAAD, err := NodeExtCredsContext(nid, rid, seq).AAD(); err != nil || !bytes.Equal(gotAAD, aad) {
+		t.Fatalf("aad %x (%v), want %x", gotAAD, err, aad)
+	}
+	var k crypto.BoxPrivateKey
+	copy(k[:], sk)
+	if pub := k.Public(); !bytes.Equal(pub[:], pk) {
+		t.Fatalf("pk %x, want %x", pub, pk)
+	}
+}
+
+// extNamed is the named JSON view of a NodeExtOutbound (extsub vectors style).
+func extNamed(t *testing.T, o *extsub.NodeExtOutbound) any {
+	t.Helper()
+	return extsubNamed(reflect.ValueOf(o))
+}
+
+func extsubNamed(v reflect.Value) any {
+	switch {
+	case v.Kind() == reflect.Pointer:
+		return extsubNamed(v.Elem())
+	case v.Type() == bytesType:
+		return hex.EncodeToString(v.Bytes())
+	case v.Type() == reflect.TypeFor[extsub.Scalar]():
+		x := v.Interface().(extsub.Scalar).Value()
+		if b, ok := x.([]byte); ok {
+			return hex.EncodeToString(b)
+		}
+		return x
+	case v.Kind() == reflect.Slice:
+		out := make([]any, v.Len())
+		for i := range v.Len() {
+			out[i] = extsubNamed(v.Index(i))
+		}
+		return out
+	case v.Kind() == reflect.Map:
+		out := map[string]any{}
+		for _, k := range v.MapKeys() {
+			out[k.String()] = extsubNamed(v.MapIndex(k))
+		}
+		return out
+	case v.Kind() == reflect.Struct:
+		out := map[string]any{}
+		t := v.Type()
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if f.Name == "Unknown" || !f.IsExported() {
+				continue
+			}
+			if strings.Contains(f.Tag.Get("cbor"), "omitempty") && v.Field(i).IsZero() {
+				continue
+			}
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			out[name] = extsubNamed(v.Field(i))
+		}
+		return out
+	default:
+		return v.Interface()
+	}
+}
+
 // ---- bundle/verify ---------------------------------------------------------------
 
 func hx(b []byte) string { return hex.EncodeToString(b) }
@@ -312,6 +399,20 @@ func TestVectorsVerify(t *testing.T) {
 					nks = append(nks, map[string]any{"generation": k.Generation, "key": hx(k.Key[:])})
 				}
 				got["node_keys"] = nks
+			}
+			if v.ExtOutbounds != nil {
+				xs := []any{}
+				for i, o := range v.ExtOutbounds {
+					pt, err := extsub.Encode(o)
+					if err != nil {
+						t.Fatal(err)
+					}
+					xs = append(xs, map[string]any{
+						"resource_id": hx(v.Bundle.NodeExtCreds[i].ResourceID), "seat_idx": v.Bundle.NodeExtCreds[i].SeatIdx,
+						"plaintext": hx(pt), "outbound": extNamed(t, o),
+					})
+				}
+				got["node_ext_creds"] = xs
 			}
 			// A verified bundle re-encodes to its input.
 			if enc, _ := v.Bundle.Encode(); !bytes.Equal(enc, raw) {

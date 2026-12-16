@@ -2,6 +2,7 @@ package oplog
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"meshvpn.local/core/cbor"
@@ -190,6 +191,135 @@ func TestPropertyRevokeMonotonic(t *testing.T) {
 				if _, ok := st.Entities[k]; ok {
 					t.Fatalf("revoked entity %v came back", k)
 				}
+			}
+		}
+	})
+}
+
+// drawSeatOps draws a history of resource, device and seat lease ops whose
+// Deps point at earlier ops, so that anchoring, links, releases, loans and
+// all alarms occur.
+func drawSeatOps(t *rapid.T, f *resFixture) [][]byte {
+	r := []([]byte){rid(1), rid(2)}
+	n := rapid.IntRange(0, 24).Draw(t, "n")
+	var hashes []Hash
+	var leases [][]byte
+	raws := make([][]byte, 0, n)
+	for i := 0; i < n; i++ {
+		sec := int64(i + rapid.IntRange(0, 3).Draw(t, "sec")) // mostly after its Deps
+
+		var deps []Hash
+		for _, h := range hashes {
+			if rapid.Bool().Draw(t, "dep") {
+				deps = append(deps, h)
+			}
+		}
+		res := r[rapid.IntRange(0, 1).Draw(t, "res")]
+		var o testOp
+		switch rapid.IntRange(0, 10).Draw(t, "kind") {
+		case 0, 1:
+			fl := map[uint64]any{ResourceKind: rapid.SampledFrom([]uint64{1, 1, 1, 2}).Draw(t, "rkind"),
+				ResourceRebindPolicy:        rapid.SampledFrom([]uint64{1, 2, 3, 3, 3}).Draw(t, "rebind"),
+				ResourceCooldownSec:         rapid.Uint64Range(0, 3).Draw(t, "cool"),
+				ResourceMinDwellSec:         rapid.Uint64Range(0, 3).Draw(t, "dwell"),
+				ResourceLoan:                map[uint64]any{1: rapid.Bool().Draw(t, "loan")},
+				ResourceStatus:              rapid.SampledFrom([]uint64{1, 1, 1, 2, 3}).Draw(t, "status"),
+				ResourceMaxSourcesPerPeriod: rapid.Uint64Range(0, 3).Draw(t, "maxsrc"),
+				ResourceSourcePeriodSec:     rapid.Uint64Range(1, 6).Draw(t, "period")}
+			if mode := rapid.Uint64Range(1, 3).Draw(t, "mode"); mode != 3 {
+				fl[ResourceCapacityMode] = mode
+				fl[ResourceCapacity] = rapid.Uint64Range(1, 2).Draw(t, "cap")
+			} else {
+				fl[ResourceCapacityMode] = mode
+			}
+			o = f.op(t, f.owner, EntityResource, res, ActionPut, fl, sec, deps...)
+		case 2:
+			o = f.op(t, f.owner, EntityDevice, []byte{rapid.SampledFrom([]byte("ab")).Draw(t, "dev")}, ActionPut,
+				map[uint64]any{DeviceSlot: rapid.Uint64Range(0, 1).Draw(t, "dslot")}, sec, deps...)
+		case 3:
+			o = f.op(t, f.owner, EntityDevice, []byte{rapid.SampledFrom([]byte("ab")).Draw(t, "dev")}, ActionRevoke,
+				nil, sec, deps...)
+		case 4, 5, 6:
+			idx := rapid.Uint64Range(0, 1).Draw(t, "idx")
+			ep := rapid.Uint64Range(0, 3).Draw(t, "epoch")
+			fl := assign(res, idx, ep, string([]byte{rapid.SampledFrom([]byte("ab")).Draw(t, "holder")}),
+				rapid.Uint64Range(0, 1).Draw(t, "slot"), rapid.SampledFrom([]uint8{1, 1, 2, 3, 4}).Draw(t, "state"))
+			if ep > 0 && rapid.IntRange(0, 3).Draw(t, "isloan") == 0 {
+				fl[SeatLoanOfEpoch] = ep - 1
+			}
+			if rapid.IntRange(0, 3).Draw(t, "na") == 0 {
+				fl[SeatNotAfter] = rapid.Uint64Range(0, 20).Draw(t, "notafter")
+			}
+			id := seatID(res, idx, ep)
+			leases = append(leases, id)
+			o = f.op(t, f.owner, EntitySeatLease, id, ActionPut, fl, sec, deps...)
+		case 7, 8, 10:
+			if len(leases) == 0 {
+				continue
+			}
+			fl := map[uint64]any{SeatState: rapid.SampledFrom([]uint64{1, 2, 3, 3, 4}).Draw(t, "rstate")}
+			if rapid.Bool().Draw(t, "cu") {
+				fl[SeatCooldownUntil] = hlc.New(int64(rapid.IntRange(0, 12).Draw(t, "cus"))*1000, 0).Uint64()
+			}
+			o = f.op(t, f.owner, EntitySeatLease, rapid.SampledFrom(leases).Draw(t, "lease"), ActionPut, fl, sec, deps...)
+		case 9:
+			if len(leases) == 0 {
+				continue
+			}
+			o = f.op(t, f.owner, EntitySeatLease, rapid.SampledFrom(leases).Draw(t, "lease"), ActionTombstone,
+				nil, sec, deps...)
+		}
+		if !slices.Contains(hashes, o.h) {
+			hashes = append(hashes, o.h)
+		}
+		raws = append(raws, o.raw)
+	}
+	return raws
+}
+
+func seatDigests(t *rapid.T, f *resFixture, raws [][]byte) (Hash, Hash, *SeatProjection) {
+	s := NewSet()
+	for _, r := range raws {
+		if _, err := s.Add(r); err != nil {
+			t.Fatalf("add: %v", err)
+		}
+	}
+	e := NewEvaluator(f.chain, s, hlc.New(10_000, 0))
+	sd, err := e.State().Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.Seats()
+	pd, err := p.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sd, pd, p
+}
+
+// TestPropertySeats: permutations and duplicates give one state digest and
+// one projection digest; each seat has at most one view, and a compiled
+// view is active or draining.
+func TestPropertySeats(t *testing.T) {
+	f := newResFixture(t)
+	rapid.Check(t, func(t *rapid.T) {
+		raws := drawSeatOps(t, f)
+		sd, pd, p := seatDigests(t, f, raws)
+		perm := rapid.Permutation(raws).Draw(t, "perm")
+		if len(raws) > 0 {
+			for _, j := range rapid.SliceOfN(rapid.IntRange(0, len(raws)-1), 0, len(raws)).Draw(t, "dups") {
+				perm = append(perm, raws[j])
+			}
+		}
+		if sd2, pd2, _ := seatDigests(t, f, perm); sd2 != sd || pd2 != pd {
+			t.Fatalf("permutation changed a digest")
+		}
+		for i, v := range p.Seats {
+			if i > 0 && compareSeat(p.Seats[i-1], v) >= 0 {
+				t.Fatalf("two views for one seat or unsorted: %+v", p.Seats)
+			}
+			if v.Compiled && v.State != SeatActive && v.State != SeatDraining {
+				t.Fatalf("compiled view in state %d", v.State)
 			}
 		}
 	})

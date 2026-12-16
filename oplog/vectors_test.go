@@ -2,6 +2,8 @@ package oplog
 
 import (
 	"encoding/hex"
+	"errors"
+	"io/fs"
 	"testing"
 
 	"meshvpn.local/core/chain"
@@ -65,8 +67,8 @@ func loadChain(t *testing.T, aums []vectors.Hex) *chain.Chain {
 }
 
 // evaluate builds a set from raw copies in the given order and returns the
-// per-copy statuses and the encoded state.
-func evaluate(t *testing.T, c *chain.Chain, raws []vectors.Hex, now uint64) ([]string, []byte) {
+// per-copy statuses, the encoded state and the encoded seat projection.
+func evaluate(t *testing.T, c *chain.Chain, raws []vectors.Hex, now uint64) ([]string, []byte, []byte) {
 	t.Helper()
 	s := NewSet()
 	decoded := make([]*Op, len(raws))
@@ -88,11 +90,33 @@ func evaluate(t *testing.T, c *chain.Chain, raws []vectors.Hex, now uint64) ([]s
 	if err != nil {
 		t.Fatal(err)
 	}
-	return codes, st
+	proj, err := e.Seats().Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return codes, st, proj
 }
 
-func runLogSuite(t *testing.T, name string) {
-	vectors.MustLoad(t, name).Run(t, func(t *testing.T, c vectors.Case) {
+// loadOrSkip loads a suite and skips the test while its file does not exist
+// yet (suites generated in parallel with the implementation).
+func loadOrSkip(t *testing.T, name string) *vectors.Suite {
+	t.Helper()
+	s, err := vectors.Load(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skipf("suite %s not generated yet: %v", name, err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func runLogSuite(t *testing.T, name string) { runLog(t, vectors.MustLoad(t, name), false) }
+
+// runLog runs a validate-format suite; with seats it also checks
+// expect.projection and expect.projection_digest (README §8).
+func runLog(t *testing.T, suite *vectors.Suite, seats bool) {
+	suite.Run(t, func(t *testing.T, c vectors.Case) {
 		var in logInput
 		c.MustInput(t, "aums", &in.aums)
 		c.MustInput(t, "ops", &in.ops)
@@ -106,8 +130,14 @@ func runLogSuite(t *testing.T, name string) {
 		c.MustExpect(t, "state", &wantState)
 		c.MustExpect(t, "digest", &wantDigest)
 
+		var wantProj, wantProjDigest vectors.Hex
+		if seats {
+			c.MustExpect(t, "projection", &wantProj)
+			c.MustExpect(t, "projection_digest", &wantProjDigest)
+		}
+
 		ch := loadChain(t, in.aums)
-		statuses, st := evaluate(t, ch, in.ops, in.now)
+		statuses, st, proj := evaluate(t, ch, in.ops, in.now)
 		if len(statuses) != len(wantStatuses) {
 			t.Fatalf("statuses %v, want %v", statuses, wantStatuses)
 		}
@@ -119,21 +149,35 @@ func runLogSuite(t *testing.T, name string) {
 		if hex.EncodeToString(st) != wantState.String() {
 			t.Fatalf("state\n got %x\nwant %s", st, wantState)
 		}
+		if seats && hex.EncodeToString(proj) != wantProj.String() {
+			t.Fatalf("projection\n got %x\nwant %s", proj, wantProj)
+		}
 		s := NewSet()
 		for _, r := range in.ops {
 			_, _ = s.Add(r)
 		}
-		d, err := NewEvaluator(ch, s, hlc.FromUint64(in.now)).State().Digest()
+		ev := NewEvaluator(ch, s, hlc.FromUint64(in.now))
+		d, err := ev.State().Digest()
 		if err != nil || hex.EncodeToString(d[:]) != wantDigest.String() {
 			t.Fatalf("digest %x, want %s (%v)", d, wantDigest, err)
+		}
+		if seats {
+			pd, err := ev.Seats().Digest()
+			if err != nil || hex.EncodeToString(pd[:]) != wantProjDigest.String() {
+				t.Fatalf("projection digest %x, want %s (%v)", pd, wantProjDigest, err)
+			}
 		}
 		for _, o := range in.orders {
 			raws := make([]vectors.Hex, len(o))
 			for i, j := range o {
 				raws[i] = in.ops[j]
 			}
-			if _, alt := evaluate(t, ch, raws, in.now); hex.EncodeToString(alt) != wantState.String() {
+			_, alt, altProj := evaluate(t, ch, raws, in.now)
+			if hex.EncodeToString(alt) != wantState.String() {
 				t.Fatalf("order %v gives another state", o)
+			}
+			if seats && hex.EncodeToString(altProj) != wantProj.String() {
+				t.Fatalf("order %v gives another projection", o)
 			}
 		}
 	})
@@ -142,3 +186,7 @@ func runLogSuite(t *testing.T, name string) {
 func TestVectorsValidate(t *testing.T) { runLogSuite(t, "oplog/validate") }
 
 func TestVectorsMerge(t *testing.T) { runLogSuite(t, "oplog/merge") }
+
+func TestVectorsResources(t *testing.T) { runLog(t, loadOrSkip(t, "oplog/resources"), false) }
+
+func TestVectorsSeats(t *testing.T) { runLog(t, loadOrSkip(t, "oplog/seats"), true) }

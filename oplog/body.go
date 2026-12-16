@@ -219,7 +219,10 @@ func bodyOK(op *Op) bool {
 	if b.Entity.Type == EntityNetwork && !bytes.Equal(b.Entity.ID, op.Network) {
 		return false
 	}
-	if b.Entity.Type == EntityAwgLease && len(b.Entity.ID) != 32 {
+	if (b.Entity.Type == EntityAwgLease || b.Entity.Type == EntitySeatLease) && len(b.Entity.ID) != 32 {
+		return false
+	}
+	if idLen16[b.Entity.Type] && len(b.Entity.ID) != 16 {
 		return false
 	}
 	checks := fieldChecks[b.Entity.Type]
@@ -250,6 +253,8 @@ func bodyOK(op *Op) bool {
 		}
 	case EntityAwgLease:
 		return leaseIDOK(b.Entity.ID, vals)
+	case EntityResource, EntitySeatLease, EntityGroup, EntityResourcePolicy, EntityQuotaPool:
+		return resourceBodyOK(b.Entity.ID, b.Entity.Type, vals)
 	}
 	return true
 }

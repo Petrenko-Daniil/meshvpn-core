@@ -829,7 +829,7 @@ func TestBundleAndSubExportInterface(t *testing.T) {
 		t.Fatalf("expected ErrNotImplemented for bundle export, got %v", err)
 	}
 	_, _, err = runCLI(t, nowMs, UnimplementedExporter{},
-		"--state-dir", stateDir, "sub", "export", "--user", userHex, "--format", "xray")
+		"--state-dir", stateDir, "sub", "export", "--user", userHex, "--format", "singbox")
 	if !errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), "not implemented yet") {
 		t.Fatalf("expected ErrNotImplemented for sub export, got %v", err)
 	}
@@ -859,12 +859,12 @@ func TestBundleAndSubExportInterface(t *testing.T) {
 
 	if _, errOut, err := runCLI(t, nowMs, mock,
 		"--state-dir", stateDir, "sub", "export",
-		"--user", userHex, "--format", "xray", "--out", subFile); err != nil {
+		"--user", userHex, "--format", "singbox", "--out", subFile); err != nil {
 		t.Fatalf("mock sub export failed: %v\nstderr: %s", err, errOut)
 	}
 	assertMode0600(t, subFile)
 	gotS, _ := os.ReadFile(subFile) //nolint:gosec // G304: test temp file
-	if string(gotS) != "vless://mock" || mock.gotSub.Format != "xray" {
+	if string(gotS) != "vless://mock" || mock.gotSub.Format != "singbox" {
 		t.Fatalf("unexpected sub export result: %q format=%s", gotS, mock.gotSub.Format)
 	}
 }
@@ -1229,10 +1229,16 @@ func TestSubExportReal(t *testing.T) {
 
 	// 4. Unsupported formats fail clearly instead of returning empty payloads.
 	for _, f := range []string{"xray", "clash"} {
-		if _, _, err := runCLI(t, nowMs, nil,
-			"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--format", f); err == nil {
-			t.Fatalf("expected unsupported error for format %s", f)
+		_, _, err := runCLI(t, nowMs, nil,
+			"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--format", f)
+		if err == nil || !strings.Contains(err.Error(), "supported: links, singbox, awg") {
+			t.Fatalf("format %s: want an error listing the supported formats, got %v", f, err)
 		}
+	}
+	// The help text no longer offers formats meshctl cannot render.
+	_, helpOut, err := runCLI(t, nowMs, nil, "sub", "export", "-h")
+	if err != nil || strings.Contains(helpOut, "xray") || strings.Contains(helpOut, "clash") {
+		t.Fatalf("sub export help still lists xray/clash (err %v):\n%s", err, helpOut)
 	}
 }
 

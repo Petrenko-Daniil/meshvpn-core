@@ -1527,7 +1527,7 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	if len(args) == 0 || args[0] != "export" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sub export --user <32-hex> [--device <hex>] [--format links|xray|singbox|clash|awg] [--out <file>]")
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sub export --user <32-hex> [--device <hex>] [--format links|singbox|awg] [--out <file>]")
 			return nil
 		}
 		return &exitCodeError{code: 2, msg: "usage: meshctl sub export [flags]"}
@@ -1536,10 +1536,13 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	g.register(fs)
 	userHex := fs.String("user", "", "user_id (32 hex chars / 16 bytes)")
 	deviceHex := fs.String("device", "", "optional device_id hex (1..32 bytes)")
-	format := fs.String("format", "links", "subscription format: links, xray, singbox, clash, awg")
+	format := fs.String("format", "links", "subscription format: "+strings.Join(SupportedSubscriptionFormats, ", "))
 	outPath := fs.String("out", "", "output file path (default stdout)")
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
+	}
+	if err := checkSubFormat(*format); err != nil {
+		return &exitCodeError{code: 2, msg: err.Error()}
 	}
 
 	userID, err := decodeHexLen(*userHex, 16)

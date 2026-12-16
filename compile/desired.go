@@ -16,7 +16,8 @@ import (
 
 // Overlay is the node-to-node overlay configuration. The v0 log has no
 // entity for overlay keys, ports or chains, so the caller supplies them
-// (issue #7 will move them into the log).
+// (issue #7: docs/CONTROL_PLANE.md proposes the overlay_node and chain
+// entities; until then operators configure them on meshd).
 type Overlay struct {
 	Interface string // default DefaultInterface
 	MTU       uint16 // default DefaultMTU

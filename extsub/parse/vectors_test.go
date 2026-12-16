@@ -1,6 +1,7 @@
 package parse
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/spec/vectors"
 )
 
@@ -182,6 +184,43 @@ func TestVectorsSourceURL(t *testing.T) {
 		c.MustExpect(t, "warnings", &want)
 		if warn != want {
 			t.Fatalf("warnings = %d, want %d", warn, want)
+		}
+	})
+}
+
+func TestVectorsDedup(t *testing.T) {
+	vectors.MustLoad(t, "extsub/parse/dedup").Run(t, func(t *testing.T, c vectors.Case) {
+		var e Endpoint
+		b, err := json.Marshal(c.Input)
+		if err == nil {
+			err = json.Unmarshal(b, &e)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := External(e)
+		vals := func(m map[string]extsub.Scalar) map[string]any {
+			out := map[string]any{}
+			for k, v := range m {
+				out[k] = v.Value()
+			}
+			return out
+		}
+		got := map[string]any{"protocol": x.Protocol, "host": x.Host, "port": x.Port, "creds": vals(x.Creds)}
+		if x.Label != "" {
+			got["label"] = x.Label
+		}
+		if len(x.Transport) > 0 {
+			got["transport"] = vals(x.Transport)
+		}
+		if want := rawValue(t, c.Expect["external"]); !reflect.DeepEqual(asJSONValue(t, got), want) {
+			t.Fatalf("external = %v\nwant %v", asJSONValue(t, got), want)
+		}
+		var dk, ref vectors.Hex
+		c.MustExpect(t, "dedup", &dk)
+		c.MustExpect(t, "ref", &ref)
+		if k := DedupKey(x); !bytes.Equal(k[:], dk) || !bytes.Equal(x.Ref, ref) {
+			t.Fatalf("dedup_key = %x ref = %x, want %x %x", k, x.Ref, dk, ref)
 		}
 	})
 }

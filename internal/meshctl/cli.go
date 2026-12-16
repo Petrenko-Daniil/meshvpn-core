@@ -389,12 +389,12 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		})
 	}
 	_, _ = fmt.Fprintf(a.Stdout, "Initialized network %q\n", *name)
-	_, _ = fmt.Fprintf(a.Stdout, "  network_id:     %x\n", res.NetworkID)
-	_, _ = fmt.Fprintf(a.Stdout, "  root_key_id:    %x\n", res.RootKeyID)
+	_, _ = fmt.Fprintf(a.Stdout, "  network_id:     %x\n", res.NetworkID[:])
+	_, _ = fmt.Fprintf(a.Stdout, "  root_key_id:    %x\n", res.RootKeyID[:])
 	_, _ = fmt.Fprintf(a.Stdout, "  admin_key_id:   %s\n", res.AdminKey.KeyID)
 	_, _ = fmt.Fprintf(a.Stdout, "  owner_key_file: %s\n", ownerPath)
 	_, _ = fmt.Fprintf(a.Stdout, "  admin_key_file: %s\n", adminPath)
-	_, _ = fmt.Fprintf(a.Stdout, "  network_op:     %x\n", res.NetworkOpID)
+	_, _ = fmt.Fprintf(a.Stdout, "  network_op:     %x\n", res.NetworkOpID[:])
 	if submittedTo != "" {
 		_, _ = fmt.Fprintf(a.Stdout, "  submitted_to:   %s\n", submittedTo)
 	}
@@ -634,7 +634,7 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 			"key_file": keyFile,
 		})
 	}
-	_, _ = fmt.Fprintf(a.Stdout, "Added key %x (aum %x)\n", kid, aumHash)
+	_, _ = fmt.Fprintf(a.Stdout, "Added key %x (aum %x)\n", kid[:], aumHash[:])
 	if keyFile != "" {
 		_, _ = fmt.Fprintf(a.Stdout, "  key_file: %s\n", keyFile)
 	}
@@ -709,7 +709,7 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 			"aum_hash": hex.EncodeToString(aumHash[:]),
 		})
 	}
-	_, _ = fmt.Fprintf(a.Stdout, "Revoked key %x (mode=%s, aum %x)\n", kidBytes, *modeStr, aumHash)
+	_, _ = fmt.Fprintf(a.Stdout, "Revoked key %x (mode=%s, aum %x)\n", kidBytes, *modeStr, aumHash[:])
 	return nil
 }
 
@@ -1684,8 +1684,8 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 			return err
 		}
 	} else {
-		_, _ = fmt.Fprintf(a.Stdout, "Network: %s (%x)\n", w.Config.NetworkName, netID)
-		_, _ = fmt.Fprintf(a.Stdout, "Local:   chain_head=%x ops_digest=%x ops=%d\n", head, opsDig, opCount)
+		_, _ = fmt.Fprintf(a.Stdout, "Network: %s (%x)\n", w.Config.NetworkName, netID[:])
+		_, _ = fmt.Fprintf(a.Stdout, "Local:   chain_head=%x ops_digest=%x ops=%d\n", head[:], opsDig[:], opCount)
 		if len(statuses) > 0 {
 			_, _ = fmt.Fprintln(a.Stdout, "Authorities:")
 			for _, st := range statuses {
@@ -1824,13 +1824,13 @@ func (a *App) signAndSubmit(ctx context.Context, g *globalOpts, body oplog.OpBod
 		return a.writeJSON(out)
 	}
 	if outcome != nil {
-		msg := fmt.Sprintf("op %x: %s via %s", opHash, submitStatusLabel(outcome.Response.Status), outcome.AuthorityURL)
+		msg := fmt.Sprintf("op %x: %s via %s", opHash[:], submitStatusLabel(outcome.Response.Status), outcome.AuthorityURL)
 		if outcome.Response.Reason != "" {
 			msg += fmt.Sprintf(" (%s)", outcome.Response.Reason)
 		}
 		_, _ = fmt.Fprintln(a.Stdout, msg)
 	} else {
-		_, _ = fmt.Fprintf(a.Stdout, "op %x: stored locally (offline)\n", opHash)
+		_, _ = fmt.Fprintf(a.Stdout, "op %x: stored locally (offline)\n", opHash[:])
 	}
 	return nil
 }

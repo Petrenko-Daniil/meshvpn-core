@@ -1040,9 +1040,9 @@ func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) erro
 	fs := flag.NewFlagSet("meshctl profile add", flag.ContinueOnError)
 	g.register(fs)
 	idStr := fs.String("id", "", "profile identifier (1..32 bytes)")
-	proto := fs.String("protocol", "", "transport protocol (vless, vmess, trojan, hysteria2, naive, ss2022, awg)")
+	proto := fs.String("protocol", "", "transport protocol: vless, hysteria2, awg or trojan")
 	var paramFlags stringSliceFlag
-	fs.Var(&paramFlags, "param", "parameter key=value (repeatable; true/false -> bool, uint -> uint64, hex:... -> bytes, else string)")
+	fs.Var(&paramFlags, "param", "parameter key=value (repeatable; uint -> uint64, hex:... -> bytes, str:... or anything else -> text); keys per spec/bundle/README.md §4.2.2")
 	paramsJSON := fs.String("params-json", "", "JSON object of transport parameters")
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
@@ -1069,6 +1069,9 @@ func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) erro
 		}
 	}
 
+	if err := ValidateProfileParams(*proto, params); err != nil {
+		return &exitCodeError{code: 2, msg: "profile add: " + err.Error()}
+	}
 	body, err := BuildProfilePutBody([]byte(*idStr), *proto, params)
 	if err != nil {
 		return err

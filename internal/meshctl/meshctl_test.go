@@ -396,9 +396,7 @@ func TestCLICommandsAgainstStubAuthority(t *testing.T) {
 		"--protocol", "vless",
 		"--param", "security=reality",
 		"--param", "sni=www.example.com",
-		"--param", "mtu=1350",
-		"--param", "port_hopping=false",
-		"--param", "short_id=hex:0102")
+		"--param", "fp=chrome")
 	if err != nil {
 		t.Fatalf("profile add failed: %v\nstderr: %s", err, errOut)
 	}
@@ -931,7 +929,7 @@ func TestOfflineSigningKeyListAndHelp(t *testing.T) {
 	// Offline profile add starts a fresh incarnation with seq=1.
 	out, errOut, err := runCLI(t, nowMs+1000, nil,
 		"--state-dir", stateDir, "--offline", "--json",
-		"profile", "add", "--id", "hy2", "--protocol", "hysteria2", "--param", "mtu=1400")
+		"profile", "add", "--id", "hy2", "--protocol", "hysteria2", "--param", "sni=www.example.com")
 	if err != nil {
 		t.Fatalf("offline profile add failed: %v\nstderr: %s", err, errOut)
 	}
@@ -1000,8 +998,7 @@ func setupExportTestNetwork(t *testing.T, stateDir string, nowMs int64) (nodeIDH
 		"--id", "reality-main",
 		"--protocol", "vless",
 		"--param", "security=reality",
-		"--param", "sni=www.example.com",
-		"--param", "short_id=hex:0102"); err != nil {
+		"--param", "sni=www.example.com"); err != nil {
 		t.Fatalf("profile add vless failed: %v\nstderr: %s", err, errOut)
 	}
 	nowMs += 1000

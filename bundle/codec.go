@@ -196,6 +196,7 @@ type tree struct {
 	nodeSlots []*NodeSlots
 	slots     []*NodeSlot
 	awgPeers  []*NodeAwgPeer
+	extCreds  []*NodeExtCredBox
 }
 
 func (t *tree) addView(v *ClientView) {
@@ -251,6 +252,9 @@ func collect(rec any) *tree {
 		}
 		for i := range r.NodeKeys {
 			t.nodeKeys = append(t.nodeKeys, &r.NodeKeys[i])
+		}
+		for i := range r.NodeExtCreds {
+			t.extCreds = append(t.extCreds, &r.NodeExtCreds[i])
 		}
 		if r.NodeSlots != nil {
 			t.nodeSlots = append(t.nodeSlots, r.NodeSlots)
@@ -328,6 +332,9 @@ func checkStatic(rec any) error {
 	for _, n := range t.nodes {
 		ref(n.Ref)
 		ok = ok && isAddr(n.Overlay)
+		if n.Provider != nil {
+			ref(n.Provider)
+		}
 	}
 	for _, i := range t.inbounds {
 		ref(i.Ref)
@@ -381,6 +388,9 @@ func checkStatic(rec any) error {
 		if s.Address != nil {
 			ok = ok && isAddr(s.Address)
 		}
+	}
+	for _, x := range t.extCreds {
+		ok = ok && len(x.ResourceID) == ResourceIDSize
 	}
 	if !ok {
 		return fail(CodeBadLength)
@@ -448,6 +458,9 @@ func checkStatic(rec any) error {
 	for _, c := range t.classes {
 		ok = ok && len(c.Exits) > 0
 	}
+	for _, n := range t.nodes {
+		ok = ok && n.Standing <= StandingReserve && n.ExitTrust <= MaxExitTrust // 0 = omitted
+	}
 	if !ok {
 		return fail(CodeBadValue)
 	}
@@ -455,7 +468,8 @@ func checkStatic(rec any) error {
 	for _, b := range t.bundles {
 		switch b.Audience.Kind {
 		case AudienceDevice:
-			if b.View == nil || b.DeviceCreds == nil || b.Snapshots != nil || b.NodeKeys != nil || b.NodeSlots != nil {
+			if b.View == nil || b.DeviceCreds == nil || b.Snapshots != nil || b.NodeKeys != nil || b.NodeSlots != nil ||
+				b.NodeExtCreds != nil {
 				return fail(CodeBadFields)
 			}
 		case AudienceNode:

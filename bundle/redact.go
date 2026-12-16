@@ -125,8 +125,8 @@ func (r Recipient) LogValue() slog.Value {
 // String summarizes v without credential or key material.
 func (v Verified) String() string {
 	hasSlots := v.Bundle != nil && v.Bundle.NodeSlots != nil
-	return fmt.Sprintf("Verified{result=%s bundle_hash=%x chain_head=%x issuer=%x creds=%t node_keys=%d node_slots=%t}",
-		v.Result, v.BundleHash[:4], v.ChainHead[:4], v.Issuer[:4], v.Creds != nil, len(v.NodeKeys), hasSlots)
+	return fmt.Sprintf("Verified{result=%s bundle_hash=%x chain_head=%x issuer=%x creds=%t node_keys=%d node_slots=%t ext_outbounds=%d}",
+		v.Result, v.BundleHash[:4], v.ChainHead[:4], v.Issuer[:4], v.Creds != nil, len(v.NodeKeys), hasSlots, len(v.ExtOutbounds))
 }
 
 // GoString redacts like String, so %#v never prints credential or key material.
@@ -143,6 +143,7 @@ func (v Verified) LogValue() slog.Value {
 		slog.Bool("has_creds", v.Creds != nil),
 		slog.Int("node_keys", len(v.NodeKeys)),
 		slog.Bool("has_node_slots", hasSlots),
+		slog.Int("ext_outbounds", len(v.ExtOutbounds)),
 	)
 }
 

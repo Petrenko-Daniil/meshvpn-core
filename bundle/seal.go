@@ -1,9 +1,11 @@
 package bundle
 
 import (
+	"bytes"
 	"io"
 
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/extsub"
 )
 
 // DeviceCredsContext is the sealed box context of README §5.1.
@@ -14,6 +16,47 @@ func DeviceCredsContext(networkID, deviceID []byte, seq uint64) crypto.SealConte
 // NodeKeyContext is the sealed box context of README §5.2.
 func NodeKeyContext(networkID, nodeID []byte, generation uint64) crypto.SealContext {
 	return crypto.SealContext{Purpose: PurposeKNode, NetworkID: networkID, RecipientID: nodeID, Generation: generation}
+}
+
+// NodeExtCredsContext is the sealed box context of README §5.3: the box is
+// bound to the bundle's network, the gateway node and the bundle Seq.
+func NodeExtCredsContext(networkID, nodeID []byte, seq uint64) crypto.SealContext {
+	return crypto.SealContext{Purpose: PurposeNodeExtCreds, NetworkID: networkID, RecipientID: nodeID, Generation: seq}
+}
+
+// SealNodeExtCreds encodes o (which must pass extsub.Validate) and seals it
+// for the gateway node key pk (README §5.3).
+func SealNodeExtCreds(rand io.Reader, pk crypto.BoxPublicKey, networkID, nodeID []byte, seq uint64, o *extsub.NodeExtOutbound) (NodeExtCredBox, error) {
+	pt, err := extsub.Encode(o)
+	if err != nil {
+		return NodeExtCredBox{}, err
+	}
+	box, err := crypto.Seal(rand, pk, NodeExtCredsContext(networkID, nodeID, seq), pt)
+	clear(pt)
+	if err != nil {
+		return NodeExtCredBox{}, err
+	}
+	return NodeExtCredBox{ResourceID: bytes.Clone(o.ResourceID), SeatIdx: o.SeatIdx, Box: box}, nil
+}
+
+// OpenNodeExtCreds opens one NodeExtCredBox (README §6.5 steps 2-3): a failed
+// open gives node_ext_creds_open_failed; a plaintext that is not a canonical
+// NodeExtOutbound of version 1 for the box's (ResourceID, SeatIdx) gives
+// bad_node_ext_creds.
+func OpenNodeExtCreds(sk []byte, x *NodeExtCredBox, networkID, nodeID []byte, seq uint64) (*extsub.NodeExtOutbound, error) {
+	pt, err := openBox(sk, x.Box, NodeExtCredsContext(networkID, nodeID, seq))
+	if err != nil {
+		return nil, failf(CodeNodeExtCredsOpenFailed, err.Error())
+	}
+	defer clear(pt)
+	var o extsub.NodeExtOutbound
+	if err := extsub.Decode(pt, &o); err != nil {
+		return nil, failf(CodeBadNodeExtCreds, err.Error())
+	}
+	if !bytes.Equal(o.ResourceID, x.ResourceID) || o.SeatIdx != x.SeatIdx {
+		return nil, failf(CodeBadNodeExtCreds, "resource or seat differs from the box entry")
+	}
+	return &o, nil
 }
 
 // SealDeviceCreds encodes c and seals it for the device key pk, bound to the

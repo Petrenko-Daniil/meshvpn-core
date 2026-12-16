@@ -23,7 +23,22 @@ const (
 const (
 	PurposeDeviceCreds = "device-creds"
 	PurposeKNode       = "k-node"
+	// PurposeNodeExtCreds seals the external outbound of a gateway seat
+	// (README §5.3, ADR-0032).
+	PurposeNodeExtCreds = "node-ext-creds"
 )
+
+// Standing values of LogicalNode.Standing (README §4.2, ADR-0032 §7).
+const (
+	StandingNormal  uint8 = 1
+	StandingReserve uint8 = 2
+)
+
+// MaxExitTrust is the largest LogicalNode.ExitTrust (README §4.2).
+const MaxExitTrust = 100
+
+// ResourceIDSize is the size of NodeExtCredBox.ResourceID.
+const ResourceIDSize = 16
 
 // ScopeBundleIssue is the chain scope that lets a key sign bundles (README
 // §6 step 5; v0-draft scope, §10).
@@ -42,29 +57,41 @@ const BundleTokenSize = 24
 // (README §4.1). Field names in the json tags are the names used by the
 // vectors; they carry no JSON encoding contract.
 type NetworkBundle struct {
-	Version     uint8             `cbor:"1,keyasint" json:"version"`
-	NetworkID   []byte            `cbor:"2,keyasint" json:"network_id"`
-	Audience    Audience          `cbor:"3,keyasint" json:"audience"`
-	Seq         uint64            `cbor:"4,keyasint" json:"seq"`
-	Created     uint64            `cbor:"5,keyasint" json:"created"`
-	NotAfter    uint64            `cbor:"6,keyasint" json:"not_after"`
-	Chain       [][]byte          `cbor:"7,keyasint" json:"chain"`
-	ChainHead   []byte            `cbor:"8,keyasint" json:"chain_head"`
-	Ops         [][]byte          `cbor:"9,keyasint,omitempty" json:"ops"`
-	Snapshots   [][]byte          `cbor:"10,keyasint,omitempty" json:"snapshots"`
-	View        *ClientView       `cbor:"11,keyasint,omitempty" json:"view"`
-	DeviceCreds []byte            `cbor:"12,keyasint,omitempty" json:"device_creds"`
-	Mirrors     []string          `cbor:"13,keyasint,omitempty" json:"mirrors"`
-	NodeKeys    []NodeKeyBox      `cbor:"14,keyasint,omitempty" json:"node_keys"`
-	NodeSlots   *NodeSlots        `cbor:"15,keyasint,omitempty" json:"node_slots"`
-	Signatures  []chain.Signature `cbor:"23,keyasint" json:"signatures"`
-	Unknown     cbor.Unknown      `cbor:"-" json:"-"`
+	Version     uint8        `cbor:"1,keyasint" json:"version"`
+	NetworkID   []byte       `cbor:"2,keyasint" json:"network_id"`
+	Audience    Audience     `cbor:"3,keyasint" json:"audience"`
+	Seq         uint64       `cbor:"4,keyasint" json:"seq"`
+	Created     uint64       `cbor:"5,keyasint" json:"created"`
+	NotAfter    uint64       `cbor:"6,keyasint" json:"not_after"`
+	Chain       [][]byte     `cbor:"7,keyasint" json:"chain"`
+	ChainHead   []byte       `cbor:"8,keyasint" json:"chain_head"`
+	Ops         [][]byte     `cbor:"9,keyasint,omitempty" json:"ops"`
+	Snapshots   [][]byte     `cbor:"10,keyasint,omitempty" json:"snapshots"`
+	View        *ClientView  `cbor:"11,keyasint,omitempty" json:"view"`
+	DeviceCreds []byte       `cbor:"12,keyasint,omitempty" json:"device_creds"`
+	Mirrors     []string     `cbor:"13,keyasint,omitempty" json:"mirrors"`
+	NodeKeys    []NodeKeyBox `cbor:"14,keyasint,omitempty" json:"node_keys"`
+	NodeSlots   *NodeSlots   `cbor:"15,keyasint,omitempty" json:"node_slots"`
+	// NodeExtCreds are the sealed external outbounds of the gateway seats
+	// this node holds (README §4.1, §5.3), sorted by (ResourceID, SeatIdx).
+	NodeExtCreds []NodeExtCredBox  `cbor:"16,keyasint,omitempty" json:"node_ext_creds,omitempty"`
+	Signatures   []chain.Signature `cbor:"23,keyasint" json:"signatures"`
+	Unknown      cbor.Unknown      `cbor:"-" json:"-"`
 }
 
 // NodeKeyBox carries K_N[g] sealed for a node (README §5.2).
 type NodeKeyBox struct {
 	Generation uint64       `cbor:"1,keyasint" json:"generation"`
 	Box        []byte       `cbor:"2,keyasint" json:"box"`
+	Unknown    cbor.Unknown `cbor:"-" json:"-"`
+}
+
+// NodeExtCredBox carries the sealed NodeExtOutbound of one gateway seat
+// (README §4.1, §5.3).
+type NodeExtCredBox struct {
+	ResourceID []byte       `cbor:"1,keyasint" json:"resource_id"`
+	SeatIdx    uint16       `cbor:"2,keyasint" json:"seat_idx"`
+	Box        []byte       `cbor:"3,keyasint" json:"box"`
 	Unknown    cbor.Unknown `cbor:"-" json:"-"`
 }
 
@@ -174,7 +201,15 @@ type LogicalNode struct {
 	Region   string           `cbor:"4,keyasint,omitempty" json:"region"`
 	Caps     uint64           `cbor:"5,keyasint,omitempty" json:"caps"`
 	Tags     []string         `cbor:"6,keyasint,omitempty" json:"tags"`
-	Unknown  cbor.Unknown     `cbor:"-" json:"-"`
+	// Provider is the opaque provider failure-domain id of a gateway exit
+	// (ADR-0032 §10); omitted for native nodes.
+	Provider []byte `cbor:"7,keyasint,omitempty" json:"provider,omitempty"`
+	// Standing is StandingReserve for a seat whose beneficiary is this
+	// device's user (ADR-0032 §7); omitted means StandingNormal.
+	Standing uint8 `cbor:"8,keyasint,omitempty" json:"standing,omitempty"`
+	// ExitTrust is 1..MaxExitTrust; omitted means unknown.
+	ExitTrust uint8        `cbor:"9,keyasint,omitempty" json:"exit_trust,omitempty"`
+	Unknown   cbor.Unknown `cbor:"-" json:"-"`
 }
 
 // OverlayInbound listens only on a node's overlay address.
@@ -452,6 +487,20 @@ func (x NodeKeyBox) MarshalCBOR() ([]byte, error) {
 // UnmarshalCBOR implements cbor.Unmarshaler.
 func (x *NodeKeyBox) UnmarshalCBOR(b []byte) error {
 	type plain NodeKeyBox
+	return cbor.UnmarshalRecord(b, (*plain)(x))
+}
+
+// MarshalCBOR implements cbor.Marshaler.
+func (x NodeExtCredBox) MarshalCBOR() ([]byte, error) {
+	type plain NodeExtCredBox
+	p := plain(x)
+	fillRequired(&p)
+	return cbor.MarshalRecord(p)
+}
+
+// UnmarshalCBOR implements cbor.Unmarshaler.
+func (x *NodeExtCredBox) UnmarshalCBOR(b []byte) error {
+	type plain NodeExtCredBox
 	return cbor.UnmarshalRecord(b, (*plain)(x))
 }
 

@@ -27,6 +27,13 @@ type ModelNode struct {
 	Region   string
 	Caps     uint64
 	Tags     []string
+	// Provider and ExitTrust are copied to LogicalNode fields 7 and 9.
+	Provider  []byte
+	ExitTrust uint8
+	// Via, when set, is the only entry node through which this node is
+	// reached (a gateway logical exit, README §4.2.3): the node is kept only
+	// in views where Via is an entry node.
+	Via []byte
 }
 
 // ModelEndpoint is a public endpoint; it is issued only to devices of its
@@ -126,7 +133,7 @@ func Project(m *Model, variant Variant, deviceID, bucket []byte) (*ClientView, e
 	keep := map[string]bool{}
 	if variant == VariantLogical {
 		for _, n := range m.Nodes {
-			keep[string(n.Ref)] = true
+			keep[string(n.Ref)] = n.Via == nil || entryNodes[string(n.Via)]
 		}
 	} else {
 		for k := range entryNodes {
@@ -141,7 +148,8 @@ func Project(m *Model, variant Variant, deviceID, bucket []byte) (*ClientView, e
 		if !keep[string(n.Ref)] {
 			continue
 		}
-		ln := LogicalNode{Ref: clone(n.Ref), Overlay: clone(n.Overlay), Region: n.Region, Caps: n.Caps}
+		ln := LogicalNode{Ref: clone(n.Ref), Overlay: clone(n.Overlay), Region: n.Region, Caps: n.Caps,
+			Provider: clone(n.Provider), ExitTrust: n.ExitTrust}
 		for _, i := range n.Inbounds {
 			ln.Inbounds = append(ln.Inbounds, OverlayInbound{Ref: clone(i.Ref), Port: i.Port, Transport: cloneTransport(i.Transport)})
 		}

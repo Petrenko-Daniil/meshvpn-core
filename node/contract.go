@@ -94,6 +94,9 @@ type DesiredNode struct {
 	Outbounds []Outbound
 	// ProbeSink configures the in-engine probe-sink HTTP target.
 	ProbeSink ProbeSink
+	// ExtOutbounds are the provider egresses of the gateway seats this node
+	// holds (ADR-0032 §6), sorted by Tag.
+	ExtOutbounds []ExtOutbound `json:",omitempty"`
 }
 
 // Inbound describes one server listener and its authorized device slots.

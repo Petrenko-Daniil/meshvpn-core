@@ -83,6 +83,7 @@ func (d *DesiredNode) Canonicalize() {
 		slices.SortFunc(o.Peers, func(a, b OverlayPeer) int { return strings.Compare(a.NodeID, b.NodeID) })
 		slices.SortFunc(o.Routes, func(a, b OverlayRoute) int { return comparePrefix(a.Dst, b.Dst) })
 	}
+	slices.SortFunc(d.ExtOutbounds, func(a, b ExtOutbound) int { return strings.Compare(a.Tag, b.Tag) })
 	slices.SortFunc(d.ProbeSink.Addrs, netipAddrCompare)
 	slices.Sort(d.ProbeSink.Paths)
 }
@@ -112,6 +113,7 @@ func (d DesiredNode) Clone() DesiredNode {
 		out.Overlay = &o
 	}
 	out.Outbounds = slices.Clone(d.Outbounds)
+	out.ExtOutbounds = cloneSlice(d.ExtOutbounds, ExtOutbound.clone)
 	out.ProbeSink.Addrs = slices.Clone(d.ProbeSink.Addrs)
 	out.ProbeSink.Paths = slices.Clone(d.ProbeSink.Paths)
 	return out

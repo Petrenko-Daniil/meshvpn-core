@@ -38,7 +38,7 @@ func TestTextOutputHashesAreSingleHex(t *testing.T) {
 
 	nowMs += 1000
 	out, errOut, err = runCLI(t, nowMs, nil, "--state-dir", textDir, "--offline",
-		"profile", "add", "--id", "p", "--protocol", "vless", "--param", "security=reality")
+		"profile", "add", "--id", "p", "--protocol", "vless", "--param", "security=reality", "--param", "sni=www.example.com")
 	if err != nil {
 		t.Fatalf("profile add: %v\n%s", err, errOut)
 	}

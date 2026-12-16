@@ -237,7 +237,7 @@ Commands:
   profile           Manage transport profiles (add)
   node              Manage network nodes (add)
   user              Manage users (add)
-  device            Manage user devices (add, revoke)
+  device            Manage user devices (add, revoke, invite)
   bundle            Export offline NetworkBundle (export)
   sub               Export third-party subscription (export)
   sync              Synchronize local ops and chain AUMs with authorities (push)
@@ -1040,9 +1040,9 @@ func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) erro
 	fs := flag.NewFlagSet("meshctl profile add", flag.ContinueOnError)
 	g.register(fs)
 	idStr := fs.String("id", "", "profile identifier (1..32 bytes)")
-	proto := fs.String("protocol", "", "transport protocol (vless, vmess, trojan, hysteria2, naive, ss2022, awg)")
+	proto := fs.String("protocol", "", "transport protocol: vless, hysteria2, awg or trojan")
 	var paramFlags stringSliceFlag
-	fs.Var(&paramFlags, "param", "parameter key=value (repeatable; true/false -> bool, uint -> uint64, hex:... -> bytes, else string)")
+	fs.Var(&paramFlags, "param", "parameter key=value (repeatable; uint -> uint64, hex:... -> bytes, str:... or anything else -> text); keys per spec/bundle/README.md §4.2.2")
 	paramsJSON := fs.String("params-json", "", "JSON object of transport parameters")
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
@@ -1069,6 +1069,9 @@ func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) erro
 		}
 	}
 
+	if err := ValidateProfileParams(*proto, params); err != nil {
+		return &exitCodeError{code: 2, msg: "profile add: " + err.Error()}
+	}
 	body, err := BuildProfilePutBody([]byte(*idStr), *proto, params)
 	if err != nil {
 		return err
@@ -1273,16 +1276,18 @@ func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
 
 func (a *App) cmdDevice(ctx context.Context, g *globalOpts, args []string) error {
 	if len(args) == 0 {
-		return &exitCodeError{code: 2, msg: "usage: meshctl device <add|revoke> [flags]"}
+		return &exitCodeError{code: 2, msg: "usage: meshctl device <add|revoke|invite> [flags]"}
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
 	case "add":
 		return a.cmdDeviceAdd(ctx, g, rest)
+	case "invite":
+		return a.cmdDeviceInvite(g, rest)
 	case "revoke":
 		return a.cmdDeviceRevoke(ctx, g, rest)
 	case "-h", "--help", "help":
-		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl device <add|revoke> [flags]")
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl device <add|revoke|invite> [flags]")
 		return nil
 	default:
 		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown device subcommand %q", sub)}
@@ -1381,6 +1386,112 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 		"user_id":   hex.EncodeToString(userID),
 		"slot":      slot,
 	})
+}
+
+// cmdDeviceInvite prints the enrollment invite of a device
+// (spec/proto/authority/README.md §5.6): its bundle_token derived from
+// sub_secret[g] and the pinned authorities of the meshctl config.
+func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl device invite", flag.ContinueOnError)
+	g.register(fs)
+	devHex := fs.String("device", "", "device_id hex (required)")
+	outPath := fs.String("out", "", "also write the invite JSON to this file (mode 0600)")
+	secretGen := fs.Uint64("secret-gen", 0, "secret generation g of the bundle_token (the one exported to authorities)")
+	webPKI := fs.Bool("webpki", false, "mark authorities without a pinned key as CA-verified (webpki) instead of failing")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl device invite --device <hex> [--out FILE] [--secret-gen 0] [--webpki]")
+		_, _ = fmt.Fprintln(a.Stderr, "Prints the meshvpn-invite: URI for 'meshvpn enroll'. The invite carries the device's bundle_token: treat it as a secret.")
+		fs.PrintDefaults()
+	}
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+	if *devHex == "" && fs.NArg() > 0 {
+		*devHex = fs.Arg(0)
+	}
+	deviceID, err := decodeHexRange(*devHex, 1, 32)
+	if err != nil {
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("device: %v", err)}
+	}
+	if *secretGen > math.MaxInt64 {
+		return errors.New("secret-gen exceeds 2^63-1")
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	eps, err := g.resolvedAuthorities(w.Config)
+	if err != nil {
+		return err
+	}
+	auths, err := InviteAuthorities(eps, *webPKI)
+	if err != nil {
+		return err
+	}
+	_, _, st, err := w.EvalState()
+	if err != nil {
+		return err
+	}
+	netID, err := w.NetworkID()
+	if err != nil {
+		return err
+	}
+	owner, err := LoadOwnerSecrets(dir, pass, a.Stderr)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(owner.MasterSecret)
+	defer zeroBytes(owner.RootSeed)
+	subSec, err := creds.SubSecret(owner.MasterSecret, netID[:], *secretGen)
+	if err != nil {
+		return fmt.Errorf("derive sub_secret: %w", err)
+	}
+	defer zeroBytes(subSec)
+
+	inv, userID, err := BuildDeviceInvite(DeviceInviteInput{
+		NetworkID:   netID[:],
+		DeviceID:    deviceID,
+		State:       st,
+		SubSecret:   subSec,
+		Authorities: auths,
+	})
+	if err != nil {
+		return err
+	}
+	raw, err := EncodeInviteJSON(inv)
+	if err != nil {
+		return err
+	}
+	uri, err := EncodeInviteURI(inv)
+	if err != nil {
+		return err
+	}
+	if *outPath != "" {
+		if err := writeFile0600(*outPath, append(raw, '\n')); err != nil {
+			return err
+		}
+	}
+	if g.jsonOut {
+		return a.writeJSON(map[string]any{
+			"device_id":  inv.DeviceID,
+			"user_id":    hex.EncodeToString(userID),
+			"network_id": inv.NetworkID,
+			"secret_gen": *secretGen,
+			"file":       *outPath,
+			"uri":        uri,
+		})
+	}
+	_, err = fmt.Fprintln(a.Stdout, uri)
+	return err
 }
 
 func (a *App) cmdDeviceRevoke(ctx context.Context, g *globalOpts, args []string) error {
@@ -1527,7 +1638,7 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	if len(args) == 0 || args[0] != "export" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sub export --user <32-hex> [--device <hex>] [--format links|xray|singbox|clash|awg] [--out <file>]")
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sub export --user <32-hex> [--device <hex>] [--format links|singbox|awg] [--out <file>]")
 			return nil
 		}
 		return &exitCodeError{code: 2, msg: "usage: meshctl sub export [flags]"}
@@ -1536,10 +1647,13 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	g.register(fs)
 	userHex := fs.String("user", "", "user_id (32 hex chars / 16 bytes)")
 	deviceHex := fs.String("device", "", "optional device_id hex (1..32 bytes)")
-	format := fs.String("format", "links", "subscription format: links, xray, singbox, clash, awg")
+	format := fs.String("format", "links", "subscription format: "+strings.Join(SupportedSubscriptionFormats, ", "))
 	outPath := fs.String("out", "", "output file path (default stdout)")
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
+	}
+	if err := checkSubFormat(*format); err != nil {
+		return &exitCodeError{code: 2, msg: err.Error()}
 	}
 
 	userID, err := decodeHexLen(*userHex, 16)

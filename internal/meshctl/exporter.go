@@ -27,9 +27,10 @@ import (
 // ErrNotImplemented is returned by UnimplementedExporter when core/compile is not wired.
 var ErrNotImplemented = errors.New("not implemented yet: core/compile is not available")
 
-// SupportedSubscriptionFormats lists the valid format values for GetSubscription / sub export
-// per spec/proto/authority/README.md §4.5.
-var SupportedSubscriptionFormats = []string{"links", "xray", "singbox", "clash", "awg"}
+// SupportedSubscriptionFormats lists the formats `meshctl sub export` renders.
+// spec/proto/authority/README.md §4.5 also names "xray" and "clash"; core/compile
+// does not render them yet, so meshctl does not offer them.
+var SupportedSubscriptionFormats = []string{"links", "singbox", "awg"}
 
 // BundleExportRequest carries the inputs needed by core/compile to build and sign
 // an offline NetworkBundle (ADR-0027, spec/bundle/README.md).
@@ -333,11 +334,8 @@ func (CompileExporter) ExportSubscription(ctx context.Context, req SubExportRequ
 	if format == "" {
 		format = "links"
 	}
-	if !slices.Contains(SupportedSubscriptionFormats, format) {
-		return nil, fmt.Errorf("sub export: unsupported format %q (supported: %v)", format, SupportedSubscriptionFormats)
-	}
-	if format == "xray" || format == "clash" {
-		return nil, fmt.Errorf("sub export: format %q is not yet supported by core/compile", format)
+	if err := checkSubFormat(format); err != nil {
+		return nil, err
 	}
 	if req.State == nil {
 		return nil, errors.New("sub export: nil materialized state")
@@ -406,6 +404,14 @@ func (CompileExporter) ExportSubscription(ctx context.Context, req SubExportRequ
 	default:
 		return nil, fmt.Errorf("sub export: unsupported format %q", format)
 	}
+}
+
+// checkSubFormat rejects formats meshctl cannot render, listing the supported ones.
+func checkSubFormat(format string) error {
+	if !slices.Contains(SupportedSubscriptionFormats, format) {
+		return fmt.Errorf("sub export: unsupported format %q (supported: %s)", format, strings.Join(SupportedSubscriptionFormats, ", "))
+	}
+	return nil
 }
 
 func resolveSubDeviceID(st *compile.State, userID, deviceID []byte) ([]byte, error) {
@@ -485,8 +491,8 @@ func (UnimplementedExporter) ExportSubscription(_ context.Context, req SubExport
 	if len(req.DeviceID) > 32 {
 		return nil, fmt.Errorf("sub export: device_id length %d exceeds 32 bytes", len(req.DeviceID))
 	}
-	if !slices.Contains(SupportedSubscriptionFormats, req.Format) {
-		return nil, fmt.Errorf("sub export: unsupported format %q (supported: %v)", req.Format, SupportedSubscriptionFormats)
+	if err := checkSubFormat(req.Format); err != nil {
+		return nil, err
 	}
 	return nil, fmt.Errorf("sub export: %w", ErrNotImplemented)
 }

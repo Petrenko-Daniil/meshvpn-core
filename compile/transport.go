@@ -271,6 +271,14 @@ func clientParams(n *Node, kind node.TransportKind, protocol string, params map[
 		p[ParamPBK] = bundle.Bytes(n.AWG.PublicKey)
 		mtu, _ := mtuOf(params)
 		p[ParamMTU] = bundle.Uint(uint64(mtu))
+		// The obfuscation parameters come from Node.awg.obfs only (the server
+		// side, serverParams, never reads them from the profile): a profile
+		// value must not reach clients.
+		for k := range p {
+			if slices.Contains(obfsNames, strings.ToLower(k)) {
+				delete(p, k)
+			}
+		}
 		obfs, _ := parseObfs(n.AWG.Obfs)
 		maps.Copy(p, obfsParams(obfs))
 	}

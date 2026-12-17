@@ -122,11 +122,13 @@ func DeviceBundle(st *State, sec IssuerSecrets, deviceID []byte, in ViewInput, n
 	if slot == nil {
 		return nil, nil, ErrNoDevice
 	}
-	view, err := bundle.Project(Model(st, in), in.Variant, deviceID, in.Bucket)
+	vin := in
+	vin.Gateway = seatsForUser(in.Gateway, slot.user.ID)
+	view, err := bundle.Project(Model(st, vin), vin.Variant, deviceID, vin.Bucket)
 	if err != nil {
 		return nil, nil, fmt.Errorf("compile: %w", err)
 	}
-	markReserve(view, in.Gateway, slot.user.ID)
+	markReserve(view, vin.Gateway, slot.user.ID)
 	credSecret, ok := sec.CredSecrets[sec.SecretGen]
 	if !ok {
 		return nil, nil, fmt.Errorf("compile: no cred_secret for generation %d", sec.SecretGen)

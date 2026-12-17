@@ -24,6 +24,7 @@ import (
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/env"
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
@@ -1279,6 +1280,7 @@ func TestSyncPushAndAuthoritySecretsExport(t *testing.T) {
 	wantCred0, _ := creds.CredSecret(owner.MasterSecret, netID[:], 0)
 	wantPseudo, _ := creds.PseudoSecret(owner.MasterSecret, netID[:])
 	wantSub0, _ := creds.SubSecret(owner.MasterSecret, netID[:], 0)
+	wantExtsub0, _ := extsub.Secret(owner.MasterSecret, netID[:], 0)
 
 	// Missing --out must fail (never print secrets to stdout).
 	if _, _, err := runCLI(t, nowMs, nil, "--state-dir", stateDir, "authority", "secrets", "export"); err == nil {
@@ -1297,6 +1299,7 @@ func TestSyncPushAndAuthoritySecretsExport(t *testing.T) {
 		hex.EncodeToString(wantCred0),
 		hex.EncodeToString(wantPseudo),
 		hex.EncodeToString(wantSub0),
+		hex.EncodeToString(wantExtsub0),
 		hex.EncodeToString(owner.MasterSecret),
 	} {
 		if strings.Contains(out, secretHex) || strings.Contains(errOut, secretHex) {
@@ -1314,6 +1317,7 @@ func TestSyncPushAndAuthoritySecretsExport(t *testing.T) {
 		CredSecretHex   string `json:"cred_secret_hex"`
 		PseudoSecretHex string `json:"pseudo_secret_hex"`
 		SubSecretHex    string `json:"sub_secret_hex"`
+		ExtsubSecretHex string `json:"extsub_secret_hex"`
 	}
 	if err := json.Unmarshal(secRaw, &secDoc); err != nil {
 		t.Fatalf("decode exported secrets: %v", err)
@@ -1321,10 +1325,11 @@ func TestSyncPushAndAuthoritySecretsExport(t *testing.T) {
 	if secDoc.Version != 1 || secDoc.NetworkID != hex.EncodeToString(netID[:]) || secDoc.SecretGen != 0 ||
 		secDoc.CredSecretHex != hex.EncodeToString(wantCred0) ||
 		secDoc.PseudoSecretHex != hex.EncodeToString(wantPseudo) ||
-		secDoc.SubSecretHex != hex.EncodeToString(wantSub0) {
+		secDoc.SubSecretHex != hex.EncodeToString(wantSub0) ||
+		secDoc.ExtsubSecretHex != hex.EncodeToString(wantExtsub0) {
 		t.Fatalf("exported secrets mismatch: %+v", secDoc)
 	}
-	if s := (exportedAuthoritySecrets{NetworkID: secDoc.NetworkID, CredSecretHex: secDoc.CredSecretHex}).String(); strings.Contains(s, secDoc.CredSecretHex) {
+	if s := (exportedAuthoritySecrets{NetworkID: secDoc.NetworkID, CredSecretHex: secDoc.CredSecretHex, ExtsubSecretHex: secDoc.ExtsubSecretHex}).String(); strings.Contains(s, secDoc.CredSecretHex) || strings.Contains(s, secDoc.ExtsubSecretHex) {
 		t.Fatalf("exportedAuthoritySecrets.String leaked secret")
 	}
 

@@ -22,6 +22,7 @@ import (
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/internal/version"
 	"meshvpn.local/core/oplog"
@@ -845,6 +846,7 @@ type exportedAuthoritySecrets struct {
 	CredSecretHex   string `json:"cred_secret_hex"`
 	PseudoSecretHex string `json:"pseudo_secret_hex"`
 	SubSecretHex    string `json:"sub_secret_hex"`
+	ExtsubSecretHex string `json:"extsub_secret_hex"`
 }
 
 // String redacts all secret fields.
@@ -918,6 +920,12 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	}
 	defer zeroBytes(subSec)
 
+	extsubSec, err := extsub.Secret(owner.MasterSecret, netID[:], *secretGen)
+	if err != nil {
+		return fmt.Errorf("derive extsub_secret: %w", err)
+	}
+	defer zeroBytes(extsubSec)
+
 	doc := exportedAuthoritySecrets{
 		Version:         1,
 		NetworkID:       hex.EncodeToString(netID[:]),
@@ -925,6 +933,7 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 		CredSecretHex:   hex.EncodeToString(credSec),
 		PseudoSecretHex: hex.EncodeToString(pseudoSec),
 		SubSecretHex:    hex.EncodeToString(subSec),
+		ExtsubSecretHex: hex.EncodeToString(extsubSec),
 	}
 	payload, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

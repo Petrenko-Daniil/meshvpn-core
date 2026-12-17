@@ -20,13 +20,17 @@ import (
 
 // Default scopes per CONTROL_PLANE.md §3.3 and spec/proto/authority/README.md §2.4.
 var (
-	DefaultRootScopes  = []string{"bundle:issue", "chain:*"}
-	DefaultAdminScopes = []string{
+	DefaultRootScopes   = []string{"bundle:issue", "chain:*"}
+	ResourceAdminScopes = []string{"res:lease", "res:policy", "res:write"}
+	DefaultAdminScopes  = []string{
 		"awg:lease",
 		"bundle:issue",
 		"network:write",
 		"nodes:revoke",
 		"nodes:write",
+		"res:lease",
+		"res:policy",
+		"res:write",
 		"users:secrets",
 		"users:write",
 	}
@@ -372,6 +376,42 @@ func BuildAddKeyAUM(ch *chain.Chain, rootPriv crypto.PrivateKey, def *chain.KeyD
 		Kind:    chain.KindAddKey,
 		Prev:    bytes.Clone(head[:]),
 		Key:     &kd,
+		Created: ts.Uint64(),
+	}
+	if err := aum.Sign(rootPriv); err != nil {
+		return nil, chain.Hash{}, err
+	}
+	raw, err := aum.Encode()
+	if err != nil {
+		return nil, chain.Hash{}, err
+	}
+	if _, err := ch.Add(raw); err != nil {
+		return nil, chain.Hash{}, fmt.Errorf("chain reject: %w", err)
+	}
+	h, err := aum.Hash()
+	return raw, h, err
+}
+
+// BuildUpdateKeyAUM creates and signs an UpdateKey AUM using rootPriv,
+// replacing the target key's weight and scopes (CONTROL_PLANE.md §3.4).
+func BuildUpdateKeyAUM(ch *chain.Chain, rootPriv crypto.PrivateKey, target chain.KeyID, weight uint16, scopes []string, ts hlc.Timestamp) ([]byte, chain.Hash, error) {
+	head, ok := ch.Head()
+	if !ok {
+		return nil, chain.Hash{}, errors.New("chain has no Genesis")
+	}
+	sortedScopes := normalizeStringSet(scopes)
+	if sortedScopes == nil {
+		sortedScopes = []string{}
+	}
+	aum := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindUpdateKey,
+		Prev:    bytes.Clone(head[:]),
+		KeyID:   bytes.Clone(target[:]),
+		Update: &chain.KeyUpdate{
+			Weight: weight,
+			Scopes: sortedScopes,
+		},
 		Created: ts.Uint64(),
 	}
 	if err := aum.Sign(rootPriv); err != nil {

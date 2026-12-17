@@ -210,6 +210,8 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 		return a.cmdUser(ctx, &g, rest)
 	case "device":
 		return a.cmdDevice(ctx, &g, rest)
+	case "res":
+		return a.cmdRes(ctx, &g, rest)
 	case "bundle":
 		return a.cmdBundle(ctx, &g, rest)
 	case "sub":
@@ -232,12 +234,13 @@ Usage:
 
 Commands:
   init              Initialize a new network root, keys, and chain
-  key               Manage trust-chain and local signing keys (list, add, revoke)
+  key               Manage trust-chain and local signing keys (list, add, revoke, grant-res)
   authority         Manage configured authority endpoints and secrets (list, add, remove, secrets)
   profile           Manage transport profiles (add)
   node              Manage network nodes (add)
   user              Manage users (add)
   device            Manage user devices (add, revoke, invite)
+  res               Manage external subscription resources and seats (import, list, assign, release, status)
   bundle            Export offline NetworkBundle (export)
   sub               Export third-party subscription (export)
   sync              Synchronize local ops and chain AUMs with authorities (push)
@@ -403,7 +406,7 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 
 func (a *App) cmdKey(g *globalOpts, args []string) error {
 	if len(args) == 0 {
-		return &exitCodeError{code: 2, msg: "usage: meshctl key <list|add|revoke> [flags]"}
+		return &exitCodeError{code: 2, msg: "usage: meshctl key <list|add|revoke|grant-res> [flags]"}
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
@@ -413,8 +416,16 @@ func (a *App) cmdKey(g *globalOpts, args []string) error {
 		return a.cmdKeyAdd(g, rest)
 	case "revoke":
 		return a.cmdKeyRevoke(g, rest)
+	case "grant-res":
+		return a.cmdKeyGrantRes(g, rest)
 	case "-h", "--help", "help":
-		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl key <list|add|revoke> [flags]")
+		_, _ = fmt.Fprint(a.Stderr, `Usage: meshctl key <list|add|revoke|grant-res> [flags]
+
+Existing networks initialized before resource scopes (res:write, res:lease, res:policy)
+can grant them using the root key in either of two ways, followed by 'meshctl sync push':
+  1. Update an existing admin key in place:  meshctl key grant-res [--id <key-id>]
+  2. Add a new admin key with full scopes:   meshctl key add --set-active
+`)
 		return nil
 	default:
 		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown key subcommand %q", sub)}
@@ -710,6 +721,105 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 		})
 	}
 	_, _ = fmt.Fprintf(a.Stdout, "Revoked key %x (mode=%s, aum %x)\n", kidBytes, *modeStr, aumHash[:])
+	return nil
+}
+
+func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl key grant-res", flag.ContinueOnError)
+	g.register(fs)
+	idHex := fs.String("id", "", "64-hex key_id to grant res:write, res:lease, res:policy (defaults to active_admin)")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl key grant-res [--id <64-hex>]")
+		_, _ = fmt.Fprintln(a.Stderr, "Signs an UpdateKey AUM with the root key to grant res:write, res:lease, and res:policy to an active key.")
+		_, _ = fmt.Fprintln(a.Stderr, "Run 'meshctl sync push' afterward to distribute the updated chain to authorities.")
+		fs.PrintDefaults()
+	}
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+	if *idHex == "" && fs.NArg() > 0 {
+		*idHex = fs.Arg(0)
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, err := ResolvePassphrase(g.passphraseFile)
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	targetHex := *idHex
+	if targetHex == "" {
+		targetHex = w.Config.ActiveAdmin
+	}
+	kidBytes, err := decodeHexLen(targetHex, 32)
+	if err != nil {
+		return fmt.Errorf("id: %w", err)
+	}
+	targetID := chain.KeyID(kidBytes)
+
+	owner, err := LoadOwnerSecrets(dir, pass, a.Stderr)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(owner.MasterSecret)
+	defer zeroBytes(owner.RootSeed)
+	rootPriv, err := owner.RootKey()
+	if err != nil {
+		return err
+	}
+	ch, err := w.Chain()
+	if err != nil {
+		return err
+	}
+	head, ok := ch.Head()
+	if !ok {
+		return errors.New("chain has no Genesis")
+	}
+	st, ok := ch.State(head)
+	if !ok {
+		return errors.New("missing chain state")
+	}
+	kd, ok := st.Key(targetID)
+	if !ok {
+		return fmt.Errorf("key %x is not active at chain head", targetID[:])
+	}
+
+	newScopes := normalizeStringSet(append(slices.Clone(kd.Scopes), ResourceAdminScopes...))
+	ts := w.HLC.Now()
+	aumRaw, aumHash, err := BuildUpdateKeyAUM(ch, rootPriv, targetID, kd.Weight, newScopes, ts)
+	if err != nil {
+		return err
+	}
+	if _, _, err := w.Store.AddAUM(aumRaw); err != nil {
+		return err
+	}
+	w.Config.LastHLC = ts.Uint64()
+	if err := w.SaveConfig(); err != nil {
+		return err
+	}
+
+	// Best-effort update of the local key record's cached scope list.
+	kidHex := hex.EncodeToString(targetID[:])
+	if rec, err := LoadAdminKey(dir, kidHex, pass, nil); err == nil {
+		rec.Scopes = newScopes
+		_, _ = SaveAdminKey(dir, a.Rand, rec, pass)
+	}
+
+	if g.jsonOut {
+		return a.writeJSON(map[string]any{
+			"key_id":   kidHex,
+			"aum_hash": hex.EncodeToString(aumHash[:]),
+			"scopes":   newScopes,
+		})
+	}
+	_, _ = fmt.Fprintf(a.Stdout, "Granted resource scopes to key %s (aum %x)\n", kidHex, aumHash[:])
+	_, _ = fmt.Fprintf(a.Stdout, "  scopes: %s\n", strings.Join(newScopes, ","))
 	return nil
 }
 
@@ -1822,6 +1932,17 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 }
 
 func (a *App) signAndSubmit(ctx context.Context, g *globalOpts, body oplog.OpBody, deps [][]byte, details map[string]any) error {
+	return a.signAndSubmitChecked(ctx, g, body, deps, details, nil)
+}
+
+func (a *App) signAndSubmitChecked(
+	ctx context.Context,
+	g *globalOpts,
+	body oplog.OpBody,
+	deps [][]byte,
+	details map[string]any,
+	extraCheck func(ch *chain.Chain, set *oplog.Set, rawOp []byte, opHash oplog.Hash, ts hlc.Timestamp) error,
+) error {
 	dir, err := g.resolvedStateDir()
 	if err != nil {
 		return err
@@ -1895,10 +2016,28 @@ func (a *App) signAndSubmit(ctx context.Context, g *globalOpts, body oplog.OpBod
 		}
 	}
 
+	// Ensure op.Time strictly exceeds the Time of every op in Deps (HLC lower bound
+	// for anchored AwgLease/SeatLease ops per spec/oplog/README.md §5.1, §5.4).
+	for _, d := range deps {
+		if len(d) != crypto.HashSize {
+			continue
+		}
+		if copies, ok := set.Copies(oplog.Hash(d)); ok && len(copies) > 0 {
+			if dop, decErr := oplog.Decode(copies[0]); decErr == nil {
+				_, _ = w.HLC.Observe(hlc.FromUint64(dop.Time))
+			}
+		}
+	}
+
 	ts := w.HLC.Now()
 	_, rawOp, opHash, err := SignAndValidateOp(ch, set, netID, adminRec, inc, seq, prev, head, ts, body, deps)
 	if err != nil {
 		return err
+	}
+	if extraCheck != nil {
+		if err := extraCheck(ch, set, rawOp, opHash, ts); err != nil {
+			return err
+		}
 	}
 
 	var outcome *SubmitOutcome

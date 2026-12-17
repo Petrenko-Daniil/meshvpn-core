@@ -275,6 +275,28 @@ func (w *Workspace) EvalState() (*chain.Chain, *oplog.Set, *oplog.State, error) 
 	return ch, set, ev.State(), nil
 }
 
+// EvalAtNow evaluates the log at max(HLC.Last(), Now()), returning the
+// evaluator and its materialized state so callers can also query Evaluator.Seats().
+func (w *Workspace) EvalAtNow() (*chain.Chain, *oplog.Set, *oplog.Evaluator, *oplog.State, error) {
+	ch, err := w.Chain()
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	set, err := w.OpSet()
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if _, ok := ch.Head(); !ok {
+		return ch, set, nil, nil, errors.New("local chain has no Genesis")
+	}
+	nowHLC := w.HLC.Last()
+	if wall := hlc.New(w.Now(), 0); wall > nowHLC {
+		nowHLC = wall
+	}
+	ev := oplog.NewEvaluator(ch, set, nowHLC)
+	return ch, set, ev, ev.State(), nil
+}
+
 // ChainPath returns the linear AUM path from Genesis to targetHead in topological order.
 func (w *Workspace) ChainPath(targetHead chain.Hash) (raws [][]byte, hashes []chain.Hash, err error) {
 	cur := targetHead

@@ -113,54 +113,121 @@ func fixtureSeats() []GatewaySeat {
 	}
 }
 
-// TestGatewayDeviceView projects a seat on gateway E into device views: a
-// logical exit with an inner SOCKS5 inbound and the path E → exit, reserve
-// for the beneficiary's devices, and no provider data in the bytes. A seat
-// on X, which has no entry in the bucket, is not offered.
+// TestGatewayDeviceView projects seats on gateway E into device views: a
+// logical exit with an inner SOCKS5 inbound and the path E → exit is emitted
+// only for devices of the user holding the seat's beneficiary lease, with
+// reserve standing and no provider data in the bytes. A non-holder's view has
+// no trace of the exit, unassigned pool seats are not emitted, and a seat on X
+// (no entry in the bucket) is not offered.
 func TestGatewayDeviceView(t *testing.T) {
 	f := newFixture(t)
 	st := f.state(t, f.ops)
 	in := fixtureView()
-	in.Gateway = fixtureSeats()
-	ref0, ref1 := ExtExitRef(resA, 0), ExtExitRef(resA, 1)
-	for _, tc := range []struct {
-		dev      []byte
-		standing uint8
-	}{{devA, bundle.StandingReserve}, {devD, 0}} {
-		v, _, err := DeviceBundle(st, f.sec, tc.dev, in, tNow)
+	pidA := must(extsub.ProviderDomainID("prov", resA))
+	pidB := must(extsub.ProviderDomainID("prov-b", resB))
+	in.Gateway = append(fixtureSeats(),
+		GatewaySeat{Resource: resB, Seat: 0, Epoch: 1, Gateway: nodeE, Beneficiary: userU2, Provider: pidB, Endpoints: []extsub.ExternalEndpoint{ssEndpoint(3)}},
+		GatewaySeat{Resource: resB, Seat: 1, Epoch: 1, Gateway: nodeE, Beneficiary: nil, Provider: pidB, Endpoints: []extsub.ExternalEndpoint{ssEndpoint(4)}},
+	)
+	refA0 := ExtExitRef(resA, 0)
+	refA1 := ExtExitRef(resA, 1)
+	refB0 := ExtExitRef(resB, 0)
+	refB1 := ExtExitRef(resB, 1)
+
+	assertNoTrace := func(t *testing.T, v *bundle.ClientView, res []byte, seat uint16, pid []byte) {
+		t.Helper()
+		ref := ExtExitRef(res, seat)
+		pathID := ExtExitPathID(res, seat)
+		addr := ExtExitAddr(res, seat).AsSlice()
+		for _, n := range v.Nodes {
+			if bytes.Equal(n.Ref, ref) || bytes.Equal(n.Overlay, addr) || (len(pid) > 0 && bytes.Equal(n.Provider, pid)) {
+				t.Fatalf("non-holder view contains exit node for %x/%d: %+v", res, seat, n)
+			}
+		}
+		for _, p := range v.Paths {
+			if bytes.Equal(p.ID, pathID) || bytes.Equal(p.Exit, ref) {
+				t.Fatalf("non-holder view contains path for %x/%d: %+v", res, seat, p)
+			}
+		}
+		enc := must(v.Encode())
+		for _, leak := range [][]byte{ref, pathID, addr} {
+			if bytes.Contains(enc, leak) {
+				t.Fatalf("non-holder view leaks %x", leak)
+			}
+		}
+		if len(pid) > 0 && bytes.Contains(enc, pid) {
+			t.Fatalf("non-holder view leaks provider id %x", pid)
+		}
+	}
+
+	// u1 holds (resA, 0) across both devices devA and devB; u1 does not hold resB.
+	for _, dev := range [][]byte{devA, devB} {
+		v, _, err := DeviceBundle(st, f.sec, dev, in, tNow)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var ext *bundle.LogicalNode
 		for i := range v.Nodes {
 			switch {
-			case bytes.Equal(v.Nodes[i].Ref, ref0):
+			case bytes.Equal(v.Nodes[i].Ref, refA0):
 				ext = &v.Nodes[i]
-			case bytes.Equal(v.Nodes[i].Ref, ref1):
+			case bytes.Equal(v.Nodes[i].Ref, refA1):
 				t.Fatal("seat on a gateway without an entry in the bucket was offered")
 			}
 		}
-		if ext == nil || ext.Standing != tc.standing || ext.Caps&CapExit == 0 || len(ext.Inbounds) != 1 ||
+		if ext == nil || ext.Standing != bundle.StandingReserve || ext.Caps&CapExit == 0 || len(ext.Inbounds) != 1 ||
 			ext.Inbounds[0].Transport.Protocol != ExtExitProtocol || ext.Inbounds[0].Port != ExtExitPort ||
-			!bytes.Equal(ext.Overlay, ExtExitAddr(resA, 0).AsSlice()) || len(ext.Provider) != 16 {
-			t.Fatalf("device %s: ext node %+v", tc.dev, ext)
+			!bytes.Equal(ext.Overlay, ExtExitAddr(resA, 0).AsSlice()) || !bytes.Equal(ext.Provider, pidA) {
+			t.Fatalf("device %s: ext node %+v", dev, ext)
 		}
 		var found bool
 		for _, p := range v.Paths {
 			if bytes.Equal(p.ID, ExtExitPathID(resA, 0)) {
-				found = bytes.Equal(p.Entry, nodeE) && bytes.Equal(p.Exit, ref0) && len(p.Hops) == 1 && bytes.Equal(p.Hops[0], ref0)
+				found = bytes.Equal(p.Entry, nodeE) && bytes.Equal(p.Exit, refA0) && len(p.Hops) == 1 && bytes.Equal(p.Hops[0], refA0)
 			}
 		}
 		if !found {
-			t.Fatalf("device %s: no path E → ext", tc.dev)
+			t.Fatalf("device %s: no path E → ext", dev)
 		}
+		assertNoTrace(t, v, resB, 0, pidB)
+		assertNoTrace(t, v, resB, 1, pidB)
 		enc := must(v.Encode())
-		for _, leak := range [][]byte{[]byte("203.0.113.7"), {203, 0, 113, 7}, []byte("example-password"), resA} {
+		for _, leak := range [][]byte{[]byte("203.0.113.7"), {203, 0, 113, 7}, []byte("example-password"), resA, resB} {
 			if bytes.Contains(enc, leak) {
 				t.Fatalf("view leaks %q", leak)
 			}
 		}
 	}
+
+	// u2 (devD) holds (resB, 0); must see no trace of resA or unassigned (resB, 1).
+	vD, _, err := DeviceBundle(st, f.sec, devD, in, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundB0 bool
+	for _, n := range vD.Nodes {
+		if bytes.Equal(n.Ref, refB0) {
+			foundB0 = true
+		}
+		if bytes.Equal(n.Ref, refB1) {
+			t.Fatal("unassigned pool seat offered")
+		}
+	}
+	if !foundB0 {
+		t.Fatal("holder u2 did not receive its own exit (resB, 0)")
+	}
+	assertNoTrace(t, vD, resA, 0, pidA)
+	assertNoTrace(t, vD, resA, 1, pidA)
+
+	// u4 (devF) holds no seat at all; must see no trace of resA or resB.
+	vF, _, err := DeviceBundle(st, f.sec, devF, in, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoTrace(t, vF, resA, 0, pidA)
+	assertNoTrace(t, vF, resA, 1, pidA)
+	assertNoTrace(t, vF, resB, 0, pidB)
+	assertNoTrace(t, vF, resB, 1, pidB)
 }
 
 // TestGatewayNodeRoundTrip seals the NodeExtOutbound of E, opens it as the

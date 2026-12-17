@@ -227,6 +227,22 @@ func gatewayModel(m *bundle.Model, seats []GatewaySeat) {
 	}
 }
 
+// seatsForUser returns the gateway seats assigned to userID (SeatBeneficiary).
+// Seats without a beneficiary or assigned to other users are left out so
+// only holders of an active seat lease see the exit and its paths.
+func seatsForUser(seats []GatewaySeat, userID []byte) []GatewaySeat {
+	if len(userID) == 0 || len(seats) == 0 {
+		return nil
+	}
+	var out []GatewaySeat
+	for _, g := range seats {
+		if len(g.Beneficiary) > 0 && bytes.Equal(g.Beneficiary, userID) {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
 // markReserve sets Standing = reserve on the logical exits of seats whose
 // beneficiary is userID (ADR-0032 §7).
 func markReserve(v *bundle.ClientView, seats []GatewaySeat, userID []byte) {

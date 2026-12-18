@@ -25,7 +25,7 @@ const (
 	PurposeKNode       = "k-node"
 	// PurposeNodeExtCreds seals the external outbound of a gateway seat
 	// (README §5.3, ADR-0032).
-	PurposeNodeExtCreds = "node-ext-creds"
+	PurposeNodeExtCreds = "node-ext-creds" //nolint:gosec // G101: domain-separation label, not a credential
 )
 
 // Standing values of LogicalNode.Standing (README §4.2, ADR-0032 §7).

@@ -9,9 +9,11 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/node"
 	"meshvpn.local/core/oplog"
 )
 
@@ -238,9 +240,16 @@ func TestGatewayNodeRoundTrip(t *testing.T) {
 	st := f.state(t, f.ops)
 	seats := fixtureSeats()
 	notAfter := hlc.New((tNow+3600)*1000, 0).Uint64()
-	xs := must(ExtOutbounds(seats, nodeE, notAfter))
+	xs := must(ExtOutbounds(seats, st, f.sec, nodeE, notAfter))
 	if len(xs) != 1 || xs[0].OutboundTag != ExtOutboundTag(resA, 0) || xs[0].NotAfter != notAfter || len(xs[0].Endpoints) != 2 {
 		t.Fatalf("ext outbounds of E: %+v", xs)
+	}
+	var uid1 [16]byte
+	copy(uid1[:], f.uid(t, nodeE, userU1))
+	wantUsers := []string{node.FormatUserKey(uid1, 0), node.FormatUserKey(uid1, 1)}
+	if !bytes.Equal(bytes.Join([][]byte{[]byte(xs[0].AllowedUsers[0]), []byte(xs[0].AllowedUsers[1])}, nil),
+		bytes.Join([][]byte{[]byte(wantUsers[0]), []byte(wantUsers[1])}, nil)) || len(xs[0].AllowedUsers) != 2 {
+		t.Fatalf("AllowedUsers = %v, want %v", xs[0].AllowedUsers, wantUsers)
 	}
 	sk, pk := boxKeys(crypto.GenerateBoxKey(rand.Reader))
 	netID := bytes.Repeat([]byte{9}, 32)
@@ -269,6 +278,9 @@ func TestGatewayNodeRoundTrip(t *testing.T) {
 		len(x.Endpoints) != 2 || x.Endpoints[0].Creds["password"] != "example-password" || x.NotAfter != tNow+3600 {
 		t.Fatalf("ext outbound %+v", x)
 	}
+	if len(x.AllowedUsers) != len(wantUsers) || x.AllowedUsers[0] != wantUsers[0] || x.AllowedUsers[1] != wantUsers[1] {
+		t.Fatalf("desired AllowedUsers = %v, want %v", x.AllowedUsers, wantUsers)
+	}
 	if out.NextChangeAt == 0 || out.NextChangeAt > tNow+3600 {
 		t.Fatalf("next change %d does not cover the ext expiry", out.NextChangeAt)
 	}
@@ -279,14 +291,106 @@ func TestGatewayNodeRoundTrip(t *testing.T) {
 		t.Fatal("expired ext outbound kept")
 	}
 	// Revocation: the seat is no longer delivered, so E gets no NodeExtCreds.
-	if xs := must(ExtOutbounds(nil, nodeE, notAfter)); len(xs) != 0 {
+	if xs := must(ExtOutbounds(nil, st, f.sec, nodeE, notAfter)); len(xs) != 0 {
 		t.Fatal("ext outbound without a delivered seat")
 	}
 	// A seat not_after earlier than the bundle shortens the projection.
 	seats[0].NotAfter = tNow + 60
-	if xs := must(ExtOutbounds(seats, nodeE, notAfter)); xs[0].NotAfter != hlc.New((tNow+60)*1000, 0).Uint64() {
+	if xs := must(ExtOutbounds(seats, st, f.sec, nodeE, notAfter)); xs[0].NotAfter != hlc.New((tNow+60)*1000, 0).Uint64() {
 		t.Fatalf("not_after %d", xs[0].NotAfter)
 	}
+}
+
+// TestGatewayAllowedUsers verifies AllowedUsers derivation in ExtOutbounds:
+// beneficiary's active slots are listed sorted bytewise, other/suspended/
+// revoked devices are omitted, pool/inactive seats yield empty lists, missing
+// pseudo_secret fails closed, and device add/revoke updates AllowedUsers.
+func TestGatewayAllowedUsers(t *testing.T) {
+	f := newFixture(t)
+	st := f.state(t, f.ops)
+	pid := must(extsub.ProviderDomainID("prov", resA))
+	notAfter := hlc.New((tNow+3600)*1000, 0).Uint64()
+
+	var uid1 [16]byte
+	copy(uid1[:], f.uid(t, nodeE, userU1))
+	uid2 := f.uid(t, nodeE, userU2)
+	uid4 := f.uid(t, nodeE, userU4)
+
+	seats := []GatewaySeat{
+		{Resource: resA, Seat: 0, Epoch: 1, Gateway: nodeE, Beneficiary: userU1, Provider: pid, Endpoints: []extsub.ExternalEndpoint{ssEndpoint(1)}},
+		{Resource: resA, Seat: 1, Epoch: 1, Gateway: nodeE, Beneficiary: nil, Provider: pid, Endpoints: []extsub.ExternalEndpoint{ssEndpoint(1)}},
+		{Resource: resA, Seat: 2, Epoch: 1, Gateway: nodeE, Beneficiary: userU3, Provider: pid, Endpoints: []extsub.ExternalEndpoint{ssEndpoint(1)}},
+	}
+	xs := must(ExtOutbounds(seats, st, f.sec, nodeE, notAfter))
+	if len(xs) != 3 {
+		t.Fatalf("len(xs) = %d, want 3", len(xs))
+	}
+	// Seat 0 (u1): active devA (0) and devB (1); revoked devC (2) and other users absent.
+	want0 := []string{node.FormatUserKey(uid1, 0), node.FormatUserKey(uid1, 1)}
+	if !equalStrings(xs[0].AllowedUsers, want0) {
+		t.Fatalf("seat 0 AllowedUsers = %v, want %v", xs[0].AllowedUsers, want0)
+	}
+	raw0 := must(extsub.Encode(xs[0]))
+	for _, leak := range [][]byte{userU1, userU2, uid2, uid4} {
+		if bytes.Contains(raw0, leak) {
+			t.Fatalf("NodeExtOutbound leaks %x", leak)
+		}
+	}
+	// Seat 1 (unassigned pool) and Seat 2 (suspended u3): empty AllowedUsers.
+	if xs[1].AllowedUsers == nil || len(xs[1].AllowedUsers) != 0 {
+		t.Fatalf("pool seat AllowedUsers = %#v, want empty non-nil slice", xs[1].AllowedUsers)
+	}
+	if xs[2].AllowedUsers == nil || len(xs[2].AllowedUsers) != 0 {
+		t.Fatalf("suspended user seat AllowedUsers = %#v, want empty non-nil slice", xs[2].AllowedUsers)
+	}
+
+	// Pool seat works without pseudo_secret; beneficiary seat fails closed without pseudo_secret or bad user_id.
+	noSec := f.sec
+	noSec.PseudoSecret = nil
+	if poolOnly := must(ExtOutbounds(seats[1:2], st, noSec, nodeE, notAfter)); len(poolOnly[0].AllowedUsers) != 0 {
+		t.Fatalf("pool seat without pseudo_secret = %v", poolOnly[0].AllowedUsers)
+	}
+	if _, err := ExtOutbounds(seats[:1], st, noSec, nodeE, notAfter); err == nil {
+		t.Fatal("ExtOutbounds with beneficiary and no pseudo_secret succeeded, want error")
+	}
+	badBen := []GatewaySeat{{Resource: resA, Seat: 0, Epoch: 1, Gateway: nodeE, Beneficiary: []byte("short"), Provider: pid, Endpoints: []extsub.ExternalEndpoint{ssEndpoint(1)}}}
+	if _, err := ExtOutbounds(badBen, st, f.sec, nodeE, notAfter); err == nil {
+		t.Fatal("ExtOutbounds with non-16-byte beneficiary succeeded, want error")
+	}
+
+	// Device add (slot 10) and revoke (devA slot 0): bytewise order puts ":1" < ":10" < ":2" if slot 2 existed;
+	// add slot 10 and slot 2 to verify bytewise sorting, and revoke devA (slot 0).
+	_, devNewPK := boxKeys(crypto.GenerateBoxKey(rand.Reader))
+	f.put(t, oplog.EntityDevice, []byte("dev-G"), tNow+1, map[uint64]any{
+		1: userU1, 2: devNewPK[:], 3: uint64(3), 5: uint64(10), 6: uint64(0),
+	})
+	f.put(t, oplog.EntityDevice, []byte("dev-H"), tNow+1, map[uint64]any{
+		1: userU1, 2: devNewPK[:], 3: uint64(3), 5: uint64(2), 6: uint64(0),
+	})
+	f.op(t, oplog.EntityDevice, devA, oplog.ActionRevoke, tNow+2, nil)
+	st2 := f.state(t, f.ops)
+	xs2 := must(ExtOutbounds(seats[:1], st2, f.sec, nodeE, notAfter))
+	wantUpdated := []string{
+		node.FormatUserKey(uid1, 1),
+		node.FormatUserKey(uid1, 10),
+		node.FormatUserKey(uid1, 2),
+	}
+	if !equalStrings(xs2[0].AllowedUsers, wantUpdated) {
+		t.Fatalf("after add/revoke AllowedUsers = %v, want %v", xs2[0].AllowedUsers, wantUpdated)
+	}
+	_ = creds.UID // keep import explicit if needed
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func boxKeys(sk crypto.BoxPrivateKey, pk crypto.BoxPublicKey, err error) (crypto.BoxPrivateKey, crypto.BoxPublicKey) {

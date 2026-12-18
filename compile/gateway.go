@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/hlc"
@@ -168,13 +169,45 @@ func GatewaySeats(st *oplog.State, proj *oplog.SeatProjection, snaps map[string]
 
 // ExtOutbounds returns the NodeExtOutbound records of the seats that node
 // nodeID holds (spec/extsub §4.4), sorted by (ResourceID, SeatIdx), ready
-// for bundle.SealNodeExtCreds. bundleNotAfter is the bundle's NotAfter
-// (HLC); a seat's earlier not_after replaces it.
-func ExtOutbounds(seats []GatewaySeat, nodeID []byte, bundleNotAfter uint64) ([]*extsub.NodeExtOutbound, error) {
+// for bundle.SealNodeExtCreds. AllowedUsers is derived from the beneficiary's
+// active device slots via sec.PseudoSecret without exposing user_id to the
+// node. bundleNotAfter is the bundle's NotAfter (HLC); a seat's earlier
+// not_after replaces it.
+func ExtOutbounds(seats []GatewaySeat, st *State, sec IssuerSecrets, nodeID []byte, bundleNotAfter uint64) ([]*extsub.NodeExtOutbound, error) {
+	var byUser map[string][]uint64
+	if st != nil {
+		x := newIndex(st)
+		byUser = map[string][]uint64{}
+		for _, r := range activeSlots(st, x) {
+			byUser[string(r.user.ID)] = append(byUser[string(r.user.ID)], r.dev.Slot)
+		}
+	}
 	var out []*extsub.NodeExtOutbound
 	for _, g := range seats {
 		if !bytes.Equal(g.Gateway, nodeID) {
 			continue
+		}
+		allowed := []string{}
+		if len(g.Beneficiary) > 0 {
+			if len(g.Beneficiary) != creds.UserIDSize {
+				return nil, fmt.Errorf("compile: ext outbound %x/%d: beneficiary must be 16 bytes", g.Resource, g.Seat)
+			}
+			if len(sec.PseudoSecret) != creds.SecretSize {
+				return nil, fmt.Errorf("compile: ext outbound %x/%d: missing pseudo_secret", g.Resource, g.Seat)
+			}
+			if st == nil {
+				return nil, fmt.Errorf("compile: ext outbound %x/%d: nil state for seat with beneficiary", g.Resource, g.Seat)
+			}
+			uid, err := creds.UID(sec.PseudoSecret, nodeID, g.Beneficiary)
+			if err != nil {
+				return nil, fmt.Errorf("compile: ext outbound %x/%d: uid: %w", g.Resource, g.Seat, err)
+			}
+			var uidArr [16]byte
+			copy(uidArr[:], uid)
+			for _, slot := range byUser[string(g.Beneficiary)] {
+				allowed = append(allowed, node.FormatUserKey(uidArr, slot))
+			}
+			slices.Sort(allowed)
 		}
 		na := bundleNotAfter
 		if g.NotAfter != 0 {
@@ -185,7 +218,7 @@ func ExtOutbounds(seats []GatewaySeat, nodeID []byte, bundleNotAfter uint64) ([]
 		o := &extsub.NodeExtOutbound{
 			Version: 1, ResourceID: bytes.Clone(g.Resource), SeatIdx: g.Seat, LeaseEpoch: g.Epoch,
 			Provider: bytes.Clone(g.Provider), OutboundTag: ExtOutboundTag(g.Resource, g.Seat),
-			Endpoints: slices.Clone(g.Endpoints), NotAfter: na,
+			Endpoints: slices.Clone(g.Endpoints), NotAfter: na, AllowedUsers: allowed,
 		}
 		if err := extsub.Validate(o); err != nil {
 			return nil, fmt.Errorf("compile: ext outbound %x/%d: %w", g.Resource, g.Seat, err)
@@ -274,6 +307,7 @@ func extDesired(xs []*extsub.NodeExtOutbound, now int64) (out []node.ExtOutbound
 		eo := node.ExtOutbound{
 			Tag: x.OutboundTag, Resource: hex.EncodeToString(x.ResourceID), Seat: x.SeatIdx,
 			ExitAddr: ExtExitAddr(x.ResourceID, x.SeatIdx), ExitPort: ExtExitPort, NotAfter: na,
+			AllowedUsers: slices.Clone(x.AllowedUsers),
 		}
 		for _, e := range x.Endpoints {
 			eo.Endpoints = append(eo.Endpoints, node.ExtEndpoint{

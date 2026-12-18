@@ -84,6 +84,9 @@ func (d *DesiredNode) Canonicalize() {
 		slices.SortFunc(o.Routes, func(a, b OverlayRoute) int { return comparePrefix(a.Dst, b.Dst) })
 	}
 	slices.SortFunc(d.ExtOutbounds, func(a, b ExtOutbound) int { return strings.Compare(a.Tag, b.Tag) })
+	for i := range d.ExtOutbounds {
+		slices.Sort(d.ExtOutbounds[i].AllowedUsers)
+	}
 	slices.SortFunc(d.ProbeSink.Addrs, netipAddrCompare)
 	slices.Sort(d.ProbeSink.Paths)
 }

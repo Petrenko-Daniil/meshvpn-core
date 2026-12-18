@@ -161,8 +161,16 @@ func (x *NodeExtOutbound) walk(out []node) []node {
 		if x.SeatIdx > MaxSeatIdx || x.LeaseEpoch > MaxInt || !tagRE.MatchString(x.OutboundTag) {
 			return badValue("seat_idx, lease_epoch or outbound_tag")
 		}
+		for _, u := range x.AllowedUsers {
+			if !validUserKey(u) {
+				return badValue("allowed_users entry is not <uid hex>:<d>")
+			}
+		}
 		if !ascending(x.Endpoints, refOf) {
 			return fail(CodeBadOrder, "endpoints not strictly ascending by ref")
+		}
+		if !ascending(x.AllowedUsers, func(s string) []byte { return []byte(s) }) {
+			return fail(CodeBadOrder, "allowed_users not strictly ascending bytewise")
 		}
 		return nil
 	}})
@@ -193,6 +201,29 @@ func (x *PaceState) walk(out []node) []node {
 		out = append(out, node{nil, func() error { return checkConsumer(a.Consumer) }})
 	}
 	return out
+}
+
+func validUserKey(s string) bool {
+	h, ds, ok := strings.Cut(s, ":")
+	if !ok || len(h) != 32 {
+		return false
+	}
+	for i := range len(h) {
+		c := h[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	if ds == "" || (len(ds) > 1 && ds[0] == '0') {
+		return false
+	}
+	for i := range len(ds) {
+		if ds[i] < '0' || ds[i] > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseUint(ds, 10, 63)
+	return err == nil
 }
 
 func checkConsumer(c []byte) error {

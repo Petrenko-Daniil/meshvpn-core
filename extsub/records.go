@@ -103,16 +103,17 @@ type ExternalEndpoint struct {
 
 // NodeExtOutbound is the plaintext of NetworkBundle field 16 NodeExtCreds (§4.4).
 type NodeExtOutbound struct {
-	Version     uint8              `cbor:"1,keyasint" json:"version"`
-	ResourceID  []byte             `cbor:"2,keyasint" json:"resource_id"`
-	SeatIdx     uint16             `cbor:"3,keyasint" json:"seat_idx"`
-	LeaseEpoch  uint64             `cbor:"4,keyasint" json:"lease_epoch"`
-	Provider    []byte             `cbor:"5,keyasint" json:"provider"`
-	OutboundTag string             `cbor:"6,keyasint" json:"outbound_tag"`
-	Endpoints   []ExternalEndpoint `cbor:"7,keyasint" json:"endpoints"`
-	NotAfter    uint64             `cbor:"8,keyasint" json:"not_after"`
-	Profile     *DeviceProfile     `cbor:"9,keyasint,omitempty" json:"profile"`
-	Unknown     cbor.Unknown       `cbor:"-" json:"-"`
+	Version      uint8              `cbor:"1,keyasint" json:"version"`
+	ResourceID   []byte             `cbor:"2,keyasint" json:"resource_id"`
+	SeatIdx      uint16             `cbor:"3,keyasint" json:"seat_idx"`
+	LeaseEpoch   uint64             `cbor:"4,keyasint" json:"lease_epoch"`
+	Provider     []byte             `cbor:"5,keyasint" json:"provider"`
+	OutboundTag  string             `cbor:"6,keyasint" json:"outbound_tag"`
+	Endpoints    []ExternalEndpoint `cbor:"7,keyasint" json:"endpoints"`
+	NotAfter     uint64             `cbor:"8,keyasint" json:"not_after"`
+	Profile      *DeviceProfile     `cbor:"9,keyasint,omitempty" json:"profile"`
+	AllowedUsers []string           `cbor:"10,keyasint" json:"allowed_users"`
+	Unknown      cbor.Unknown       `cbor:"-" json:"-"`
 }
 
 // Pace modes (PaceState.Mode).
@@ -339,6 +340,9 @@ func (x NodeExtOutbound) MarshalCBOR() ([]byte, error) {
 	}
 	if p.Endpoints == nil {
 		p.Endpoints = []ExternalEndpoint{}
+	}
+	if p.AllowedUsers == nil {
+		p.AllowedUsers = []string{}
 	}
 	return cbor.MarshalRecord(p)
 }

@@ -30,6 +30,8 @@ const (
 	CodeBadPath            = "bad_path"
 	CodeCredsOpenFailed    = "creds_open_failed" //nolint:gosec // error code constant, not a credential
 	CodeBadCreds           = "bad_creds"
+	CodeViewOpenFailed     = "view_open_failed"
+	CodeBadView            = "bad_view"
 	CodeNodeKeyOpenFailed  = "node_key_open_failed"
 	CodeBadNodeKey         = "bad_node_key"
 	CodeBadNodeSlots       = "bad_node_slots"

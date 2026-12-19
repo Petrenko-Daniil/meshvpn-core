@@ -247,9 +247,6 @@ func collect(rec any) *tree {
 	case *NetworkBundle:
 		t.bundles = append(t.bundles, r)
 		t.audiences = append(t.audiences, &r.Audience)
-		if r.View != nil {
-			t.addView(r.View)
-		}
 		for i := range r.NodeKeys {
 			t.nodeKeys = append(t.nodeKeys, &r.NodeKeys[i])
 		}
@@ -468,12 +465,15 @@ func checkStatic(rec any) error {
 	for _, b := range t.bundles {
 		switch b.Audience.Kind {
 		case AudienceDevice:
-			if b.View == nil || b.DeviceCreds == nil || b.Snapshots != nil || b.NodeKeys != nil || b.NodeSlots != nil ||
-				b.NodeExtCreds != nil {
+			if b.LegacyView != nil || b.SealedView == nil || b.DeviceCreds == nil || b.Snapshots != nil ||
+				b.NodeKeys != nil || b.NodeSlots != nil || b.NodeExtCreds != nil {
 				return fail(CodeBadFields)
 			}
+			if len(b.SealedView) < crypto.BoxOverhead {
+				return fail(CodeBadLength)
+			}
 		case AudienceNode:
-			if b.View != nil || b.DeviceCreds != nil {
+			if b.LegacyView != nil || b.SealedView != nil || b.DeviceCreds != nil {
 				return fail(CodeBadFields)
 			}
 		}

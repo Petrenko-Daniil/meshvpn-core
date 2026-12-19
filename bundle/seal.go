@@ -13,6 +13,32 @@ func DeviceCredsContext(networkID, deviceID []byte, seq uint64) crypto.SealConte
 	return crypto.SealContext{Purpose: PurposeDeviceCreds, NetworkID: networkID, RecipientID: deviceID, Generation: seq}
 }
 
+// DeviceViewContext is the sealed box context of README §5.4: the view is
+// bound to the bundle's network, the device and the bundle Seq.
+func DeviceViewContext(networkID, deviceID []byte, seq uint64) crypto.SealContext {
+	return crypto.SealContext{Purpose: PurposeDeviceView, NetworkID: networkID, RecipientID: deviceID, Generation: seq}
+}
+
+// SealDeviceView encodes v and seals it for the device key pk (README §5.4).
+func SealDeviceView(rand io.Reader, pk crypto.BoxPublicKey, networkID []byte, seq uint64, v *ClientView) ([]byte, error) {
+	pt, err := v.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return crypto.Seal(rand, pk, DeviceViewContext(networkID, v.DeviceID, seq), pt)
+}
+
+// OpenDeviceView opens a device-view box (README §6.1 step 1) and returns the
+// plaintext. The plaintext still has to pass DecodeClientView and CheckView.
+// A failed open gives view_open_failed.
+func OpenDeviceView(sk []byte, box, networkID, deviceID []byte, seq uint64) ([]byte, error) {
+	pt, err := openBox(sk, box, DeviceViewContext(networkID, deviceID, seq))
+	if err != nil {
+		return nil, failf(CodeViewOpenFailed, err.Error())
+	}
+	return pt, nil
+}
+
 // NodeKeyContext is the sealed box context of README §5.2.
 func NodeKeyContext(networkID, nodeID []byte, generation uint64) crypto.SealContext {
 	return crypto.SealContext{Purpose: PurposeKNode, NetworkID: networkID, RecipientID: nodeID, Generation: generation}

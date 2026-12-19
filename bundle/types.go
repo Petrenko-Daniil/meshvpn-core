@@ -23,6 +23,11 @@ const (
 const (
 	PurposeDeviceCreds = "device-creds"
 	PurposeKNode       = "k-node"
+	// PurposeDeviceView seals the ClientView of a device bundle (README §5.4).
+	PurposeDeviceView = "device-view"
+	// PurposePopChallenge seals the GetBundle PoP nonce (ADR-0036, authority
+	// spec §5.4.1).
+	PurposePopChallenge = "pop-challenge"
 	// PurposeNodeExtCreds seals the external outbound of a gateway seat
 	// (README §5.3, ADR-0032).
 	PurposeNodeExtCreds = "node-ext-creds" //nolint:gosec // G101: domain-separation label, not a credential
@@ -57,26 +62,31 @@ const BundleTokenSize = 24
 // (README §4.1). Field names in the json tags are the names used by the
 // vectors; they carry no JSON encoding contract.
 type NetworkBundle struct {
-	Version     uint8        `cbor:"1,keyasint" json:"version"`
-	NetworkID   []byte       `cbor:"2,keyasint" json:"network_id"`
-	Audience    Audience     `cbor:"3,keyasint" json:"audience"`
-	Seq         uint64       `cbor:"4,keyasint" json:"seq"`
-	Created     uint64       `cbor:"5,keyasint" json:"created"`
-	NotAfter    uint64       `cbor:"6,keyasint" json:"not_after"`
-	Chain       [][]byte     `cbor:"7,keyasint" json:"chain"`
-	ChainHead   []byte       `cbor:"8,keyasint" json:"chain_head"`
-	Ops         [][]byte     `cbor:"9,keyasint,omitempty" json:"ops"`
-	Snapshots   [][]byte     `cbor:"10,keyasint,omitempty" json:"snapshots"`
-	View        *ClientView  `cbor:"11,keyasint,omitempty" json:"view"`
+	Version   uint8    `cbor:"1,keyasint" json:"version"`
+	NetworkID []byte   `cbor:"2,keyasint" json:"network_id"`
+	Audience  Audience `cbor:"3,keyasint" json:"audience"`
+	Seq       uint64   `cbor:"4,keyasint" json:"seq"`
+	Created   uint64   `cbor:"5,keyasint" json:"created"`
+	NotAfter  uint64   `cbor:"6,keyasint" json:"not_after"`
+	Chain     [][]byte `cbor:"7,keyasint" json:"chain"`
+	ChainHead []byte   `cbor:"8,keyasint" json:"chain_head"`
+	Ops       [][]byte `cbor:"9,keyasint,omitempty" json:"ops"`
+	Snapshots [][]byte `cbor:"10,keyasint,omitempty" json:"snapshots"`
+	// LegacyView is the retired plaintext ClientView (field 11, ADR-0036). It is
+	// never reused: a bundle carrying it is rejected with bad_fields.
+	LegacyView  *ClientView  `cbor:"11,keyasint,omitempty" json:"legacy_view"`
 	DeviceCreds []byte       `cbor:"12,keyasint,omitempty" json:"device_creds"`
 	Mirrors     []string     `cbor:"13,keyasint,omitempty" json:"mirrors"`
 	NodeKeys    []NodeKeyBox `cbor:"14,keyasint,omitempty" json:"node_keys"`
 	NodeSlots   *NodeSlots   `cbor:"15,keyasint,omitempty" json:"node_slots"`
 	// NodeExtCreds are the sealed external outbounds of the gateway seats
 	// this node holds (README §4.1, §5.3), sorted by (ResourceID, SeatIdx).
-	NodeExtCreds []NodeExtCredBox  `cbor:"16,keyasint,omitempty" json:"node_ext_creds,omitempty"`
-	Signatures   []chain.Signature `cbor:"23,keyasint" json:"signatures"`
-	Unknown      cbor.Unknown      `cbor:"-" json:"-"`
+	NodeExtCreds []NodeExtCredBox `cbor:"16,keyasint,omitempty" json:"node_ext_creds,omitempty"`
+	// SealedView is the sealed ClientView of a device bundle (README §5.4,
+	// ADR-0036), signed over its ciphertext.
+	SealedView []byte            `cbor:"17,keyasint,omitempty" json:"sealed_view"`
+	Signatures []chain.Signature `cbor:"23,keyasint" json:"signatures"`
+	Unknown    cbor.Unknown      `cbor:"-" json:"-"`
 }
 
 // NodeKeyBox carries K_N[g] sealed for a node (README §5.2).

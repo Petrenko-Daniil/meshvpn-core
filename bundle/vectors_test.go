@@ -388,10 +388,10 @@ func TestVectorsVerify(t *testing.T) {
 			got["chain_head"] = hx(v.ChainHead[:])
 			got["issuer"] = hx(v.Issuer[:])
 			if v.Creds != nil {
-				view, _ := v.Bundle.View.Encode()
+				view, _ := v.View.Encode()
 				got["view"] = hx(view)
 				got["creds"] = hx(v.CredsRaw)
-				got["effective"] = effectiveJSON(v.Bundle.View, v.Creds, now)
+				got["effective"] = effectiveJSON(v.View, v.Creds, now)
 			}
 			if v.NodeKeys != nil {
 				nks := []any{}

@@ -1130,8 +1130,8 @@ func TestBundleExportDeviceAndNodeReal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify exported device bundle: %v", err)
 	}
-	if verifiedDev.Bundle.View == nil || len(verifiedDev.Bundle.View.Entries) == 0 {
-		t.Fatalf("expected non-empty view.entries, got %+v", verifiedDev.Bundle.View)
+	if verifiedDev.View == nil || len(verifiedDev.View.Entries) == 0 {
+		t.Fatalf("expected non-empty view.entries, got %+v", verifiedDev.View)
 	}
 	if verifiedDev.Creds == nil || len(verifiedDev.Creds.Creds) == 0 {
 		t.Fatalf("expected non-empty sealed Creds")

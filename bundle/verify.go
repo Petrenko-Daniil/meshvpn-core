@@ -49,6 +49,7 @@ type Verified struct {
 	ChainHead  Hash
 	ChainPath  []Hash       // aum_hash path of Bundle.Chain
 	Issuer     chain.KeyID  // key_id of the first authorized valid signature
+	View       *ClientView  // device audience: the opened and checked ClientView (§6.1)
 	Creds      *DeviceCreds // device audience: opened credentials
 	CredsRaw   []byte       // device audience: their plaintext encoding
 	NodeKeys   []NodeKey    // node audience with field 14
@@ -73,8 +74,8 @@ func Verify(raw []byte, r Recipient, local *Local, now uint64) (*Verified, error
 		return nil, fail(CodeWrongNetwork)
 	}
 	// 3. audience.
-	if b.Audience.Kind != r.Kind || !bytes.Equal(b.Audience.ID, r.ID) ||
-		b.Audience.Kind == AudienceDevice && !bytes.Equal(b.View.DeviceID, b.Audience.ID) {
+	// For a device bundle, ClientView.DeviceID is checked after decryption (§6.1 step 3).
+	if b.Audience.Kind != r.Kind || !bytes.Equal(b.Audience.ID, r.ID) {
 		return nil, fail(CodeWrongAudience)
 	}
 	// 4. chain.
@@ -129,14 +130,28 @@ func Verify(raw []byte, r Recipient, local *Local, now uint64) (*Verified, error
 	}
 	switch b.Audience.Kind {
 	case AudienceDevice:
-		if err := CheckView(b.View); err != nil {
+		// 7c, README §6.1: open the sealed view, then its step 1-4 checks.
+		vpt, err := OpenDeviceView(r.BoxKey, b.SealedView, b.NetworkID, b.Audience.ID, b.Seq)
+		if err != nil {
 			return nil, err
 		}
+		view, err := DecodeClientView(vpt)
+		if err != nil {
+			return nil, failf(CodeBadView, err.Error())
+		}
+		if !bytes.Equal(view.DeviceID, b.Audience.ID) {
+			return nil, fail(CodeWrongAudience)
+		}
+		if err := CheckView(view); err != nil {
+			return nil, err
+		}
+		out.View = view
+		// 7c, README §6.2.
 		c, pt, err := OpenDeviceCreds(r.BoxKey, b.DeviceCreds, b.NetworkID, b.Audience.ID, b.Seq)
 		if err != nil {
 			return nil, err
 		}
-		if err := CheckCreds(c, b.View, b.Audience.ID); err != nil {
+		if err := CheckCreds(c, view, b.Audience.ID); err != nil {
 			return nil, err
 		}
 		out.Creds, out.CredsRaw = c, pt

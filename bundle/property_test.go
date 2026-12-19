@@ -246,7 +246,7 @@ func TestPropertyEncodeDecodeIdentity(t *testing.T) {
 		}
 		// A full bundle carrying the view round-trips too.
 		b := &NetworkBundle{Version: 1, NetworkID: make([]byte, 32), Audience: Audience{Kind: 1, ID: v.DeviceID},
-			Seq: 1, NotAfter: 1, Chain: [][]byte{{0xa0}}, ChainHead: make([]byte, 32), View: &back,
+			Seq: 1, NotAfter: 1, Chain: [][]byte{{0xa0}}, ChainHead: make([]byte, 32), SealedView: bytes.Repeat([]byte{0x5a}, 64),
 			DeviceCreds: []byte{1}, Unknown: genUnknown(t, "bundle", 24)}
 		braw, err := b.Encode()
 		if err != nil {
@@ -349,10 +349,14 @@ func (f *fixture) issue(t *rapid.T, rnd []byte) ([]byte, *NetworkBundle) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sealedView, err := SealDeviceView(&byteReader{rnd}, f.devicePK, f.bundle.NetworkID, seq, view)
+	if err != nil {
+		t.Fatal(err)
+	}
 	b := &NetworkBundle{
 		Version: 1, NetworkID: f.bundle.NetworkID, Audience: f.bundle.Audience, Seq: seq,
 		Created: f.now - 1000, NotAfter: f.now + rapid.Uint64Range(0, 1<<30).Draw(t, "ttl"),
-		Chain: f.bundle.Chain, ChainHead: f.bundle.ChainHead, View: view, DeviceCreds: box,
+		Chain: f.bundle.Chain, ChainHead: f.bundle.ChainHead, SealedView: sealedView, DeviceCreds: box,
 	}
 	if rapid.Bool().Draw(t, "mirrors") {
 		b.Mirrors = []string{"https://mirror.example.net/b"}

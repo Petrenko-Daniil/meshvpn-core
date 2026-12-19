@@ -210,6 +210,10 @@ func exportDeviceBundle(
 	if err != nil {
 		return nil, fmt.Errorf("bundle export: seal device creds: %w", err)
 	}
+	sealedView, err := bundle.SealDeviceView(rnd, boxPK, req.NetworkID[:], req.Seq, view)
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: seal device view: %w", err)
+	}
 	return &bundle.NetworkBundle{
 		Version:     1,
 		NetworkID:   bytes.Clone(req.NetworkID[:]),
@@ -219,7 +223,7 @@ func exportDeviceBundle(
 		NotAfter:    req.NotAfterHLC,
 		Chain:       req.ChainAUMs,
 		ChainHead:   bytes.Clone(req.ChainHead[:]),
-		View:        view,
+		SealedView:  sealedView,
 		DeviceCreds: sealed,
 	}, nil
 }

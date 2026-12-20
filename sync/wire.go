@@ -12,12 +12,13 @@ const ProtocolVersion uint8 = 1
 
 // Control-plane endpoint paths (spec/proto/authority/README.md §4).
 const (
-	PathSubmitOp        = "/v1/ops"
-	PathSyncDigest      = "/v1/sync/digest"
-	PathSyncOps         = "/v1/sync/ops"
-	PathGetBundle       = "/v1/bundle"
-	PathGetSubscription = "/v1/sub"
-	PathHealth          = "/v1/health"
+	PathSubmitOp           = "/v1/ops"
+	PathSyncDigest         = "/v1/sync/digest"
+	PathSyncOps            = "/v1/sync/ops"
+	PathGetBundle          = "/v1/bundle"
+	PathGetBundleChallenge = "/v1/bundle/challenge"
+	PathGetSubscription    = "/v1/sub"
+	PathHealth             = "/v1/health"
 )
 
 // SubmitOpResponse status values.
@@ -170,7 +171,16 @@ type GetBundleRequest struct {
 	KnownChainHead  []byte       `cbor:"6,keyasint,omitempty"`
 	KnownOpsDigest  []byte       `cbor:"7,keyasint,omitempty"`
 	KnownOpCount    uint64       `cbor:"8,keyasint,omitempty"`
+	Pop             *BundlePop   `cbor:"9,keyasint,omitempty"`
 	Unknown         cbor.Unknown `cbor:"-"`
+}
+
+// BundlePop carries a device's single-use X25519 proof of possession for
+// GetBundle (ADR-0036, spec/proto/authority/README.md §4.4, §5.4.1).
+type BundlePop struct {
+	ChallengeID []byte       `cbor:"1,keyasint"`
+	Proof       []byte       `cbor:"2,keyasint"`
+	Unknown     cbor.Unknown `cbor:"-"`
 }
 
 // Audience identifies the recipient of a NetworkBundle.
@@ -189,6 +199,23 @@ type GetBundleResponse struct {
 	Bundle    []byte       `cbor:"5,keyasint,omitempty"`
 	Seq       uint64       `cbor:"6,keyasint,omitempty"`
 	Unknown   cbor.Unknown `cbor:"-"`
+}
+
+// GetBundleChallengeRequest is the request payload of POST /v1/bundle/challenge.
+type GetBundleChallengeRequest struct {
+	Version   uint8        `cbor:"1,keyasint"`
+	NetworkID []byte       `cbor:"2,keyasint"`
+	DeviceID  []byte       `cbor:"3,keyasint"`
+	Unknown   cbor.Unknown `cbor:"-"`
+}
+
+// GetBundleChallengeResponse is the response payload of POST /v1/bundle/challenge.
+type GetBundleChallengeResponse struct {
+	Version     uint8        `cbor:"1,keyasint"`
+	ChallengeID []byte       `cbor:"2,keyasint"`
+	Box         []byte       `cbor:"3,keyasint"`
+	ExpiresAt   uint64       `cbor:"4,keyasint"`
+	Unknown     cbor.Unknown `cbor:"-"`
 }
 
 // HealthResponse is the response payload of GET /v1/health.
@@ -288,6 +315,18 @@ func (a *Audience) UnmarshalCBOR(b []byte) error {
 	return cbor.UnmarshalRecord(b, (*plain)(a))
 }
 
+// MarshalCBOR implements cbor.Marshaler.
+func (p BundlePop) MarshalCBOR() ([]byte, error) {
+	type plain BundlePop
+	return cbor.MarshalRecord(plain(p))
+}
+
+// UnmarshalCBOR implements cbor.Unmarshaler.
+func (p *BundlePop) UnmarshalCBOR(b []byte) error {
+	type plain BundlePop
+	return cbor.UnmarshalRecord(b, (*plain)(p))
+}
+
 // Encode methods validate and marshal each record in canonical CBOR.
 
 // Encode validates and marshals r as canonical CBOR.
@@ -327,6 +366,16 @@ func (r *GetBundleRequest) Encode() ([]byte, error) {
 
 // Encode validates and marshals r as canonical CBOR.
 func (r *GetBundleResponse) Encode() ([]byte, error) {
+	return encodeRecord(r, r.validateSemantic)
+}
+
+// Encode validates and marshals r as canonical CBOR.
+func (r *GetBundleChallengeRequest) Encode() ([]byte, error) {
+	return encodeRecord(r, r.validateSemantic)
+}
+
+// Encode validates and marshals r as canonical CBOR.
+func (r *GetBundleChallengeResponse) Encode() ([]byte, error) {
 	return encodeRecord(r, r.validateSemantic)
 }
 
@@ -421,6 +470,24 @@ func DecodeGetBundleResponse(raw []byte) (*GetBundleResponse, error) {
 	return &out, nil
 }
 
+// DecodeGetBundleChallengeRequest decodes and validates a canonical CBOR GetBundleChallengeRequest.
+func DecodeGetBundleChallengeRequest(raw []byte) (*GetBundleChallengeRequest, error) {
+	var out GetBundleChallengeRequest
+	if err := decodeRecord(raw, "GetBundleChallengeRequest", &out, out.validateSemantic); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DecodeGetBundleChallengeResponse decodes and validates a canonical CBOR GetBundleChallengeResponse.
+func DecodeGetBundleChallengeResponse(raw []byte) (*GetBundleChallengeResponse, error) {
+	var out GetBundleChallengeResponse
+	if err := decodeRecord(raw, "GetBundleChallengeResponse", &out, out.validateSemantic); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // DecodeHealthResponse decodes and validates a canonical CBOR HealthResponse.
 func DecodeHealthResponse(raw []byte) (*HealthResponse, error) {
 	var out HealthResponse
@@ -474,6 +541,7 @@ const (
 	fkOpDigestEntry
 	fkAuthorRange
 	fkAudience
+	fkBundlePop
 )
 
 type fieldRule struct {
@@ -571,6 +639,11 @@ var wireSchemas = map[string][]fieldRule{
 		{6, fkBytes, false, false},
 		{7, fkBytes, false, false},
 		{8, fkU64, false, false},
+		{9, fkBundlePop, false, false},
+	},
+	"BundlePop": {
+		{1, fkBytes, false, true},
+		{2, fkBytes, false, true},
 	},
 	"Audience": {
 		{1, fkU8, false, true},
@@ -583,6 +656,17 @@ var wireSchemas = map[string][]fieldRule{
 		{4, fkBytes, false, true},
 		{5, fkBytes, false, false},
 		{6, fkU64, false, false},
+	},
+	"GetBundleChallengeRequest": {
+		{1, fkU8, false, true},
+		{2, fkBytes, false, true},
+		{3, fkBytes, false, true},
+	},
+	"GetBundleChallengeResponse": {
+		{1, fkU8, false, true},
+		{2, fkBytes, false, true},
+		{3, fkBytes, false, true},
+		{4, fkU64, false, true},
 	},
 	"HealthResponse": {
 		{1, fkU8, false, true},
@@ -610,6 +694,7 @@ var nestedRecordName = map[fieldKind]string{
 	fkOpDigestEntry:    "OpDigestEntry",
 	fkAuthorRange:      "AuthorRange",
 	fkAudience:         "Audience",
+	fkBundlePop:        "BundlePop",
 }
 
 func checkRecord(name string, v any) error {
@@ -960,8 +1045,17 @@ func (r *GetBundleRequest) validateSemantic() error {
 			return ErrBadLength
 		}
 	}
+	if r.Pop != nil && (len(r.Pop.ChallengeID) != 16 || len(r.Pop.Proof) != 32) {
+		return ErrBadLength
+	}
 	if r.Audience.Kind != AudienceDevice && r.Audience.Kind != AudienceNode {
 		return ErrBadValue
+	}
+	if r.KnownSeq > math.MaxInt64 || r.KnownOpCount > math.MaxInt64 {
+		return ErrBadValue
+	}
+	if r.Audience.Kind == AudienceNode && r.Pop != nil {
+		return ErrBadFields
 	}
 	return nil
 }
@@ -981,6 +1075,29 @@ func (r *GetBundleResponse) validateSemantic() error {
 	}
 	if (r.Status == BundleOK) != (len(r.Bundle) > 0) {
 		return ErrBadFields
+	}
+	return nil
+}
+
+func (r *GetBundleChallengeRequest) validateSemantic() error {
+	if r.Version != ProtocolVersion {
+		return ErrBadVersion
+	}
+	if !check32(r.NetworkID) || len(r.DeviceID) < 1 || len(r.DeviceID) > 64 {
+		return ErrBadLength
+	}
+	return nil
+}
+
+func (r *GetBundleChallengeResponse) validateSemantic() error {
+	if r.Version != ProtocolVersion {
+		return ErrBadVersion
+	}
+	if len(r.ChallengeID) != 16 || len(r.Box) != 80 {
+		return ErrBadLength
+	}
+	if r.ExpiresAt < 1 || r.ExpiresAt > math.MaxInt64 {
+		return ErrBadValue
 	}
 	return nil
 }

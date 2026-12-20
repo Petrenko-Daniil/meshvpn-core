@@ -35,6 +35,9 @@ const (
 	CodeBadOp                = "bad_op"
 	CodeBadFormat            = "bad_format"
 	CodeUnauthorized         = "unauthorized"
+	CodePopRequired          = "pop_required"
+	CodePopExpired           = "pop_expired"
+	CodePopInvalid           = "pop_invalid"
 	CodeForbidden            = "forbidden"
 	CodeNotFound             = "not_found"
 	CodePayloadTooLarge      = "payload_too_large"
@@ -87,6 +90,9 @@ var (
 	ErrWrongNetwork       = &Error{Code: CodeWrongNetwork, HTTPStatus: HTTPStatusBadRequest}
 	ErrBadOp              = &Error{Code: CodeBadOp, HTTPStatus: HTTPStatusBadRequest}
 	ErrUnauthorized       = &Error{Code: CodeUnauthorized, HTTPStatus: HTTPStatusUnauthorized}
+	ErrPopRequired        = &Error{Code: CodePopRequired, HTTPStatus: HTTPStatusUnauthorized}
+	ErrPopExpired         = &Error{Code: CodePopExpired, HTTPStatus: HTTPStatusUnauthorized}
+	ErrPopInvalid         = &Error{Code: CodePopInvalid, HTTPStatus: HTTPStatusUnauthorized}
 	ErrForbidden          = &Error{Code: CodeForbidden, HTTPStatus: HTTPStatusForbidden}
 	ErrNotFound           = &Error{Code: CodeNotFound, HTTPStatus: HTTPStatusNotFound}
 	ErrPayloadTooLarge    = &Error{Code: CodePayloadTooLarge, HTTPStatus: HTTPStatusPayloadTooLarge}

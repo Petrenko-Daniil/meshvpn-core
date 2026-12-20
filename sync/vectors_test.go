@@ -82,6 +82,12 @@ func decodeByName(name string, raw []byte) (any, func() ([]byte, error), error) 
 	case "GetBundleResponse":
 		v, err := DecodeGetBundleResponse(raw)
 		return v, func() ([]byte, error) { return v.Encode() }, err
+	case "GetBundleChallengeRequest":
+		v, err := DecodeGetBundleChallengeRequest(raw)
+		return v, func() ([]byte, error) { return v.Encode() }, err
+	case "GetBundleChallengeResponse":
+		v, err := DecodeGetBundleChallengeResponse(raw)
+		return v, func() ([]byte, error) { return v.Encode() }, err
 	case "HealthResponse":
 		v, err := DecodeHealthResponse(raw)
 		return v, func() ([]byte, error) { return v.Encode() }, err
@@ -275,6 +281,12 @@ func describeDecoded(t *testing.T, v any) map[string]any {
 		if r.KnownOpCount > 0 {
 			out["known_op_count"] = num(r.KnownOpCount)
 		}
+		if r.Pop != nil {
+			out["pop"] = map[string]any{
+				"challenge_id": hx(r.Pop.ChallengeID),
+				"proof":        hx(r.Pop.Proof),
+			}
+		}
 		addUnknown(r.Unknown)
 	case *GetBundleResponse:
 		out["version"] = num(uint64(r.Version))
@@ -287,6 +299,17 @@ func describeDecoded(t *testing.T, v any) map[string]any {
 		if r.Seq > 0 {
 			out["seq"] = num(r.Seq)
 		}
+		addUnknown(r.Unknown)
+	case *GetBundleChallengeRequest:
+		out["version"] = num(uint64(r.Version))
+		out["network_id"] = hx(r.NetworkID)
+		out["device_id"] = hx(r.DeviceID)
+		addUnknown(r.Unknown)
+	case *GetBundleChallengeResponse:
+		out["version"] = num(uint64(r.Version))
+		out["challenge_id"] = hx(r.ChallengeID)
+		out["box"] = hx(r.Box)
+		out["expires_at"] = num(r.ExpiresAt)
 		addUnknown(r.Unknown)
 	case *HealthResponse:
 		out["version"] = num(uint64(r.Version))

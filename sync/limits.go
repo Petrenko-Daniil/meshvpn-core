@@ -8,26 +8,28 @@ import (
 
 // Size, count, and timeout limits from spec/proto/authority/README.md §6.1.
 const (
-	MaxSubmitOpRequestBytes         = 256 << 10 // 256 KiB
-	MaxSingleOpBytes                = 64 << 10  // 64 KiB
-	MaxSubmitOpAUMs                 = 16
-	MaxSyncDigestRequestBytes       = 16 << 10 // 16 KiB
-	MaxSyncDigestResponseBytes      = 1 << 20  // 1 MiB
-	MaxSyncDigestAuthorsLimit       = 256
-	MaxSyncDigestHashesLimit        = 1024
-	MaxSyncDigestChainLimit         = 1024
-	MaxSyncOpsRequestBytes          = 64 << 10 // 64 KiB
-	MaxSyncOpsAUMIDs                = 256
-	MaxSyncOpsOpIDs                 = 1024
-	MaxSyncOpsRanges                = 256
-	DefaultSyncOpsMaxOps            = 256
-	MaxSyncOpsMaxOps                = 1024
-	DefaultSyncOpsMaxBytes          = 2 << 20 // 2 MiB
-	MaxSyncOpsMaxBytes              = 4 << 20 // 4 MiB
-	MaxSyncOpsResponseBytes         = 4 << 20 // 4 MiB
-	MaxGetBundleRequestBytes        = 4 << 10 // 4 KiB
-	MaxGetBundleResponseBytes       = 8 << 20 // 8 MiB
-	MaxGetSubscriptionResponseBytes = 1 << 20 // 1 MiB
+	MaxSubmitOpRequestBytes            = 256 << 10 // 256 KiB
+	MaxSingleOpBytes                   = 64 << 10  // 64 KiB
+	MaxSubmitOpAUMs                    = 16
+	MaxSyncDigestRequestBytes          = 16 << 10 // 16 KiB
+	MaxSyncDigestResponseBytes         = 1 << 20  // 1 MiB
+	MaxSyncDigestAuthorsLimit          = 256
+	MaxSyncDigestHashesLimit           = 1024
+	MaxSyncDigestChainLimit            = 1024
+	MaxSyncOpsRequestBytes             = 64 << 10 // 64 KiB
+	MaxSyncOpsAUMIDs                   = 256
+	MaxSyncOpsOpIDs                    = 1024
+	MaxSyncOpsRanges                   = 256
+	DefaultSyncOpsMaxOps               = 256
+	MaxSyncOpsMaxOps                   = 1024
+	DefaultSyncOpsMaxBytes             = 2 << 20 // 2 MiB
+	MaxSyncOpsMaxBytes                 = 4 << 20 // 4 MiB
+	MaxSyncOpsResponseBytes            = 4 << 20 // 4 MiB
+	MaxGetBundleRequestBytes           = 4 << 10 // 4 KiB
+	MaxGetBundleResponseBytes          = 8 << 20 // 8 MiB
+	MaxGetBundleChallengeRequestBytes  = 4 << 10 // 4 KiB
+	MaxGetBundleChallengeResponseBytes = 4 << 10 // 4 KiB
+	MaxGetSubscriptionResponseBytes    = 1 << 20 // 1 MiB
 
 	DefaultSyncIntervalMs    int64 = 10_000
 	DefaultRequestTimeoutMs  int64 = 15_000
@@ -62,6 +64,8 @@ const (
 	EndpointSyncDigest
 	EndpointSyncOps
 	EndpointGetBundle
+	EndpointGetBundleChallenge
+	EndpointGetBundleChallengePreAuth
 	EndpointGetSubscription
 	EndpointHealth
 )
@@ -75,25 +79,29 @@ type RateLimitRule struct {
 
 // RateLimits configures per-endpoint token bucket limits (§6.2).
 type RateLimits struct {
-	SubmitOpAdmin   RateLimitRule
-	SubmitOpPeer    RateLimitRule
-	SyncDigest      RateLimitRule
-	SyncOps         RateLimitRule
-	GetBundle       RateLimitRule
-	GetSubscription RateLimitRule
-	Health          RateLimitRule
+	SubmitOpAdmin             RateLimitRule
+	SubmitOpPeer              RateLimitRule
+	SyncDigest                RateLimitRule
+	SyncOps                   RateLimitRule
+	GetBundle                 RateLimitRule
+	GetBundleChallenge        RateLimitRule
+	GetBundleChallengePreAuth RateLimitRule
+	GetSubscription           RateLimitRule
+	Health                    RateLimitRule
 }
 
 // DefaultRateLimits returns the default rate limits of spec/proto/authority/README.md §6.2.
 func DefaultRateLimits() RateLimits {
 	return RateLimits{
-		SubmitOpAdmin:   RateLimitRule{RatePerMin: 60, Burst: 20},
-		SubmitOpPeer:    RateLimitRule{RatePerMin: 300, Burst: 50},
-		SyncDigest:      RateLimitRule{RatePerMin: 120, Burst: 30},
-		SyncOps:         RateLimitRule{RatePerMin: 120, Burst: 30},
-		GetBundle:       RateLimitRule{RatePerMin: 30, Burst: 5},
-		GetSubscription: RateLimitRule{RatePerMin: 30, Burst: 5},
-		Health:          RateLimitRule{RatePerMin: 60, Burst: 15},
+		SubmitOpAdmin:             RateLimitRule{RatePerMin: 60, Burst: 20},
+		SubmitOpPeer:              RateLimitRule{RatePerMin: 300, Burst: 50},
+		SyncDigest:                RateLimitRule{RatePerMin: 120, Burst: 30},
+		SyncOps:                   RateLimitRule{RatePerMin: 120, Burst: 30},
+		GetBundle:                 RateLimitRule{RatePerMin: 30, Burst: 5},
+		GetBundleChallenge:        RateLimitRule{RatePerMin: 30, Burst: 5},
+		GetBundleChallengePreAuth: RateLimitRule{RatePerMin: 120, Burst: 30},
+		GetSubscription:           RateLimitRule{RatePerMin: 30, Burst: 5},
+		Health:                    RateLimitRule{RatePerMin: 60, Burst: 15},
 	}
 }
 
@@ -142,6 +150,10 @@ func (rl *RateLimiter) ruleFor(ep Endpoint, role CallerRole) RateLimitRule {
 		return rl.limits.SyncOps
 	case EndpointGetBundle:
 		return rl.limits.GetBundle
+	case EndpointGetBundleChallenge:
+		return rl.limits.GetBundleChallenge
+	case EndpointGetBundleChallengePreAuth:
+		return rl.limits.GetBundleChallengePreAuth
 	case EndpointGetSubscription:
 		return rl.limits.GetSubscription
 	case EndpointHealth:

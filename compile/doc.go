@@ -13,7 +13,8 @@
 //   - Subscribe: third-party subscriptions (vless://, hysteria2://, Xray JSON,
 //     sing-box JSON, Clash/mihomo YAML, AWG .conf) derived from a ClientView
 //     and its DeviceCreds. RenderSubscription selects one format and returns
-//     an error when no entry can be expressed in that format.
+//     an error when no entry can be expressed in that format ("awg" returns
+//     only the first .conf; use RenderAWG or Subscription.AWG for the others).
 //   - PlanLeases (issuer side): the AwgLease ops (grant, relocate after a
 //     lost conflict, release) an authority holding awg:lease writes so that
 //     every active device slot has an AWG address on every node serving AWG

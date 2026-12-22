@@ -452,6 +452,74 @@ func TestRenderSubscriptionUnsupportedErrors(t *testing.T) {
 	}
 }
 
+func TestRenderAWGMultipleEntries(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	baseView, baseCreds := out.views[string(devA)], out.creds[string(devA)]
+	awgIdx := slices.IndexFunc(baseView.Entries, func(e bundle.EntryPoint) bool { return e.Transport.Protocol == ProtoAWG })
+	if awgIdx < 0 {
+		t.Fatal("fixture missing AWG entry")
+	}
+	v := *baseView
+	v.Entries = slices.Clone(baseView.Entries)
+	e2 := v.Entries[awgIdx]
+	e2.Ref = append(slices.Clone(e2.Ref), 0x02)
+	e2.Port = 51821
+	e2.Transport.Params = maps.Clone(e2.Transport.Params)
+	v.Entries = append(v.Entries, e2)
+
+	credIdx := slices.IndexFunc(baseCreds.Creds, func(nc bundle.NodeCred) bool { return bytes.Equal(nc.Target, baseView.Entries[awgIdx].Ref) })
+	c := *baseCreds
+	c.Creds = slices.Clone(baseCreds.Creds)
+	nc2 := c.Creds[credIdx]
+	nc2.Target = e2.Ref
+	c.Creds = append(c.Creds, nc2)
+
+	sub := must(Subscribe(&v, &c))
+	if len(sub.AWG) != 2 {
+		t.Fatalf("want 2 AWG configs, got %d", len(sub.AWG))
+	}
+
+	first, err := RenderSubscription(&v, &c, "awg")
+	if err != nil {
+		t.Fatalf("RenderSubscription(awg): %v", err)
+	}
+	if n := strings.Count(string(first), "[Interface]"); n != 1 {
+		t.Fatalf("RenderSubscription(awg) emitted %d [Interface] sections, want 1:\n%s", n, first)
+	}
+	if string(first) != sub.AWG[0].Conf {
+		t.Fatalf("RenderSubscription(awg) did not return first config:\ngot:\n%s\nwant:\n%s", first, sub.AWG[0].Conf)
+	}
+
+	for i := range 2 {
+		got, err := RenderAWG(&v, &c, i)
+		if err != nil {
+			t.Fatalf("RenderAWG(%d): %v", i, err)
+		}
+		if n := strings.Count(string(got), "[Interface]"); n != 1 {
+			t.Fatalf("RenderAWG(%d) emitted %d [Interface] sections, want 1", i, n)
+		}
+		if string(got) != sub.AWG[i].Conf {
+			t.Fatalf("RenderAWG(%d) mismatch:\ngot:\n%s\nwant:\n%s", i, got, sub.AWG[i].Conf)
+		}
+	}
+	if !strings.Contains(sub.AWG[1].Conf, ":51821") {
+		t.Fatalf("second AWG config missing port 51821:\n%s", sub.AWG[1].Conf)
+	}
+
+	for _, badIdx := range []int{-1, 2} {
+		if _, err := RenderAWG(&v, &c, badIdx); err == nil || !strings.Contains(err.Error(), "out of range (have 2)") {
+			t.Fatalf("RenderAWG(%d): want out of range error, got %v", badIdx, err)
+		}
+	}
+
+	noAWG := *baseView
+	noAWG.Entries = slices.DeleteFunc(slices.Clone(baseView.Entries), func(e bundle.EntryPoint) bool { return e.Transport.Protocol == ProtoAWG })
+	if _, err := RenderAWG(&noAWG, baseCreds, 0); err == nil || !strings.Contains(err.Error(), "no awg entries") {
+		t.Fatalf("RenderAWG on view without AWG: want no awg entries error, got %v", err)
+	}
+}
+
 func TestXrayAndClashNeverEmitInsecure(t *testing.T) {
 	f := newFixture(t)
 	out := compileAll(t, f, f.state(t, f.ops), tNow)

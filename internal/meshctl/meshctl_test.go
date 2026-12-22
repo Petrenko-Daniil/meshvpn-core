@@ -1320,6 +1320,97 @@ func TestSubExportReal(t *testing.T) {
 	}
 }
 
+func TestSubExportAWGIndex(t *testing.T) {
+	nowMs := int64(1_700_000_000_000)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	_, _, userIDHex, devIDHex, _ := setupExportTestNetwork(t, stateDir, nowMs)
+	nowMs += 10_000
+
+	// Add a second node with an AWG endpoint on port 51821.
+	nodeSignPriv, _, err := GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeSignPub := nodeSignPriv.Public()
+	_, nodeBoxPub, err := crypto.GenerateBoxKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, awgPub, err := crypto.GenerateBoxKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "--json",
+		"node", "add",
+		"--sign-key", hex.EncodeToString(nodeSignPub[:]),
+		"--box-key", hex.EncodeToString(nodeBoxPub[:]),
+		"--role", "entry,exit",
+		"--overlay", "100.64.0.11",
+		"--endpoint", "ref=ep-awg2,addr=192.0.2.11,port=51821,profile=awg-main,bucket=default",
+		"--region", "US",
+		"--awg-key", hex.EncodeToString(awgPub[:]),
+		"--awg-ipv6-pool", "fd6d:6573:6877::/64",
+		"--awg-obfs", "jc=5", "--awg-obfs", "jmin=9", "--awg-obfs", "jmax=60"); err != nil {
+		t.Fatalf("second node add failed: %v\nstderr: %s", err, errOut)
+	}
+	nowMs += 1000
+
+	// Default export returns exactly one [Interface] section.
+	firstOut, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export",
+		"--user", userIDHex, "--device", devIDHex, "--format", "awg")
+	if err != nil {
+		t.Fatalf("sub export awg default failed: %v\nstderr: %s", err, errOut)
+	}
+	if n := strings.Count(firstOut, "[Interface]"); n != 1 {
+		t.Fatalf("default awg export emitted %d [Interface] sections, want 1:\n%s", n, firstOut)
+	}
+
+	// Selecting index 0 matches default; index 1 returns the other AWG entry.
+	idx0Out, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export",
+		"--user", userIDHex, "--device", devIDHex, "--format", "awg", "--awg-index", "0")
+	if err != nil {
+		t.Fatalf("sub export awg index 0 failed: %v\nstderr: %s", err, errOut)
+	}
+	if idx0Out != firstOut {
+		t.Fatalf("--awg-index 0 differs from default:\n0:\n%s\ndefault:\n%s", idx0Out, firstOut)
+	}
+	idx1Out, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export",
+		"--user", userIDHex, "--device", devIDHex, "--format", "awg", "--awg-index", "1")
+	if err != nil {
+		t.Fatalf("sub export awg index 1 failed: %v\nstderr: %s", err, errOut)
+	}
+	if n := strings.Count(idx1Out, "[Interface]"); n != 1 {
+		t.Fatalf("awg export index 1 emitted %d [Interface] sections, want 1:\n%s", n, idx1Out)
+	}
+	if idx1Out == firstOut {
+		t.Fatalf("awg export index 0 and 1 are identical:\n%s", idx1Out)
+	}
+	if !strings.Contains(firstOut+idx1Out, "192.0.2.10:51820") || !strings.Contains(firstOut+idx1Out, "192.0.2.11:51821") {
+		t.Fatalf("expected both endpoints across indices 0 and 1:\n0:\n%s\n1:\n%s", firstOut, idx1Out)
+	}
+
+	// Out-of-range, negative, and non-awg indices fail clearly.
+	if _, _, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export",
+		"--user", userIDHex, "--device", devIDHex, "--format", "awg", "--awg-index", "2"); err == nil || !strings.Contains(err.Error(), "out of range (have 2)") {
+		t.Fatalf("want out of range error for index 2, got %v", err)
+	}
+	if _, _, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export",
+		"--user", userIDHex, "--device", devIDHex, "--format", "awg", "--awg-index", "-1"); err == nil || !strings.Contains(err.Error(), ">= 0") {
+		t.Fatalf("want negative index error, got %v", err)
+	}
+	if _, _, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export",
+		"--user", userIDHex, "--device", devIDHex, "--format", "links", "--awg-index", "1"); err == nil || !strings.Contains(err.Error(), `only supported for format "awg"`) {
+		t.Fatalf("want format mismatch error, got %v", err)
+	}
+}
+
 func TestSyncPushAndAuthoritySecretsExport(t *testing.T) {
 	nowMs := int64(1_700_000_000_000)
 	stateDir := filepath.Join(t.TempDir(), "state")

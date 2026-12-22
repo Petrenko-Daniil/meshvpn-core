@@ -231,6 +231,11 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 // RenderSubscription renders a single third-party subscription format from a
 // device view and credentials. It returns a clear error if the format is
 // unknown or if no entry in the view can be expressed in that format.
+//
+// For format "awg", only the first AmneziaWG entry (in view entry ref order)
+// is returned because wg-quick and Amnezia allow a single [Interface] section
+// per .conf file. Callers needing other entries should use RenderAWG or read
+// Subscribe(v, c).AWG directly.
 func RenderSubscription(v *bundle.ClientView, c *bundle.DeviceCreds, format string) ([]byte, error) {
 	if format == "" {
 		format = "links"
@@ -264,17 +269,31 @@ func RenderSubscription(v *bundle.ClientView, c *bundle.DeviceCreds, format stri
 		}
 		return sub.Clash, nil
 	case "awg":
-		if len(sub.AWG) == 0 {
-			return nil, noEntriesError("awg", sub.awgSkip)
-		}
-		confs := make([]string, len(sub.AWG))
-		for i, cfg := range sub.AWG {
-			confs[i] = cfg.Conf
-		}
-		return []byte(strings.Join(confs, "\n")), nil
+		return selectAWG(sub, 0)
 	default:
 		return nil, fmt.Errorf("compile: unsupported subscription format %q", format)
 	}
+}
+
+// RenderAWG renders the AmneziaWG .conf at the 0-based index (in view entry
+// ref order). Each returned document contains a single [Interface] section.
+// Callers needing all entries and their names can read Subscribe(v, c).AWG.
+func RenderAWG(v *bundle.ClientView, c *bundle.DeviceCreds, index int) ([]byte, error) {
+	sub, err := Subscribe(v, c)
+	if err != nil {
+		return nil, err
+	}
+	return selectAWG(sub, index)
+}
+
+func selectAWG(sub *Subscription, index int) ([]byte, error) {
+	if len(sub.AWG) == 0 {
+		return nil, noEntriesError("awg", sub.awgSkip)
+	}
+	if index < 0 || index >= len(sub.AWG) {
+		return nil, fmt.Errorf("compile: awg index %d out of range (have %d)", index, len(sub.AWG))
+	}
+	return []byte(sub.AWG[index].Conf), nil
 }
 
 func noEntriesError(format string, reasons []string) error {

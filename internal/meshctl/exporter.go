@@ -50,10 +50,13 @@ type BundleExportRequest struct {
 // SubExportRequest carries the inputs needed by core/compile to render a
 // third-party subscription payload (spec/proto/authority/README.md §4.5).
 type SubExportRequest struct {
-	NetworkID  chain.Hash
-	UserID     []byte
-	DeviceID   []byte
-	Format     string
+	NetworkID chain.Hash
+	UserID    []byte
+	DeviceID  []byte
+	Format    string
+	// AWGIndex selects the 0-based AmneziaWG entry (in view entry ref order)
+	// when Format is "awg". Must be 0 for other formats.
+	AWGIndex   int
 	State      *oplog.State
 	MasterKey  []byte
 	NowUnixSec uint64
@@ -339,6 +342,9 @@ func (CompileExporter) ExportSubscription(ctx context.Context, req SubExportRequ
 	if err := checkSubFormat(format); err != nil {
 		return nil, err
 	}
+	if err := checkSubAWGIndex(format, req.AWGIndex); err != nil {
+		return nil, err
+	}
 	if req.State == nil {
 		return nil, errors.New("sub export: nil materialized state")
 	}
@@ -383,7 +389,12 @@ func (CompileExporter) ExportSubscription(ctx context.Context, req SubExportRequ
 	if err != nil {
 		return nil, fmt.Errorf("sub export: %w", err)
 	}
-	raw, err := compile.RenderSubscription(view, dc, format)
+	var raw []byte
+	if format == "awg" {
+		raw, err = compile.RenderAWG(view, dc, req.AWGIndex)
+	} else {
+		raw, err = compile.RenderSubscription(view, dc, format)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("sub export: %w", err)
 	}
@@ -394,6 +405,16 @@ func (CompileExporter) ExportSubscription(ctx context.Context, req SubExportRequ
 func checkSubFormat(format string) error {
 	if !slices.Contains(SupportedSubscriptionFormats, format) {
 		return fmt.Errorf("sub export: unsupported format %q (supported: %s)", format, strings.Join(SupportedSubscriptionFormats, ", "))
+	}
+	return nil
+}
+
+func checkSubAWGIndex(format string, index int) error {
+	if index < 0 {
+		return fmt.Errorf("sub export: awg index %d must be >= 0", index)
+	}
+	if index != 0 && format != "awg" {
+		return fmt.Errorf("sub export: awg-index is only supported for format \"awg\", got %q", format)
 	}
 	return nil
 }
@@ -476,6 +497,9 @@ func (UnimplementedExporter) ExportSubscription(_ context.Context, req SubExport
 		return nil, fmt.Errorf("sub export: device_id length %d exceeds 32 bytes", len(req.DeviceID))
 	}
 	if err := checkSubFormat(req.Format); err != nil {
+		return nil, err
+	}
+	if err := checkSubAWGIndex(req.Format, req.AWGIndex); err != nil {
 		return nil, err
 	}
 	return nil, fmt.Errorf("sub export: %w", ErrNotImplemented)

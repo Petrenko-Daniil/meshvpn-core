@@ -179,15 +179,6 @@ func writeFile0600Exclusive(path string, data []byte) error {
 	return nil
 }
 
-func syncDir(dir string) {
-	f, err := os.Open(dir) //nolint:gosec // G304: parent directory of target file
-	if err != nil {
-		return
-	}
-	_ = f.Sync()
-	_ = f.Close()
-}
-
 func checkKeyFilePerms(path string, warn io.Writer) error {
 	info, err := os.Stat(path)
 	if err != nil {

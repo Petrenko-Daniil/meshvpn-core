@@ -145,6 +145,9 @@ func CheckView(v *ClientView) error {
 		}
 		switch {
 		case hasHops:
+			if len(p.Hops) == 0 {
+				return fail(CodeBadPath)
+			}
 			hops := map[string]bool{}
 			for _, h := range p.Hops {
 				if hops[string(h)] {

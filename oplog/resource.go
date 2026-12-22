@@ -575,10 +575,7 @@ func (e *Evaluator) ownerOK(op *Op, deps []*Op) bool {
 			return true
 		}
 		m, _ := uintKeyed(sel)
-		if l, _ := m[uint64(2)].([]any); len(l) > 0 {
-			return false
-		}
-		if l, _ := m[uint64(3)].([]any); len(l) > 0 {
+		if has(m, 2) || has(m, 3) {
 			return false
 		}
 		ids, _ := m[uint64(1)].([]any)

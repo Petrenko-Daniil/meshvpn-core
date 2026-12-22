@@ -391,3 +391,42 @@ func TestSeatProjectionRules(t *testing.T) {
 		}
 	})
 }
+
+func TestOwnRejectsEmptyTagsAndKindsInResourceSelector(t *testing.T) {
+	f := newResFixture(t)
+	ownKey := keyIDOf(f.own)
+	resNonce := bytes.Repeat([]byte{0x11}, 16)
+	resID := CreatorID(LabelResourceID, ownKey, resNonce)
+	resOp := f.op(t, f.own, EntityResource, resID, ActionPut, map[uint64]any{
+		ResourceLabel:      "own-res",
+		ResourceKind:       uint64(1),
+		ResourceCreatorKey: ownKey,
+		ResourceIDNonce:    resNonce,
+	}, 1)
+
+	for _, tc := range []struct {
+		name  string
+		etype uint8
+		label string
+		sel   map[uint64]any
+	}{
+		{"policy empty tags", EntityResourcePolicy, LabelPolicyID, map[uint64]any{1: [][]byte{resID}, 2: []string{}}},
+		{"policy empty kinds", EntityResourcePolicy, LabelPolicyID, map[uint64]any{1: [][]byte{resID}, 3: []uint64{}}},
+		{"pool empty tags", EntityQuotaPool, LabelPoolID, map[uint64]any{1: [][]byte{resID}, 2: []string{}}},
+		{"pool empty kinds", EntityQuotaPool, LabelPoolID, map[uint64]any{1: [][]byte{resID}, 3: []uint64{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nonce := bytes.Repeat([]byte{0x22}, 16)
+			id := CreatorID(tc.label, ownKey, nonce)
+			op := f.op(t, f.own, tc.etype, id, ActionPut, map[uint64]any{
+				PolicyResources:  tc.sel,
+				PolicyCreatorKey: ownKey,
+				PolicyIDNonce:    nonce,
+			}, 2, resOp.h)
+			_, st := f.eval(t, 10, resOp, op)
+			if got := st[op.h]; got != "not_owner" {
+				t.Fatalf("status = %q, want not_owner", got)
+			}
+		})
+	}
+}

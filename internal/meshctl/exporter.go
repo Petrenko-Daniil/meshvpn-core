@@ -288,13 +288,13 @@ func exportNodeBundle(
 		NotAfter:  req.NotAfterHLC,
 		Chain:     req.ChainAUMs,
 		ChainHead: bytes.Clone(req.ChainHead[:]),
-		Ops:       filterNodeOps(req.OpSet, nodeID),
+		Ops:       filterNodeOps(req.OpSet),
 		NodeKeys:  []bundle.NodeKeyBox{nk},
 		NodeSlots: slots,
 	}, nil
 }
 
-func filterNodeOps(set *oplog.Set, nodeID []byte) [][]byte {
+func filterNodeOps(set *oplog.Set) [][]byte {
 	if set == nil {
 		return nil
 	}
@@ -311,13 +311,10 @@ func filterNodeOps(set *oplog.Set, nodeID []byte) [][]byte {
 		if op.Body.Entity.Type == oplog.EntityUser || op.Body.Entity.Type == oplog.EntityDevice {
 			continue
 		}
+		// Node bundles carry no AwgLease history (issue #27): a node gets its
+		// AWG addresses through NodeSlots, not through lease ops.
 		if op.Body.Entity.Type == oplog.EntityAwgLease {
-			if leaseNode, has := op.Body.Fields[oplog.AwgLeaseNode]; has {
-				var ln []byte
-				if cbor.Unmarshal(leaseNode, &ln) == nil && !bytes.Equal(ln, nodeID) {
-					continue
-				}
-			}
+			continue
 		}
 		out = append(out, copies[0])
 	}

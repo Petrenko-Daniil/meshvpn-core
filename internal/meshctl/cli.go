@@ -948,6 +948,11 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 		if help, err := parseSubFlags(fs, a.Stderr, rest); err != nil || help {
 			return err
 		}
+		// The flag package stops at the first positional, so any flag written
+		// after the URL would be silently ignored. Refuse it instead.
+		if fs.NArg() > 1 || (fs.NArg() == 1 && *urlStr != "") {
+			return &exitCodeError{code: 2, msg: "authority add: unexpected argument(s); put flags before the URL"}
+		}
 		if *urlStr == "" && fs.NArg() > 0 {
 			*urlStr = fs.Arg(0)
 		}
@@ -1005,6 +1010,9 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 		if help, err := parseSubFlags(fs, a.Stderr, rest); err != nil || help {
 			return err
 		}
+		if fs.NArg() > 1 || (fs.NArg() == 1 && *urlStr != "") {
+			return &exitCodeError{code: 2, msg: "authority remove: unexpected argument(s); put flags before the URL"}
+		}
 		if *urlStr == "" && fs.NArg() > 0 {
 			*urlStr = fs.Arg(0)
 		}
@@ -1024,6 +1032,9 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 			if ep.URL != *urlStr {
 				kept = append(kept, ep)
 			}
+		}
+		if len(kept) == len(w.Config.Authorities) {
+			return fmt.Errorf("no configured authority with URL %s", *urlStr)
 		}
 		w.Config.Authorities = kept
 		if err := w.SaveConfig(); err != nil {

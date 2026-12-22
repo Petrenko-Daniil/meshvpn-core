@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strconv"
 	"testing"
 
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/env"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/spec/vectors"
 )
@@ -563,4 +565,244 @@ func checkDigestOrErr(t *testing.T, c vectors.Case, got crypto.Hash, err error) 
 	if !bytes.Equal(got[:], want) {
 		t.Fatalf("digest = %x, want %s", got, want)
 	}
+}
+
+func TestVectorsSyncLimits(t *testing.T) {
+	f := newTestFixture(t)
+	st := NewMemStore()
+	for _, raw := range f.aumRaw {
+		if _, _, err := st.AddAUM(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auth := NewAuthority(AuthorityConfig{
+		NetworkID: f.netID,
+		Store:     st,
+	})
+	head, _ := st.ChainHead()
+	treeDig, _ := st.ChainTreeDigest()
+	opsDig, _ := st.OpsDigest()
+	fakeHash := bytes.Repeat([]byte{0xab}, crypto.HashSize)
+
+	makeIDs := func(n int) [][]byte {
+		if n == 0 {
+			return nil
+		}
+		out := make([][]byte, n)
+		for i := range out {
+			var h [32]byte
+			h[0] = byte(i >> 8)
+			h[1] = byte(i)
+			out[i] = bytes.Clone(h[:])
+		}
+		return out
+	}
+	makeRanges := func(n int) []AuthorRange {
+		if n == 0 {
+			return nil
+		}
+		out := make([]AuthorRange, n)
+		for i := range out {
+			var k [32]byte
+			k[0] = byte(i >> 8)
+			k[1] = byte(i)
+			out[i] = AuthorRange{Key: bytes.Clone(k[:]), Incarnation: 1, AfterSeq: 0}
+		}
+		return out
+	}
+
+	vectors.MustLoad(t, "authority/sync_limits").Run(t, func(t *testing.T, c vectors.Case) {
+		var kind string
+		c.MustInput(t, "kind", &kind)
+		wantCode, isErr := c.ExpectError()
+		if !isErr {
+			t.Fatalf("expected negative vector error code")
+		}
+
+		switch kind {
+		case "sync_ops_limits":
+			var target string
+			var aumCount, opCount, rangeCount int
+			var skipHash vectors.Hex
+			c.MustInput(t, "target", &target)
+			c.MustInput(t, "aum_ids_count", &aumCount)
+			c.MustInput(t, "op_ids_count", &opCount)
+			c.MustInput(t, "ranges_count", &rangeCount)
+			c.MustInput(t, "range_skip_hash", &skipHash)
+
+			req := &SyncOpsRequest{
+				Version:   ProtocolVersion,
+				NetworkID: bytes.Clone(f.netID[:]),
+			}
+			switch target {
+			case "request":
+				req.AUMIDs = makeIDs(aumCount)
+				req.OpIDs = makeIDs(opCount)
+				req.Ranges = makeRanges(rangeCount)
+			case "cursor":
+				curBytes, err := cbor.Marshal(syncOpsCursor{
+					AUMIDs:        makeIDs(aumCount),
+					OpIDs:         makeIDs(opCount),
+					Ranges:        makeRanges(rangeCount),
+					RangeSkipHash: skipHash,
+				})
+				if err != nil {
+					t.Fatalf("marshal cursor: %v", err)
+				}
+				req.Cursor = curBytes
+			default:
+				t.Fatalf("unknown target %q", target)
+			}
+
+			_, err := auth.SyncOps(Caller{Role: CallerPeerAuthority, ID: "peer"}, req)
+			if err == nil {
+				t.Fatalf("expected error %q, got nil", wantCode)
+			}
+			if got := Code(err); got != wantCode {
+				t.Fatalf("got error code %q (%v), want %q", got, err, wantCode)
+			}
+
+		case "sync_cursor_progress":
+			var phase string
+			var cur, nxt vectors.Hex
+			var itemsCount, missingCount int
+			c.MustInput(t, "phase", &phase)
+			c.MustInput(t, "cursor", &cur)
+			c.MustInput(t, "next_cursor", &nxt)
+			c.MustInput(t, "items_count", &itemsCount)
+			c.MustInput(t, "missing_count", &missingCount)
+
+			calls := 0
+			tr := &fakeSyncTransport{
+				digestFn: func(_ env.NodeID, _ *SyncDigestRequest, cb func(*SyncDigestResponse, error)) {
+					calls++
+					if calls > 2 {
+						cb(nil, fmt.Errorf("cursor loop detected after %d calls", calls))
+						return
+					}
+					resp := &SyncDigestResponse{
+						Version:         ProtocolVersion,
+						NetworkID:       bytes.Clone(f.netID[:]),
+						ChainHead:       bytes.Clone(head[:]),
+						ChainTreeDigest: bytes.Clone(treeDig[:]),
+						OpsDigest:       bytes.Clone(opsDig[:]),
+						NextCursor:      bytes.Clone(nxt),
+					}
+					switch phase {
+					case "summary":
+						for range itemsCount {
+							resp.Authors = append(resp.Authors, AuthorFrontier{
+								Key: fakeHash, Incarnation: 1, ContiguousSeq: 1, MaxSeq: 1, MaxHLC: 1, FrontierHash: fakeHash,
+							})
+						}
+					case "chain":
+						for range itemsCount {
+							resp.ChainEntries = append(resp.ChainEntries, ChainDigestEntry{AUMHash: fakeHash, SigsHash: fakeHash})
+						}
+					case "buckets":
+						for i := range itemsCount {
+							resp.Buckets = append(resp.Buckets, BucketDigest{Prefix: []byte{byte(i + 1)}, Count: 1, Hash: fakeHash})
+						}
+					case "hashes":
+						for range itemsCount {
+							resp.Hashes = append(resp.Hashes, OpDigestEntry{OpHash: fakeHash, CopiesHash: fakeHash})
+						}
+					}
+					cb(resp, nil)
+				},
+				opsFn: func(_ env.NodeID, _ *SyncOpsRequest, cb func(*SyncOpsResponse, error)) {
+					calls++
+					if calls > 2 {
+						cb(nil, fmt.Errorf("cursor loop detected after %d calls", calls))
+						return
+					}
+					resp := &SyncOpsResponse{
+						Version:    ProtocolVersion,
+						NetworkID:  bytes.Clone(f.netID[:]),
+						NextCursor: bytes.Clone(nxt),
+					}
+					switch phase {
+					case "aums":
+						for range itemsCount {
+							resp.AUMs = append(resp.AUMs, f.aumRaw[0])
+						}
+					case "ops", "ranges":
+						for range itemsCount {
+							resp.Ops = append(resp.Ops, []byte{0xa1, 0x01, 0x01})
+						}
+					}
+					for range missingCount {
+						resp.MissingIDs = append(resp.MissingIDs, fakeHash)
+					}
+					cb(resp, nil)
+				},
+			}
+
+			ps := NewPeerSession(f.netID, "peer", st, tr)
+			var res Result
+			ps.onDone = func(r Result) { res = r }
+			switch phase {
+			case "summary":
+				ps.fetchSummary(cur)
+			case "chain":
+				ps.fetchChainDigest(cur)
+			case "buckets":
+				ps.bucketQueue = [][]byte{nil}
+				ps.nextBucketPrefix(cur)
+			case "hashes":
+				ps.hashesQueue = [][]byte{nil}
+				ps.nextHashPrefix(cur)
+			case "aums":
+				ps.pullNextAUMBatch(cur)
+			case "ops":
+				ps.pullNextOpBatch(cur)
+			case "ranges":
+				ps.pullRanges(nil, cur)
+			default:
+				t.Fatalf("unknown phase %q", phase)
+			}
+			if res.Err == nil {
+				t.Fatalf("expected error %q, got nil (calls=%d)", wantCode, calls)
+			}
+			if got := Code(res.Err); got != wantCode {
+				t.Fatalf("got error code %q (%v), want %q", got, res.Err, wantCode)
+			}
+
+		case "bucket_prefix":
+			var qp, bp vectors.Hex
+			c.MustInput(t, "query_prefix", &qp)
+			c.MustInput(t, "bucket_prefix", &bp)
+
+			tr := &fakeSyncTransport{
+				digestFn: func(_ env.NodeID, _ *SyncDigestRequest, cb func(*SyncDigestResponse, error)) {
+					cb(&SyncDigestResponse{
+						Version:         ProtocolVersion,
+						NetworkID:       bytes.Clone(f.netID[:]),
+						ChainHead:       bytes.Clone(head[:]),
+						ChainTreeDigest: bytes.Clone(treeDig[:]),
+						OpsDigest:       bytes.Clone(opsDig[:]),
+						Buckets: []BucketDigest{{
+							Prefix: bytes.Clone(bp),
+							Count:  1,
+							Hash:   fakeHash,
+						}},
+					}, nil)
+				},
+			}
+			ps := NewPeerSession(f.netID, "peer", st, tr)
+			var res Result
+			ps.onDone = func(r Result) { res = r }
+			ps.bucketQueue = [][]byte{bytes.Clone(qp)}
+			ps.nextBucketPrefix(nil)
+			if res.Err == nil {
+				t.Fatalf("expected error %q, got nil", wantCode)
+			}
+			if got := Code(res.Err); got != wantCode {
+				t.Fatalf("got error code %q (%v), want %q", got, res.Err, wantCode)
+			}
+
+		default:
+			t.Fatalf("unknown sync_limits kind %q", kind)
+		}
+	})
 }

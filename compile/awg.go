@@ -2,6 +2,7 @@ package compile
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net/netip"
 
 	"meshvpn.local/core/creds"
@@ -54,19 +55,18 @@ func resolveAWG(n *Node, leases []Lease) (*awgAddrs, error) {
 		}
 		return zero
 	}
-	var ls []creds.Lease
-	a.leases = map[creds.Peer]*Lease{}
+	ls := make([]creds.Lease, 0, len(leases))
+	a.leases = make(map[creds.Peer]*Lease)
 	for i := range leases {
 		l := &leases[i]
-		if !bytes.Equal(l.Node, n.ID) || len(l.UID) != creds.UIDSize || !n.AWG.Pool4.Contains(l.IPv4) {
-			continue
+		if !bytes.Equal(l.Node, n.ID) || len(l.UID) != creds.UIDSize ||
+			l.Slot > creds.MaxInt || l.SlotGen > creds.MaxInt || l.HLC > creds.MaxInt ||
+			!l.IPv4.Is4() || !n.AWG.Pool4.Contains(l.IPv4) || isReservedV4(l.IPv4) {
+			continue // reserved address, outside pool, or out-of-range counter: pins nothing
 		}
 		cl := creds.Lease{
 			OpHash: or32(l.OpHash), HLC: l.HLC, Author: or32(l.Author),
 			UID: l.UID, D: l.Slot, CD: l.SlotGen, IPv4: l.IPv4, Anchored: l.Anchored,
-		}
-		if _, _, err := pool.Resolve([]creds.Lease{cl}); err != nil {
-			continue // reserved address or out-of-range counter: pins nothing
 		}
 		ls = append(ls, cl)
 		pk := peerOf(l.UID, l.Slot, l.SlotGen)
@@ -87,6 +87,12 @@ func resolveAWG(n *Node, leases []Lease) (*awgAddrs, error) {
 		a.conflicts[c.Peer] = c
 	}
 	return a, nil
+}
+
+func isReservedV4(a netip.Addr) bool {
+	b := a.As4()
+	host := binary.BigEndian.Uint16(b[2:])
+	return host == 0x0000 || host == 0x0001 || host == 0xffff
 }
 
 // laterLease orders leases of one peer by (HLC, author, op hash).

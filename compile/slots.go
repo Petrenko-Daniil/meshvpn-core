@@ -28,13 +28,18 @@ type slotRec struct {
 	dev  *Device
 }
 
+type slotKey struct {
+	user [creds.UserIDSize]byte
+	slot uint64
+}
+
 // activeSlots lists the device slots that hold credentials: devices whose
 // user exists, is active and has a 16-byte id (spec/oplog §5 "user_id
 // length"). When two devices of one user claim the same slot d, the device
 // with the smallest id keeps it. The result is sorted by (user id, d).
 func activeSlots(st *State, x *index) []slotRec {
-	seen := map[string]bool{}
-	var out []slotRec
+	seen := make(map[slotKey]bool, len(st.Devices))
+	out := make([]slotRec, 0, len(st.Devices))
 	devs := make([]*Device, len(st.Devices))
 	for i := range st.Devices {
 		devs[i] = &st.Devices[i]
@@ -45,7 +50,9 @@ func activeSlots(st *State, x *index) []slotRec {
 		if u == nil || !u.Active() || len(u.ID) != creds.UserIDSize {
 			continue
 		}
-		k := fmt.Sprintf("%x/%d", u.ID, d.Slot)
+		var k slotKey
+		copy(k.user[:], u.ID)
+		k.slot = d.Slot
 		if seen[k] {
 			continue
 		}

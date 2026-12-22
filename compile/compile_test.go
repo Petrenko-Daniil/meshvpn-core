@@ -187,9 +187,30 @@ func TestRevokedSlotDisappears(t *testing.T) {
 func TestSuspendedAndUnknownDevices(t *testing.T) {
 	f := newFixture(t)
 	st := f.state(t, f.ops)
+	bc := must(NewBundleCompiler(st, f.sec, fixtureView(), tNow))
 	for _, d := range [][]byte{devC, devE, []byte("nope")} {
 		if _, _, err := DeviceBundle(st, f.sec, d, fixtureView(), tNow); !errors.Is(err, ErrNoDevice) {
 			t.Fatalf("device %s: %v", d, err)
+		}
+		if _, _, err := bc.Compile(d); !errors.Is(err, ErrNoDevice) {
+			t.Fatalf("compiler device %s: %v", d, err)
+		}
+	}
+}
+
+func TestBundleCompilerMatchesDeviceBundle(t *testing.T) {
+	f := newFixture(t)
+	st := f.state(t, f.ops)
+	vin := fixtureView()
+	bc := must(NewBundleCompiler(st, f.sec, vin, tNow))
+	for _, d := range [][]byte{devA, devB, devD, devF} {
+		v1, c1, err1 := DeviceBundle(st, f.sec, d, vin, tNow)
+		v2, c2, err2 := bc.Compile(d)
+		if !errors.Is(err1, err2) {
+			t.Fatalf("device %s: err %v != %v", d, err1, err2)
+		}
+		if !bytes.Equal(jsonOf(v1), jsonOf(v2)) || !bytes.Equal(jsonOf(c1), jsonOf(c2)) {
+			t.Fatalf("device %s: BundleCompiler output differs from DeviceBundle", d)
 		}
 	}
 }

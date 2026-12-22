@@ -249,12 +249,13 @@ func scanForbidden(raw json.RawMessage) error {
 		switch t := v.(type) {
 		case map[string]any:
 			for k, c := range t {
+				lk := strings.ToLower(k)
 				switch {
-				case k == "detour" || k == "proxySettings" || k == "dialerProxy":
+				case lk == "detour" || lk == "proxysettings" || lk == "dialerproxy" || lk == "dialer-proxy":
 					if c != nil && c != "" {
 						chain = true
 					}
-				case strings.HasSuffix(k, "_path") || k == "certificateFile" || k == "keyFile":
+				case strings.HasSuffix(lk, "_path") || lk == "certificatefile" || lk == "keyfile" || lk == "certificate_file" || lk == "key_file":
 					if c != nil && c != "" {
 						path = true
 					}
@@ -294,8 +295,13 @@ func (p *parser) parseJSON(data []byte) error {
 	}
 	var outbounds []json.RawMessage
 	addConfig := func(m map[string]any, raw json.RawMessage) error {
-		for _, k := range remoteIncludeKeys {
-			if _, ok := m[k]; ok {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if slices.Contains(remoteIncludeKeys, strings.ToLower(k)) {
 				return docErr(ErrRemoteInclude, "key %q", k)
 			}
 		}

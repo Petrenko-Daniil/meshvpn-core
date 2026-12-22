@@ -23,10 +23,18 @@ var fixedForbidden = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"), // reserved, includes 255.255.255.255
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64 (RFC 8215)
 	netip.MustParsePrefix("fc00::/7"),
 	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("ff00::/8"),
 }
+
+var (
+	prefixV4Compat = netip.MustParsePrefix("::/96")
+	prefixNAT64WK  = netip.MustParsePrefix("64:ff9b::/96")
+	prefix6to4     = netip.MustParsePrefix("2002::/16")
+	prefixTeredo   = netip.MustParsePrefix("2001:0000::/32")
+)
 
 // addrForbidden reports whether a literal address is in a forbidden range.
 func addrForbidden(a netip.Addr, extra []netip.Prefix) bool {
@@ -42,6 +50,19 @@ func addrForbidden(a netip.Addr, extra []netip.Prefix) bool {
 	for _, p := range extra {
 		if p.Contains(a) {
 			return true
+		}
+	}
+	if a.Is6() {
+		b := a.As16()
+		switch {
+		case prefixV4Compat.Contains(a), prefixNAT64WK.Contains(a):
+			return addrForbidden(netip.AddrFrom4([4]byte(b[12:16])), extra)
+		case prefix6to4.Contains(a):
+			return addrForbidden(netip.AddrFrom4([4]byte(b[2:6])), extra)
+		case prefixTeredo.Contains(a):
+			srv := netip.AddrFrom4([4]byte(b[4:8]))
+			cli := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+			return addrForbidden(srv, extra) || addrForbidden(cli, extra)
 		}
 	}
 	return false

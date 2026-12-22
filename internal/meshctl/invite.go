@@ -126,14 +126,14 @@ func EncodeInviteURI(inv *Invite) (string, error) {
 // authorities. An endpoint without a pin is refused unless webPKI is set.
 func InviteAuthorities(eps []AuthorityEndpoint, webPKI bool) ([]InviteAuthority, error) {
 	if len(eps) == 0 {
-		return nil, errors.New("no authorities configured (run 'meshctl authority add --url URL --sign-key HEX' or pass --authority)")
+		return nil, errors.New("no authorities configured (run 'meshctl authority add --url URL --sign-key HEX' or pass --authority 'URL|signkey=HEX')")
 	}
 	out := make([]InviteAuthority, 0, len(eps))
 	for _, ep := range eps {
 		a := InviteAuthority{URL: ep.URL, PinKey: ep.SignKey, PinID: ep.NodeID}
 		if a.PinKey == "" && a.PinID == "" {
 			if !webPKI {
-				return nil, fmt.Errorf("authority %s has no pinned sign_key or node_id; pin it with 'meshctl authority add --url %s --sign-key HEX' or pass --webpki for a CA-verified listener", ep.URL, ep.URL)
+				return nil, fmt.Errorf("authority %s has no pinned sign_key or node_id; pin it with 'meshctl authority add --url %s --sign-key HEX' (use sign_key from 'meshd init-keys'), override once with --authority '%s|signkey=HEX', or pass --webpki only if the listener uses a CA-trusted TLS certificate", ep.URL, ep.URL, ep.URL)
 			}
 			a.WebPKI = true
 		}

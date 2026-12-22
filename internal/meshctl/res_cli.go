@@ -147,7 +147,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -415,7 +415,7 @@ func (a *App) cmdResAssign(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}

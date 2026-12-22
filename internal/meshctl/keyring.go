@@ -35,7 +35,7 @@ const (
 
 // ErrPassphraseRequired is returned when reading an encrypted key file without
 // a passphrase, or when wrong passphrase fails decryption.
-var ErrPassphraseRequired = errors.New("passphrase required for encrypted key file")
+var ErrPassphraseRequired = errors.New("passphrase required for encrypted key file (pass --passphrase-file <path> or set MESHCTL_PASSPHRASE)")
 
 // OwnerSecrets holds the offline owner (root) key material and master_secret.
 // It never prints or logs secret bytes.

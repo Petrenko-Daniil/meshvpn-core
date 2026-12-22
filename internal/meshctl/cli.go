@@ -84,6 +84,7 @@ func (s *stringSliceFlag) Set(v string) error {
 type globalOpts struct {
 	stateDir       string
 	passphraseFile string
+	noPassphrase   bool
 	adminKey       string
 	authorities    stringSliceFlag
 	offline        bool
@@ -93,10 +94,21 @@ type globalOpts struct {
 func (g *globalOpts) register(fs *flag.FlagSet) {
 	fs.StringVar(&g.stateDir, "state-dir", g.stateDir, "path to meshctl state directory (default $XDG_CONFIG_HOME/meshctl)")
 	fs.StringVar(&g.passphraseFile, "passphrase-file", g.passphraseFile, "path to file containing key encryption passphrase")
+	fs.BoolVar(&g.noPassphrase, "no-passphrase", g.noPassphrase, "do not use a passphrase (init stores keys unencrypted, mode 0600; other commands ignore MESHCTL_PASSPHRASE)")
 	fs.StringVar(&g.adminKey, "admin-key", g.adminKey, "admin key_id hex to sign ops with (defaults to active_admin)")
 	fs.Var(&g.authorities, "authority", "authority endpoint URL (optionally url|signkey=<hex> or url|nodeid=<hex>; repeatable)")
 	fs.BoolVar(&g.offline, "offline", g.offline, "do not contact authorities; start a new incarnation for signed ops")
 	fs.BoolVar(&g.jsonOut, "json", g.jsonOut, "output machine-readable JSON")
+}
+
+func (g *globalOpts) resolvePassphrase() ([]byte, error) {
+	if g.noPassphrase && g.passphraseFile != "" {
+		return nil, &exitCodeError{code: 2, msg: "--no-passphrase cannot be combined with --passphrase-file"}
+	}
+	if g.noPassphrase {
+		return nil, nil
+	}
+	return ResolvePassphrase(g.passphraseFile)
 }
 
 func (g *globalOpts) resolvedStateDir() (string, error) {
@@ -253,6 +265,7 @@ Commands:
 Global flags:
   --state-dir <dir>         State directory (default $XDG_CONFIG_HOME/meshctl or $MESHCTL_STATE_DIR)
   --passphrase-file <path>  File containing keyring encryption passphrase (or $MESHCTL_PASSPHRASE)
+  --no-passphrase           Do not use a passphrase (init stores keys unencrypted, mode 0600)
   --admin-key <key-id>      Admin key_id hex to sign operations with
   --authority <url>         Authority HTTPS URL (repeatable; optional |signkey=<hex> or |nodeid=<hex>)
   --offline                 Operate offline without contacting authorities
@@ -287,7 +300,6 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	overlayPrefix := fs.String("overlay-prefix", "100.64.0.0/10", "overlay network CIDR prefix")
 	adminLabel := fs.String("admin-label", "admin", "label for initial admin key")
 	recoveryCount := fs.Int("recovery", 0, "number of recovery keys to generate (0..10)")
-	noPassphrase := fs.Bool("no-passphrase", false, "store owner key unencrypted (mode 0600, emits warning)")
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
 		return err
 	}
@@ -296,15 +308,9 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	if *noPassphrase && g.passphraseFile != "" {
-		return &exitCodeError{code: 2, msg: "--no-passphrase cannot be combined with --passphrase-file"}
-	}
-	var pass []byte
-	if !*noPassphrase {
-		pass, err = ResolvePassphrase(g.passphraseFile)
-		if err != nil {
-			return err
-		}
+	pass, err := g.resolvePassphrase()
+	if err != nil {
+		return err
 	}
 
 	ts := hlc.New(a.Now(), 0)
@@ -317,6 +323,9 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	auths, err := g.resolvedAuthorities(nil)
 	if err != nil {
 		return err
+	}
+	for _, ep := range auths {
+		warnUnpinnedAuthority(a.Stderr, ep)
 	}
 
 	ownerCheckPath := filepath.Join(dir, "owner.key")
@@ -608,7 +617,7 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -743,7 +752,7 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -818,7 +827,7 @@ func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -942,6 +951,9 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 		if *urlStr == "" && fs.NArg() > 0 {
 			*urlStr = fs.Arg(0)
 		}
+		if strings.TrimSpace(*urlStr) == "" {
+			return &exitCodeError{code: 2, msg: "authority add: --url <https://host[:port]> is required"}
+		}
 		ep, err := parseAuthorityEndpoint(*urlStr)
 		if err != nil {
 			return err
@@ -980,6 +992,7 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 		if err := w.SaveConfig(); err != nil {
 			return err
 		}
+		warnUnpinnedAuthority(a.Stderr, ep)
 		if g.jsonOut {
 			return a.writeJSON(ep)
 		}
@@ -1070,7 +1083,7 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -1164,7 +1177,7 @@ func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -1311,13 +1324,19 @@ func (a *App) cmdNode(ctx context.Context, g *globalOpts, args []string) error {
 		return err
 	}
 
+	if strings.TrimSpace(*signKeyHex) == "" {
+		return &exitCodeError{code: 2, msg: "node add: --sign-key <64-hex> is required (from 'meshd init-keys')"}
+	}
 	signKey, err := decodeHexLen(*signKeyHex, 32)
 	if err != nil {
-		return fmt.Errorf("sign-key: %w", err)
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("node add: --sign-key: %v", err)}
+	}
+	if strings.TrimSpace(*boxKeyHex) == "" {
+		return &exitCodeError{code: 2, msg: "node add: --box-key <64-hex> is required (from 'meshd init-keys')"}
 	}
 	boxKey, err := decodeHexLen(*boxKeyHex, 32)
 	if err != nil {
-		return fmt.Errorf("box-key: %w", err)
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("node add: --box-key: %v", err)}
 	}
 	spec := NodeSpec{
 		SignKey: signKey,
@@ -1408,10 +1427,16 @@ func (a *App) cmdNode(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	if err := a.signAndSubmit(ctx, g, body, deps, map[string]any{
 		"entity":  "node",
 		"node_id": hex.EncodeToString(nodeID),
-	})
+	}); err != nil {
+		return err
+	}
+	if !g.jsonOut {
+		_, _ = fmt.Fprintf(a.Stdout, "  node_id: %s\n", hex.EncodeToString(nodeID))
+	}
+	return nil
 }
 
 func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
@@ -1433,7 +1458,7 @@ func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
 		return err
 	}
 	if *name == "" {
-		return errors.New("user display name (--name) is required")
+		return &exitCodeError{code: 2, msg: "user add: --name <display-name> is required"}
 	}
 
 	var userID []byte
@@ -1463,11 +1488,17 @@ func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	return a.signAndSubmit(ctx, g, body, nil, map[string]any{
+	if err := a.signAndSubmit(ctx, g, body, nil, map[string]any{
 		"entity":  "user",
 		"user_id": hex.EncodeToString(userID),
 		"name":    *name,
-	})
+	}); err != nil {
+		return err
+	}
+	if !g.jsonOut {
+		_, _ = fmt.Fprintf(a.Stdout, "  user_id: %s\n", hex.EncodeToString(userID))
+	}
+	return nil
 }
 
 func (a *App) cmdDevice(ctx context.Context, g *globalOpts, args []string) error {
@@ -1494,8 +1525,8 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	fs := flag.NewFlagSet("meshctl device add", flag.ContinueOnError)
 	g.register(fs)
 	idHex := fs.String("id", "", "optional device_id hex (16 random bytes generated if omitted)")
-	userHex := fs.String("user", "", "user_id hex (required)")
-	boxKeyHex := fs.String("box-key", "", "device X25519 box_key (64 hex chars; omitted with --manual)")
+	userHex := fs.String("user", "", "user_id hex from 'meshctl user add' (required)")
+	boxKeyHex := fs.String("box-key", "", "device X25519 box_key (64 hex chars from 'meshvpn keygen'; omitted with --manual)")
 	kindStr := fs.String("kind", "linux", "device kind: android, windows, linux, openwrt")
 	label := fs.String("label", "", "device label")
 	slotFlag := fs.String("slot", "", "explicit device slot index d (auto-allocated if omitted)")
@@ -1508,9 +1539,12 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 		return err
 	}
 
+	if strings.TrimSpace(*userHex) == "" {
+		return &exitCodeError{code: 2, msg: "device add: --user <user_id> is required (run 'meshctl user add --name <name>' first to get a user_id)"}
+	}
 	userID, err := decodeHexRange(*userHex, 1, 32)
 	if err != nil {
-		return fmt.Errorf("user: %w", err)
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("device add: --user: %v (expected user_id hex from 'meshctl user add')", err)}
 	}
 	var deviceID []byte
 	if *idHex != "" {
@@ -1528,8 +1562,10 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	if *boxKeyHex != "" {
 		boxKey, err = decodeHexLen(*boxKeyHex, 32)
 		if err != nil {
-			return fmt.Errorf("box-key: %w", err)
+			return &exitCodeError{code: 2, msg: fmt.Sprintf("device add: --box-key: %v", err)}
 		}
+	} else if !*manual {
+		return &exitCodeError{code: 2, msg: "device add: --box-key <64-hex> is required (run 'meshvpn keygen' on the device, or pass --manual for a router/third-party slot)"}
 	}
 	kind, err := parseDeviceKind(*kindStr)
 	if err != nil {
@@ -1576,12 +1612,18 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	if err := a.signAndSubmit(ctx, g, body, deps, map[string]any{
 		"entity":    "device",
 		"device_id": hex.EncodeToString(deviceID),
 		"user_id":   hex.EncodeToString(userID),
 		"slot":      slot,
-	})
+	}); err != nil {
+		return err
+	}
+	if !g.jsonOut {
+		_, _ = fmt.Fprintf(a.Stdout, "  device_id: %s (slot=%d)\n", hex.EncodeToString(deviceID), slot)
+	}
+	return nil
 }
 
 // cmdDeviceInvite prints the enrollment invite of a device
@@ -1590,7 +1632,7 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl device invite", flag.ContinueOnError)
 	g.register(fs)
-	devHex := fs.String("device", "", "device_id hex (required)")
+	devHex := fs.String("device", "", "device_id hex from 'meshctl device add' (required)")
 	outPath := fs.String("out", "", "also write the invite JSON to this file (mode 0600)")
 	secretGen := fs.Uint64("secret-gen", 0, "secret generation g of the bundle_token (the one exported to authorities)")
 	webPKI := fs.Bool("webpki", false, "mark authorities without a pinned key as CA-verified (webpki) instead of failing")
@@ -1618,7 +1660,7 @@ func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -1770,16 +1812,19 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	default:
 		return fmt.Errorf("invalid audience %q (expected device or node)", *audStr)
 	}
+	if strings.TrimSpace(*idHex) == "" {
+		return &exitCodeError{code: 2, msg: "bundle export: id: --id <hex> is required (device_id from 'meshctl device add' or node_id from 'meshctl node add')"}
+	}
 	audID, err := decodeHexRange(*idHex, 1, 64)
 	if err != nil {
-		return fmt.Errorf("id: %w", err)
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("bundle export: --id: %v", err)}
 	}
 
 	dir, err := g.resolvedStateDir()
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -1879,9 +1924,12 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 		return &exitCodeError{code: 2, msg: err.Error()}
 	}
 
+	if strings.TrimSpace(*userHex) == "" {
+		return &exitCodeError{code: 2, msg: "sub export: --user <32-hex> is required (user_id from 'meshctl user add')"}
+	}
 	userID, err := decodeHexLen(*userHex, 16)
 	if err != nil {
-		return fmt.Errorf("user: %w", err)
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("sub export: --user: %v", err)}
 	}
 	var deviceID []byte
 	if *deviceHex != "" {
@@ -1895,7 +1943,7 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -1952,7 +2000,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -2061,7 +2109,7 @@ func (a *App) signAndSubmitChecked(
 	if err != nil {
 		return err
 	}
-	pass, err := ResolvePassphrase(g.passphraseFile)
+	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}
@@ -2393,6 +2441,12 @@ func parseDeviceKind(s string) (uint64, error) {
 		return DeviceKindOpenWrt, nil
 	default:
 		return 0, fmt.Errorf("invalid device kind %q (expected android, windows, linux, or openwrt)", s)
+	}
+}
+
+func warnUnpinnedAuthority(w io.Writer, ep AuthorityEndpoint) {
+	if ep.SignKey == "" && ep.NodeID == "" {
+		_, _ = fmt.Fprintf(w, "WARNING: authority %s has no pinned sign_key or node_id; 'meshctl device invite' will require pinning (--sign-key/--node-id) or --webpki\n", ep.URL)
 	}
 }
 

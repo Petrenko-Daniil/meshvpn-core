@@ -178,16 +178,18 @@ func (e *Engine) connSample(c *ConnSample, now time.Time) {
 	if cs == nil || p == nil {
 		return
 	}
-	if c.RxBytes >= uint64(e.cfg.DeepBytes) && c.LastRx.After(p.lastProgress) {
-		p.lastProgress = c.LastRx
+	lastRx := e.adjustTime(c.LastRx, now)
+	pendingSince := e.adjustTime(c.PendingSince, now)
+	if c.RxBytes >= uint64(e.cfg.DeepBytes) && lastRx.After(p.lastProgress) {
+		p.lastProgress = lastRx
 	}
-	if !c.PendingSince.IsZero() {
-		wait := now.Sub(c.PendingSince)
-		soft := c.RxBytes == 0 || p.lastProgress.After(c.PendingSince)
+	if !pendingSince.IsZero() {
+		wait := now.Sub(pendingSince)
+		soft := c.RxBytes == 0 || p.lastProgress.After(pendingSince)
 		switch {
 		case wait >= e.cfg.StallTimeout:
 			detail := fmt.Sprintf("conn %d: request without reply for %v", c.Conn, wait)
-			confirmed := e.noteSymptom(p, c.PendingSince, ReasonStall, detail, now)
+			confirmed := e.noteSymptom(p, pendingSince, ReasonStall, detail, now)
 			first := !cs.stalled
 			cs.stalled = true
 			switch {
@@ -200,20 +202,20 @@ func (e *Engine) connSample(c *ConnSample, now time.Time) {
 			case first && p.state == Failed:
 				p.pendingClose = true // a sticky survivor stalled: close it now
 			default:
-				e.freezeCheck(p, c.PendingSince, ReasonStall, soft, now)
+				e.freezeCheck(p, pendingSince, ReasonStall, soft, now)
 			}
 			return
 		case wait >= e.cfg.FreezeProbeAfter:
-			e.freezeCheck(p, c.PendingSince, ReasonStall, soft, now)
+			e.freezeCheck(p, pendingSince, ReasonStall, soft, now)
 		}
 		cs.stalled = false
 		return
 	}
 	cs.stalled = false
-	if c.RxBytes < e.cfg.RxGapMinBytes || c.LastRx.IsZero() {
+	if c.RxBytes < e.cfg.RxGapMinBytes || lastRx.IsZero() {
 		return
 	}
-	gap := now.Sub(c.LastRx)
+	gap := now.Sub(lastRx)
 	if p.state == Failed {
 		if gap >= e.cfg.RxGapTimeout && cs.class != ClassSticky {
 			// E.g. a dial that was in flight when the path failed: the conn
@@ -224,7 +226,7 @@ func (e *Engine) connSample(c *ConnSample, now time.Time) {
 	}
 	if gap >= e.cfg.RxGapTimeout {
 		detail := fmt.Sprintf("conn %d: nothing received for %v after %d bytes", c.Conn, gap, c.RxBytes)
-		if e.noteSymptom(p, c.LastRx, ReasonRxGap, detail, now) {
+		if e.noteSymptom(p, lastRx, ReasonRxGap, detail, now) {
 			e.declareFreeze(p, now)
 			return
 		}
@@ -236,7 +238,7 @@ func (e *Engine) connSample(c *ConnSample, now time.Time) {
 		}
 	}
 	if gap >= e.cfg.FreezeProbeAfter {
-		e.freezeCheck(p, c.LastRx, ReasonRxGap, true, now)
+		e.freezeCheck(p, lastRx, ReasonRxGap, true, now)
 	}
 }
 
@@ -628,6 +630,7 @@ func (e *Engine) move(p *pathState, to State, why ReasonCode, detail string, now
 	if to == Healthy || to == Recovering {
 		p.droppedAt = time.Time{}
 	}
+	prevReason := p.reason
 	p.state, p.since, p.reason, p.detail = to, now, why, detail
 	p.probeWant, p.probeSoft = false, false
 	switch to {
@@ -637,14 +640,18 @@ func (e *Engine) move(p *pathState, to State, why ReasonCode, detail string, now
 		p.pendingClose = true
 		p.backoffStep = 0
 		p.symptomOnset = time.Time{}
-		p.tlsFailAt = time.Time{}
+		e.endSlow(p)
 		p.nextProbe = now.Add(e.backoff(p))
 	case Recovering:
 		p.recoverUntil = now.Add(e.recoverWindow(p))
 	case Healthy:
 		p.latSince = time.Time{}
 		p.dialFails = 0 // failures before a proven recovery do not count
-		p.tlsFailAt = time.Time{}
+		if prevReason != ReasonLatency {
+			e.endSlow(p)
+		} else {
+			p.tlsFailAt = time.Time{}
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package path
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"time"
 )
@@ -234,6 +235,10 @@ type Engine struct {
 	clock Clock
 	rnd   Rand
 
+	hasNow  bool
+	lastRaw int64
+	mono    int64
+
 	order []PathID
 	paths map[PathID]*pathState
 	conns map[ConnID]*connState
@@ -282,7 +287,81 @@ func New(cfg Config, clock Clock, rnd Rand) *Engine {
 	}
 }
 
-func (e *Engine) now() time.Time { return time.UnixMilli(e.clock.Now()).UTC() }
+func (e *Engine) now() time.Time {
+	raw := e.clock.Now()
+	if !e.hasNow {
+		e.hasNow = true
+		e.lastRaw = raw
+		e.mono = raw
+		return time.UnixMilli(raw).UTC()
+	}
+	if raw > e.lastRaw {
+		if e.lastRaw < 0 && raw > math.MaxInt64+e.lastRaw {
+			e.mono = math.MaxInt64
+		} else {
+			delta := raw - e.lastRaw
+			if e.mono >= 0 && delta >= math.MaxInt64-e.mono {
+				e.mono = math.MaxInt64
+			} else {
+				e.mono += delta
+			}
+		}
+	}
+	e.lastRaw = raw
+	return time.UnixMilli(e.mono).UTC()
+}
+
+// adjustTime maps a wall-clock timestamp from a dataplane event (LastRx,
+// PendingSince) onto the kernel's monotonic timeline after a backward clock
+// step. Pre-jump timestamps (> lastRaw) are kept unshifted so stalled flows
+// are not masked; all results are clamped to <= now.
+func (e *Engine) adjustTime(t, now time.Time) time.Time {
+	if t.IsZero() || !e.hasNow {
+		return t
+	}
+	offset := e.mono - e.lastRaw
+	if offset <= 0 {
+		return t
+	}
+	if t.UnixMilli() > e.lastRaw {
+		if t.After(now) {
+			return now
+		}
+		return t
+	}
+	const maxDurMs = math.MaxInt64 / int64(time.Millisecond)
+	if offset > maxDurMs {
+		offset = maxDurMs
+	}
+	adj := t.Add(time.Duration(offset) * time.Millisecond)
+	if adj.After(now) {
+		return now
+	}
+	return adj
+}
+
+// pruneTLS drops rate-limit state for entry nodes that are no longer in any
+// candidate path, have no probe in flight, and have passed NewTLSInterval.
+func (e *Engine) pruneTLS(now time.Time) {
+	if len(e.tls) == 0 {
+		return
+	}
+	activeEntries := make(map[string]struct{}, len(e.order))
+	for _, id := range e.order {
+		activeEntries[entryOf(e.paths[id])] = struct{}{}
+	}
+	for entry, b := range e.tls {
+		if b.inflight > 0 {
+			continue
+		}
+		if _, ok := activeEntries[entry]; ok {
+			continue
+		}
+		if b.last.IsZero() || now.Sub(b.last) >= e.cfg.NewTLSInterval {
+			delete(e.tls, entry)
+		}
+	}
+}
 
 // SetPaths replaces the candidate set (in preference order for equal cost),
 // keeping the state of paths that stay. New paths start healthy but
@@ -309,6 +388,7 @@ func (e *Engine) SetPaths(cands []Candidate) {
 		}
 	}
 	e.paths = keep
+	e.pruneTLS(now)
 	for _, key := range []string{keyTCP, keyUDP} {
 		if cur, ok := e.primary[key]; ok && e.paths[cur] == nil {
 			delete(e.primary, key)

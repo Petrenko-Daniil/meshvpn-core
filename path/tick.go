@@ -52,6 +52,7 @@ func (e *Engine) Tick() []Action {
 		}
 	}
 	e.expirePins(now)
+	e.pruneTLS(now)
 	return out
 }
 

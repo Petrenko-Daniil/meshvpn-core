@@ -1,6 +1,8 @@
 package sync
 
 import (
+	"container/heap"
+	"math"
 	gosync "sync"
 
 	"meshvpn.local/core/env"
@@ -35,6 +37,10 @@ const (
 	DefaultRequestTimeoutMs  int64 = 15_000
 	DefaultSyncOpsTimeoutMs  int64 = 30_000
 	DefaultBucketSplitThresh       = 1024
+
+	// DefaultMaxRateLimitBuckets caps the number of tracked per-identity buckets
+	// in RateLimiter to bound memory under floods of distinct keys.
+	DefaultMaxRateLimitBuckets = 65536
 )
 
 // CallerRole classifies the authenticated caller of an authority endpoint (§2.3).
@@ -111,10 +117,77 @@ type bucketKey struct {
 }
 
 type tokenBucket struct {
+	key bucketKey
 	// milliTokens stores tokens * 60_000 so integer arithmetic is exact for any
 	// ratePerMin and millisecond elapsed time.
 	milliTokens int64
 	lastMs      int64
+	// fullAtMs is the earliest clock reading at which this bucket refills to
+	// maxTokens (assuming no further consumption or backward clock step).
+	fullAtMs int64
+	// seq breaks ties on fullAtMs deterministically.
+	seq     uint64
+	heapIdx int
+}
+
+// bucketHeap is a min-heap of active buckets ordered by (fullAtMs, seq).
+type bucketHeap []*tokenBucket
+
+func (h bucketHeap) Len() int { return len(h) }
+
+func (h bucketHeap) Less(i, j int) bool {
+	if h[i].fullAtMs != h[j].fullAtMs {
+		return h[i].fullAtMs < h[j].fullAtMs
+	}
+	return h[i].seq < h[j].seq
+}
+
+func (h bucketHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx = i
+	h[j].heapIdx = j
+}
+
+func (h *bucketHeap) Push(x any) {
+	b := x.(*tokenBucket)
+	b.heapIdx = len(*h)
+	*h = append(*h, b)
+}
+
+func (h *bucketHeap) Pop() any {
+	old := *h
+	n := len(old)
+	b := old[n-1]
+	old[n-1] = nil
+	b.heapIdx = -1
+	*h = old[:n-1]
+	return b
+}
+
+func computeFullAtMs(milliTokens, maxTokens, rate, lastMs int64) int64 {
+	if milliTokens >= maxTokens {
+		return lastMs
+	}
+	deficit := maxTokens - milliTokens
+	waitMs := (deficit + rate - 1) / rate
+	if lastMs > math.MaxInt64-waitMs {
+		return math.MaxInt64
+	}
+	return lastMs + waitMs
+}
+
+func msToRetryAfterSec(waitMs int64) int {
+	if waitMs <= 1000 {
+		return 1
+	}
+	if waitMs > math.MaxInt64-999 {
+		return int(math.MaxInt64 / 1000)
+	}
+	sec := (waitMs + 999) / 1000
+	if sec > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(sec)
 }
 
 const bucketScale = int64(60_000)
@@ -122,18 +195,29 @@ const bucketScale = int64(60_000)
 // RateLimiter enforces deterministic per-identity token-bucket rate limits
 // using an injected env.Clock. Safe for concurrent use.
 type RateLimiter struct {
-	mu      gosync.Mutex
-	clock   env.Clock
-	limits  RateLimits
-	buckets map[bucketKey]*tokenBucket
+	mu         gosync.Mutex
+	clock      env.Clock
+	limits     RateLimits
+	maxBuckets int
+	seq        uint64
+	buckets    map[bucketKey]*tokenBucket
+	fullHeap   bucketHeap
 }
 
 // NewRateLimiter creates a deterministic RateLimiter reading time from clock.
 func NewRateLimiter(clock env.Clock, limits RateLimits) *RateLimiter {
 	return &RateLimiter{
-		clock:   clock,
-		limits:  limits,
-		buckets: map[bucketKey]*tokenBucket{},
+		clock:      clock,
+		limits:     limits,
+		maxBuckets: DefaultMaxRateLimitBuckets,
+		buckets:    map[bucketKey]*tokenBucket{},
+	}
+}
+
+func (rl *RateLimiter) evictFullLocked(now int64) {
+	for len(rl.fullHeap) > 0 && rl.fullHeap[0].fullAtMs <= now {
+		b := heap.Pop(&rl.fullHeap).(*tokenBucket)
+		delete(rl.buckets, b.key)
 	}
 }
 
@@ -174,21 +258,50 @@ func (rl *RateLimiter) Allow(ep Endpoint, role CallerRole, identityKey string) (
 	if rule.RatePerMin == 0 || rule.Burst == 0 {
 		return true, 0
 	}
+	rate := int64(rule.RatePerMin)
 	maxTokens := int64(rule.Burst) * bucketScale
 	now := rl.clock.Now()
 
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
+	maxBuckets := rl.maxBuckets
+	if maxBuckets <= 0 {
+		maxBuckets = DefaultMaxRateLimitBuckets
+	}
+
 	k := bucketKey{ep: ep, key: identityKey}
 	b, ok := rl.buckets[k]
 	if !ok {
-		b = &tokenBucket{milliTokens: maxTokens, lastMs: now}
+		rl.evictFullLocked(now)
+		if len(rl.buckets) >= maxBuckets {
+			waitMs := int64(0)
+			if len(rl.fullHeap) > 0 && rl.fullHeap[0].fullAtMs > now {
+				if now < 0 && rl.fullHeap[0].fullAtMs > math.MaxInt64+now {
+					waitMs = math.MaxInt64
+				} else {
+					waitMs = rl.fullHeap[0].fullAtMs - now
+				}
+			}
+			return false, msToRetryAfterSec(waitMs)
+		}
+		rl.seq++
+		milliTokens := maxTokens - bucketScale
+		b = &tokenBucket{
+			key:         k,
+			milliTokens: milliTokens,
+			lastMs:      now,
+			fullAtMs:    computeFullAtMs(milliTokens, maxTokens, rate, now),
+			seq:         rl.seq,
+		}
 		rl.buckets[k] = b
-	} else if now > b.lastMs {
+		heap.Push(&rl.fullHeap, b)
+		return true, 0
+	}
+
+	if now > b.lastMs {
 		elapsed := now - b.lastMs
 		b.lastMs = now
-		rate := int64(rule.RatePerMin)
 		// Avoid overflow for huge elapsed intervals.
 		if elapsed > maxTokens/rate+1 {
 			b.milliTokens = maxTokens
@@ -202,14 +315,14 @@ func (rl *RateLimiter) Allow(ep Endpoint, role CallerRole, identityKey string) (
 
 	if b.milliTokens >= bucketScale {
 		b.milliTokens -= bucketScale
+		b.fullAtMs = computeFullAtMs(b.milliTokens, maxTokens, rate, b.lastMs)
+		heap.Fix(&rl.fullHeap, b.heapIdx)
 		return true, 0
 	}
+
+	b.fullAtMs = computeFullAtMs(b.milliTokens, maxTokens, rate, b.lastMs)
+	heap.Fix(&rl.fullHeap, b.heapIdx)
 	deficit := bucketScale - b.milliTokens
-	rate := int64(rule.RatePerMin)
 	waitMs := (deficit + rate - 1) / rate
-	sec := int((waitMs + 999) / 1000)
-	if sec < 1 {
-		sec = 1
-	}
-	return false, sec
+	return false, msToRetryAfterSec(waitMs)
 }

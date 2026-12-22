@@ -295,3 +295,36 @@ func TestRecordRejectsNullInKnownField(t *testing.T) {
 		t.Fatalf("want %s, got %v", CodeNonCanonicalRecord, err)
 	}
 }
+
+func TestRecordErrorDeterministic(t *testing.T) {
+	type rec struct {
+		A       uint64  `cbor:"1,keyasint"`
+		B       uint64  `cbor:"2,keyasint"`
+		C       uint64  `cbor:"3,keyasint"`
+		D       []byte  `cbor:"4,keyasint"`
+		Unknown Unknown `cbor:"-"`
+	}
+	// {1: 0, 2: 0, 3: 0, 4: null, -17: 7}
+	raw := []byte("\xa5\x01\x00\x02\x00\x03\x00\x04\xf6\x30\x07")
+	for range 64 {
+		var r rec
+		if got := ErrorCode(Unmarshal(raw, &r)); got != CodeRecordKey {
+			t.Fatalf("got %q, want %q", got, CodeRecordKey)
+		}
+	}
+	// {1: 0, 2: null, 3: 0, 4: null}
+	rawNulls := []byte("\xa4\x01\x00\x02\xf6\x03\x00\x04\xf6")
+	var first string
+	for i := range 64 {
+		var r rec
+		err := Unmarshal(rawNulls, &r)
+		if err == nil {
+			t.Fatal("expected error for null in known fields")
+		}
+		if i == 0 {
+			first = err.Error()
+		} else if err.Error() != first {
+			t.Fatalf("non-deterministic error: %q vs %q", first, err.Error())
+		}
+	}
+}

@@ -211,18 +211,27 @@ func unmarshalRecord(b []byte, rv reflect.Value) error {
 	}
 	known := make(map[uint64]RawMessage, len(all))
 	var unknown Unknown
-	for k, raw := range all {
-		key, ok := k.(uint64)
-		if !ok {
+	// Check non-unsigned-integer keys before per-field rules so error
+	// reporting does not depend on Go map iteration order.
+	for k := range all {
+		if _, ok := k.(uint64); !ok {
 			return &Error{Code: CodeRecordKey, Offset: -1, Detail: fmt.Sprintf("record %s has non-unsigned-integer key %v", rv.Type(), k)}
 		}
+	}
+	var nullKey uint64
+	hasNull := false
+	for k, raw := range all {
+		key := k.(uint64)
 		if info.known[key] {
 			// ADR-0016: null is never the encoder's form of a known field
 			// (absent optional fields are omitted). Nil slices and maps
 			// re-encode as null, so the round-trip check below would not
 			// catch this case.
 			if len(raw) == 1 && raw[0] == 0xf6 {
-				return &Error{Code: CodeNonCanonicalRecord, Offset: -1, Detail: fmt.Sprintf("record %s has null in known field %d", rv.Type(), key)}
+				if !hasNull || key < nullKey {
+					nullKey, hasNull = key, true
+				}
+				continue
 			}
 			known[key] = raw
 			continue
@@ -231,6 +240,9 @@ func unmarshalRecord(b []byte, rv reflect.Value) error {
 			unknown = make(Unknown)
 		}
 		unknown[key] = raw
+	}
+	if hasNull {
+		return &Error{Code: CodeNonCanonicalRecord, Offset: -1, Detail: fmt.Sprintf("record %s has null in known field %d", rv.Type(), nullKey)}
 	}
 	kb, err := encMode.Marshal(known)
 	if err != nil {

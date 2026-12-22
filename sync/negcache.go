@@ -5,6 +5,7 @@ import (
 	gosync "sync"
 
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/env"
 	"meshvpn.local/core/oplog"
 )
 
@@ -25,6 +26,10 @@ const (
 )
 
 type negKey struct {
+	// peer is set for entries keyed by a copies_hash that a peer only
+	// advertised; they suppress requests to that peer alone. It is empty for
+	// entries computed from received copies, which apply to every source.
+	peer       env.NodeID
 	opHash     oplog.Hash
 	copiesHash crypto.Hash
 }
@@ -91,13 +96,18 @@ func (nc *NegativeCache) SyncChain(chainTreeDigest crypto.Hash) {
 // Contains reports whether (opHash, copiesHash) is cached as failing the
 // storage rule under chainTreeDigest.
 func (nc *NegativeCache) Contains(opHash oplog.Hash, copiesHash crypto.Hash, chainTreeDigest crypto.Hash) bool {
+	return nc.contains("", opHash, copiesHash, chainTreeDigest)
+}
+
+// contains reports whether the entry exists in the scope of peer.
+func (nc *NegativeCache) contains(peer env.NodeID, opHash oplog.Hash, copiesHash, chainTreeDigest crypto.Hash) bool {
 	if nc == nil {
 		return false
 	}
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
 	nc.syncChainLocked(chainTreeDigest)
-	el, ok := nc.items[negKey{opHash: opHash, copiesHash: copiesHash}]
+	el, ok := nc.items[negKey{peer: peer, opHash: opHash, copiesHash: copiesHash}]
 	if !ok {
 		return false
 	}
@@ -107,13 +117,18 @@ func (nc *NegativeCache) Contains(opHash oplog.Hash, copiesHash crypto.Hash, cha
 
 // Add inserts or refreshes (opHash, copiesHash) in the negative cache.
 func (nc *NegativeCache) Add(opHash oplog.Hash, copiesHash crypto.Hash, kind NegKind, chainTreeDigest crypto.Hash) {
+	nc.add("", opHash, copiesHash, kind, chainTreeDigest)
+}
+
+// add inserts or refreshes the entry in the scope of peer.
+func (nc *NegativeCache) add(peer env.NodeID, opHash oplog.Hash, copiesHash crypto.Hash, kind NegKind, chainTreeDigest crypto.Hash) {
 	if nc == nil {
 		return
 	}
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
 	nc.syncChainLocked(chainTreeDigest)
-	k := negKey{opHash: opHash, copiesHash: copiesHash}
+	k := negKey{peer: peer, opHash: opHash, copiesHash: copiesHash}
 	if el, ok := nc.items[k]; ok {
 		ent := el.Value.(*negEntry)
 		if kind == NegPermanent {

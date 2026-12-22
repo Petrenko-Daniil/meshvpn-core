@@ -37,6 +37,13 @@ const (
 	SessionFailed
 )
 
+// Bounds on what one round accepts from a peer. They are far above the needs
+// of an honest peer; ops already ingested are kept, so the next round resumes.
+const (
+	maxSessionPages   = 1 << 16
+	maxSessionEntries = 1 << 20
+)
+
 // Result summarizes one completed PeerSession round.
 type Result struct {
 	Peer        env.NodeID
@@ -61,6 +68,9 @@ type PeerSession struct {
 	splitAt      uint64
 	directHashes uint64
 	maxRetries   int
+	maxPages     int
+	maxEntries   int
+	pages        int
 
 	state       SessionState
 	onDone      func(Result)
@@ -95,6 +105,8 @@ func NewPeerSession(netID chain.Hash, peer env.NodeID, store Store, transport Tr
 		splitAt:      DefaultBucketSplitThresh,
 		directHashes: MaxSyncDigestHashesLimit,
 		maxRetries:   2,
+		maxPages:     maxSessionPages,
+		maxEntries:   maxSessionEntries,
 		state:        SessionIdle,
 		peerHashes:   map[oplog.Hash]crypto.Hash{},
 		result:       Result{Peer: peer},
@@ -108,6 +120,16 @@ func (ps *PeerSession) WithNegativeCache(nc *NegativeCache) *PeerSession {
 	return ps
 }
 
+// overLimit fails the session when the peer exceeded the page budget or made it
+// accumulate too many entries.
+func (ps *PeerSession) overLimit(entries int) bool {
+	if ps.pages <= ps.maxPages && entries <= ps.maxEntries {
+		return false
+	}
+	ps.finish(fail(CodePayloadTooLarge, HTTPStatusPayloadTooLarge, "peer exceeded session pagination limit"))
+	return true
+}
+
 func (ps *PeerSession) callDigest(req *SyncDigestRequest, cb func(*SyncDigestResponse, error)) {
 	var attempt func(rem int)
 	attempt = func(rem int) {
@@ -119,6 +141,7 @@ func (ps *PeerSession) callDigest(req *SyncDigestRequest, cb func(*SyncDigestRes
 			cb(resp, err)
 		})
 	}
+	ps.pages++
 	attempt(ps.maxRetries)
 }
 
@@ -133,6 +156,7 @@ func (ps *PeerSession) callOps(req *SyncOpsRequest, cb func(*SyncOpsResponse, er
 			cb(resp, err)
 		})
 	}
+	ps.pages++
 	attempt(ps.maxRetries)
 }
 
@@ -192,6 +216,9 @@ func (ps *PeerSession) fetchSummary(cursor []byte) {
 		ps.result.PeerOpsDig = ps.peerOpsDig
 		ps.result.PeerOpCount = ps.peerOpCount
 		ps.peerAuthors = append(ps.peerAuthors, resp.Authors...)
+		if ps.overLimit(len(ps.peerAuthors)) {
+			return
+		}
 
 		if len(resp.NextCursor) > 0 {
 			if len(resp.Authors) == 0 || bytes.Equal(resp.NextCursor, cursor) {
@@ -253,6 +280,9 @@ func (ps *PeerSession) fetchChainDigest(cursor []byte) {
 			return
 		}
 		ps.peerChain = append(ps.peerChain, resp.ChainEntries...)
+		if ps.overLimit(len(ps.peerChain)) {
+			return
+		}
 		if len(resp.NextCursor) > 0 {
 			if len(resp.ChainEntries) == 0 || bytes.Equal(resp.NextCursor, cursor) {
 				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing chain cursor"))
@@ -331,6 +361,9 @@ func (ps *PeerSession) pullNextAUMBatch(cursor []byte) {
 		}
 		for _, mid := range resp.MissingIDs {
 			ps.result.WithheldIDs = append(ps.result.WithheldIDs, bytes.Clone(mid))
+		}
+		if ps.overLimit(len(ps.result.WithheldIDs)) {
+			return
 		}
 		if len(resp.NextCursor) > 0 {
 			if (len(resp.AUMs) == 0 && len(resp.MissingIDs) == 0) || bytes.Equal(resp.NextCursor, cursor) {
@@ -470,6 +503,9 @@ func (ps *PeerSession) pullRanges(remaining []AuthorRange, cursor []byte) {
 			return
 		}
 		ps.ingestOps(resp.Ops)
+		if ps.overLimit(0) {
+			return
+		}
 		if len(resp.NextCursor) > 0 {
 			if len(resp.Ops) == 0 || bytes.Equal(resp.NextCursor, cursor) {
 				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing range cursor"))
@@ -545,6 +581,9 @@ func (ps *PeerSession) nextBucketPrefix(cursor []byte) {
 				}
 			}
 		}
+		if ps.overLimit(len(ps.bucketQueue) + len(ps.hashesQueue)) {
+			return
+		}
 		if len(resp.NextCursor) > 0 {
 			if len(resp.Buckets) == 0 || bytes.Equal(resp.NextCursor, cursor) {
 				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing bucket cursor"))
@@ -595,6 +634,9 @@ func (ps *PeerSession) nextHashPrefix(cursor []byte) {
 				ps.peerHashes[oplog.Hash(entry.OpHash)] = crypto.Hash(entry.CopiesHash)
 			}
 		}
+		if ps.overLimit(len(ps.peerHashes)) {
+			return
+		}
 		if len(resp.NextCursor) > 0 {
 			if len(resp.Hashes) == 0 || bytes.Equal(resp.NextCursor, cursor) {
 				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing hashes cursor"))
@@ -615,7 +657,7 @@ func (ps *PeerSession) collectMissingOps() {
 		if localCH, ok := ps.store.CopiesHash(h); ok && localCH == peerCH {
 			continue
 		}
-		if ps.negCache != nil && ps.negCache.Contains(h, peerCH, treeDig) {
+		if ps.negCache.Contains(h, peerCH, treeDig) || ps.negCache.contains(ps.peer, h, peerCH, treeDig) {
 			continue
 		}
 		hc := h
@@ -670,6 +712,9 @@ func (ps *PeerSession) pullNextOpBatch(cursor []byte) {
 		gotHashes := ps.ingestOps(resp.Ops)
 		for _, mid := range resp.MissingIDs {
 			ps.result.WithheldIDs = append(ps.result.WithheldIDs, bytes.Clone(mid))
+		}
+		if ps.overLimit(len(ps.result.WithheldIDs)) {
+			return
 		}
 		if len(resp.NextCursor) > 0 {
 			if (len(resp.Ops) == 0 && len(resp.MissingIDs) == 0) || bytes.Equal(resp.NextCursor, cursor) {
@@ -749,13 +794,14 @@ func (ps *PeerSession) ingestOps(rawOps [][]byte) map[oplog.Hash]bool {
 	if ps.negCache != nil {
 		for h, kind := range failedPeerKind {
 			if peerCH, ok := ps.peerHashes[h]; ok {
-				ps.negCache.Add(h, peerCH, kind, treeDig)
+				// The peer may have sent something else than it advertised.
+				ps.negCache.add(ps.peer, h, peerCH, kind, treeDig)
 			}
 		}
 		if decodeFailures > 0 && len(got) == 0 && len(ps.pendingOpReqIDs) == 1 {
 			onlyID := oplog.Hash(ps.pendingOpReqIDs[0])
 			if peerCH, ok := ps.peerHashes[onlyID]; ok {
-				ps.negCache.Add(onlyID, peerCH, NegPermanent, treeDig)
+				ps.negCache.add(ps.peer, onlyID, peerCH, NegPermanent, treeDig)
 			}
 		}
 	}

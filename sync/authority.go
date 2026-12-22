@@ -118,7 +118,9 @@ func (a *Authority) SubmitOp(caller Caller, req *SubmitOpRequest) (*SubmitOpResp
 		return nil, err
 	}
 	if res.Status == SubmitRejected {
-		if a.cfg.NegCache != nil && !res.OpHash.IsZero() {
+		// With AUMs attached the rejection may concern an AUM rather than the
+		// op, and caching the op would keep it from ever being synced.
+		if a.cfg.NegCache != nil && len(req.AUMs) == 0 && !res.OpHash.IsZero() {
 			if op, dErr := oplog.Decode(req.Op); dErr == nil {
 				if _, sig, ok := extractAuthorSig(op); ok {
 					if ch, cErr := CopiesHash([][]byte{sig[:]}); cErr == nil {

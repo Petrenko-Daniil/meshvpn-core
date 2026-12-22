@@ -143,7 +143,7 @@ func TestCorrelatedFailureEscapesDomainInOneStep(t *testing.T) {
 		mu  sync.Mutex
 		all = map[string]*corrStats{}
 	)
-	sim.RunSeeds(t, seeds(2000), func(seed uint64, replay bool) error {
+	sim.RunSeeds(t, raceSeeds(2000), func(seed uint64, replay bool) error {
 		sc, cc := correlatedScenario(seed)
 		res := Run(seed, sc)
 		if res.Err != nil {
@@ -251,8 +251,8 @@ func TestCorrelatedFailureEscapesDomainInOneStep(t *testing.T) {
 }
 
 // checkTarget enforces maxLimit unconditionally, and enforces p95Limit in full
-// runs or when a -short bucket has enough samples (len >= 21) that
-// pct(xs, 0.95) does not collapse to max(xs).
+// runs or when a reduced-seed (-short or -race) bucket has enough samples
+// (len >= 21) that pct(xs, 0.95) does not collapse to max(xs).
 func checkTarget(t *testing.T, scenario, metric string, xs []time.Duration, p95Limit, maxLimit time.Duration) {
 	t.Helper()
 	if len(xs) == 0 {
@@ -261,7 +261,7 @@ func checkTarget(t *testing.T, scenario, metric string, xs []time.Duration, p95L
 	if mx := pct(xs, 1); mx > maxLimit {
 		t.Errorf("%s: %s max %v > %v", scenario, metric, mx, maxLimit)
 	}
-	if !testing.Short() || len(xs) >= 21 {
+	if (!testing.Short() && !raceEnabled) || len(xs) >= 21 {
 		if p95 := pct(xs, 0.95); p95 > p95Limit {
 			t.Errorf("%s: %s p95 %v > %v", scenario, metric, p95, p95Limit)
 		}

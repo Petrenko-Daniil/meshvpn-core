@@ -47,7 +47,7 @@ func TestDeadDestinationsDoNotSwitch(t *testing.T) {
 		runs      int
 		worst     uint64
 	)
-	sim.RunSeeds(t, seeds(500), func(seed uint64, replay bool) error {
+	sim.RunSeeds(t, raceSeeds(500), func(seed uint64, replay bool) error {
 		sc, desc := noisyScenario(seed)
 		res := Run(seed, sc)
 		if res.Err != nil {

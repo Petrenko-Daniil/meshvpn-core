@@ -23,6 +23,18 @@ func seeds(full uint64) uint64 {
 	return full
 }
 
+// raceSeeds shrinks seed counts under -short (like seeds) and by 5x under
+// -race, where the heaviest simulations otherwise dominate CI time.
+func raceSeeds(full uint64) uint64 {
+	if testing.Short() {
+		return full / 10
+	}
+	if raceEnabled {
+		return full / 5
+	}
+	return full
+}
+
 func cand(id path.PathID, node, tr string, warm bool, prior time.Duration) path.Candidate {
 	return candSNI(id, node, tr, "", warm, prior)
 }
@@ -126,7 +138,7 @@ func flapScenario(seed uint64) (Scenario, string) {
 func TestNoFlappingNoDeadEnds(t *testing.T) {
 	var mu sync.Mutex
 	worst, worstSeed := 0, uint64(0)
-	sim.RunSeeds(t, seeds(2000), func(seed uint64, replay bool) error {
+	sim.RunSeeds(t, raceSeeds(2000), func(seed uint64, replay bool) error {
 		sc, desc := flapScenario(seed)
 		res := Run(seed, sc)
 		if res.Err != nil {

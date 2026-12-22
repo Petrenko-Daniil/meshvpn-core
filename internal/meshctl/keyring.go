@@ -135,7 +135,57 @@ func writeFile0600(path string, data []byte) error {
 		return fmt.Errorf("rename %s: %w", path, err)
 	}
 	cleanup = false
+	syncDir(dir)
 	return nil
+}
+
+// writeFile0600Exclusive atomically creates path with mode 0600 and refuses to
+// overwrite any existing entry (regular file, symlink, or directory).
+func writeFile0600Exclusive(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return fmt.Errorf("create directory %s: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = os.Remove(tmpName)
+	}()
+	if err := tmp.Chmod(keyFileMode); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Link(tmpName, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("refusing to overwrite existing file %s: %w", path, os.ErrExist)
+		}
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	syncDir(dir)
+	return nil
+}
+
+func syncDir(dir string) {
+	f, err := os.Open(dir) //nolint:gosec // G304: parent directory of target file
+	if err != nil {
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
 }
 
 func checkKeyFilePerms(path string, warn io.Writer) error {
@@ -232,8 +282,20 @@ func zeroBytes(b []byte) {
 	}
 }
 
-// SaveOwnerSecrets writes owner secrets to <dir>/owner.key (mode 0600).
-// If passphrase is empty, it writes plaintext JSON and prints a warning to warn.
+func zeroOwnerSecrets(o *OwnerSecrets) {
+	if o == nil {
+		return
+	}
+	zeroBytes(o.RootSeed)
+	zeroBytes(o.MasterSecret)
+	for i := range o.RecoverySeed {
+		zeroBytes(o.RecoverySeed[i])
+	}
+}
+
+// SaveOwnerSecrets writes owner secrets to <dir>/owner.key (mode 0600) and
+// refuses to overwrite an existing file. If passphrase is empty, it writes
+// plaintext JSON and prints a warning to warn.
 func SaveOwnerSecrets(dir string, rnd io.Reader, owner *OwnerSecrets, passphrase []byte, warn io.Writer) (string, error) {
 	if owner == nil || len(owner.RootSeed) != crypto.SeedSize || len(owner.MasterSecret) != 32 {
 		return "", errors.New("invalid owner secrets")
@@ -248,8 +310,9 @@ func SaveOwnerSecrets(dir string, rnd io.Reader, owner *OwnerSecrets, passphrase
 	if err != nil {
 		return "", err
 	}
+	defer zeroBytes(data)
 	path := filepath.Join(dir, "owner.key")
-	if err := writeFile0600(path, data); err != nil {
+	if err := writeFile0600Exclusive(path, data); err != nil {
 		return "", err
 	}
 	if len(passphrase) == 0 && warn != nil {
@@ -288,8 +351,17 @@ func LoadOwnerSecrets(dir string, passphrase []byte, warn io.Writer) (*OwnerSecr
 	return &owner, nil
 }
 
-// SaveAdminKey writes an admin/service key record to <dir>/keys/<key_id>.key (mode 0600).
+// SaveAdminKey writes an admin/service key record to <dir>/keys/<key_id>.key
+// (mode 0600, lowercase key_id) and refuses to overwrite an existing file.
 func SaveAdminKey(dir string, rnd io.Reader, rec *AdminKeyRecord, passphrase []byte) (string, error) {
+	return saveAdminKey(dir, rnd, rec, passphrase, false)
+}
+
+func saveAdminKeyOverwrite(dir string, rnd io.Reader, rec *AdminKeyRecord, passphrase []byte) (string, error) {
+	return saveAdminKey(dir, rnd, rec, passphrase, true)
+}
+
+func saveAdminKey(dir string, rnd io.Reader, rec *AdminKeyRecord, passphrase []byte, overwrite bool) (string, error) {
 	if rec == nil || len(rec.Seed) != crypto.SeedSize || len(rec.Public) != crypto.PublicKeySize {
 		return "", errors.New("invalid admin key record")
 	}
@@ -306,9 +378,16 @@ func SaveAdminKey(dir string, rnd io.Reader, rec *AdminKeyRecord, passphrase []b
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, "keys", rec.KeyID+".key")
-	if err := writeFile0600(path, data); err != nil {
-		return "", err
+	defer zeroBytes(data)
+	path := filepath.Join(dir, "keys", strings.ToLower(rec.KeyID)+".key")
+	if overwrite {
+		if err := writeFile0600(path, data); err != nil {
+			return "", err
+		}
+	} else {
+		if err := writeFile0600Exclusive(path, data); err != nil {
+			return "", err
+		}
 	}
 	return path, nil
 }

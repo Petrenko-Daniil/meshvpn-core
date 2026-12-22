@@ -13,6 +13,8 @@ import (
 	"io"
 	"math"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -294,6 +296,9 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *noPassphrase && g.passphraseFile != "" {
+		return &exitCodeError{code: 2, msg: "--no-passphrase cannot be combined with --passphrase-file"}
+	}
 	var pass []byte
 	if !*noPassphrase {
 		pass, err = ResolvePassphrase(g.passphraseFile)
@@ -307,10 +312,52 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroOwnerSecrets(res.Owner)
+	defer zeroBytes(res.AdminKey.Seed)
 	auths, err := g.resolvedAuthorities(nil)
 	if err != nil {
 		return err
 	}
+
+	ownerCheckPath := filepath.Join(dir, "owner.key")
+	if _, err := os.Lstat(ownerCheckPath); err == nil {
+		return fmt.Errorf("refusing to overwrite existing owner key %s: %w", ownerCheckPath, os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check owner key: %w", err)
+	}
+	_, dirStatErr := os.Stat(dir)
+	dirExisted := dirStatErr == nil
+	_, storeStatErr := os.Stat(filepath.Join(dir, "store"))
+	storeExisted := storeStatErr == nil
+
+	var (
+		createdConfig bool
+		createdStore  bool
+		ownerPath     string
+		adminPath     string
+		localInitDone bool
+	)
+	defer func() {
+		if localInitDone {
+			return
+		}
+		if adminPath != "" {
+			_ = os.Remove(adminPath)
+			_ = os.Remove(filepath.Dir(adminPath))
+		}
+		if ownerPath != "" {
+			_ = os.Remove(ownerPath)
+		}
+		if createdStore {
+			_ = os.RemoveAll(filepath.Join(dir, "store"))
+		}
+		if createdConfig {
+			_ = os.Remove(filepath.Join(dir, "config.json"))
+		}
+		if !dirExisted {
+			_ = os.Remove(dir)
+		}
+	}()
 
 	cfg := &Config{
 		Version:       1,
@@ -332,6 +379,10 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	createdConfig = true
+	if !storeExisted {
+		createdStore = true
+	}
 
 	if _, _, err := w.Store.AddAUM(res.GenesisAUM); err != nil {
 		return err
@@ -348,14 +399,15 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		return err
 	}
 
-	ownerPath, err := SaveOwnerSecrets(dir, a.Rand, res.Owner, pass, a.Stderr)
+	ownerPath, err = SaveOwnerSecrets(dir, a.Rand, res.Owner, pass, a.Stderr)
 	if err != nil {
 		return err
 	}
-	adminPath, err := SaveAdminKey(dir, a.Rand, res.AdminKey, pass)
+	adminPath, err = SaveAdminKey(dir, a.Rand, res.AdminKey, pass)
 	if err != nil {
 		return err
 	}
+	localInitDone = true
 
 	var submittedTo string
 	if !g.offline && len(auths) > 0 {
@@ -522,6 +574,9 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	if *weight > 65535 {
 		return errors.New("weight exceeds uint16")
 	}
+	if *pubHex != "" && *setActive {
+		return &exitCodeError{code: 2, msg: "key add: --set-active cannot be used with --public-key (no local private key file)"}
+	}
 
 	var role uint8
 	var scopes []string
@@ -565,6 +620,7 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroOwnerSecrets(owner)
 	rootPriv, err := owner.RootKey()
 	if err != nil {
 		return err
@@ -619,20 +675,24 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, _, err := w.Store.AddAUM(aumRaw); err != nil {
-		return err
-	}
-	w.Config.LastHLC = ts.Uint64()
 
 	var keyFile string
 	if generatedRec != nil {
+		defer zeroBytes(generatedRec.Seed)
 		keyFile, err = SaveAdminKey(dir, a.Rand, generatedRec, pass)
 		if err != nil {
 			return err
 		}
-		if *setActive {
-			w.Config.ActiveAdmin = generatedRec.KeyID
+	}
+	if _, _, err := w.Store.AddAUM(aumRaw); err != nil {
+		if keyFile != "" {
+			_ = os.Remove(keyFile)
 		}
+		return err
+	}
+	w.Config.LastHLC = ts.Uint64()
+	if generatedRec != nil && *setActive {
+		w.Config.ActiveAdmin = generatedRec.KeyID
 	}
 	if err := w.SaveConfig(); err != nil {
 		return err
@@ -661,12 +721,13 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
 		return err
 	}
-	if *idHex == "" && fs.NArg() > 0 {
-		*idHex = fs.Arg(0)
-	}
-	kidBytes, err := decodeHexLen(*idHex, 32)
+	targetIDHex, err := singleIDFlagOrArg("key revoke", "--id", *idHex, fs.Args())
 	if err != nil {
-		return fmt.Errorf("id: %w", err)
+		return err
+	}
+	kidBytes, err := decodeHexLen(targetIDHex, 32)
+	if err != nil {
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("key revoke: id: %v", err)}
 	}
 	var mode chain.RevokeMode
 	switch strings.ToLower(*modeStr) {
@@ -694,6 +755,7 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroOwnerSecrets(owner)
 	rootPriv, err := owner.RootKey()
 	if err != nil {
 		return err
@@ -714,14 +776,18 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 	if err := w.SaveConfig(); err != nil {
 		return err
 	}
+	kidHex := hex.EncodeToString(kidBytes)
+	if strings.EqualFold(kidHex, w.Config.ActiveAdmin) {
+		_, _ = fmt.Fprintf(a.Stderr, "WARNING: revoked key %s is configured as active_admin; run 'meshctl key add --set-active' or pass --admin-key for future ops\n", kidHex)
+	}
 	if g.jsonOut {
 		return a.writeJSON(map[string]any{
-			"key_id":   hex.EncodeToString(kidBytes),
+			"key_id":   kidHex,
 			"mode":     *modeStr,
 			"aum_hash": hex.EncodeToString(aumHash[:]),
 		})
 	}
-	_, _ = fmt.Fprintf(a.Stdout, "Revoked key %x (mode=%s, aum %x)\n", kidBytes, *modeStr, aumHash[:])
+	_, _ = fmt.Fprintf(a.Stdout, "Revoked key %s (mode=%s, aum %x)\n", kidHex, *modeStr, aumHash[:])
 	return nil
 }
 
@@ -738,7 +804,13 @@ func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
 		return err
 	}
-	if *idHex == "" && fs.NArg() > 0 {
+	if *idHex != "" && fs.NArg() > 0 {
+		return &exitCodeError{code: 2, msg: "key grant-res: unexpected positional argument(s) with --id"}
+	}
+	if fs.NArg() > 1 {
+		return &exitCodeError{code: 2, msg: "key grant-res: expected at most one key_id"}
+	}
+	if *idHex == "" && fs.NArg() == 1 {
 		*idHex = fs.Arg(0)
 	}
 
@@ -768,8 +840,7 @@ func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer zeroBytes(owner.MasterSecret)
-	defer zeroBytes(owner.RootSeed)
+	defer zeroOwnerSecrets(owner)
 	rootPriv, err := owner.RootKey()
 	if err != nil {
 		return err
@@ -807,9 +878,12 @@ func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
 
 	// Best-effort update of the local key record's cached scope list.
 	kidHex := hex.EncodeToString(targetID[:])
-	if rec, err := LoadAdminKey(dir, kidHex, pass, nil); err == nil {
+	if rec, err := LoadAdminKey(dir, kidHex, pass, a.Stderr); err == nil {
+		defer zeroBytes(rec.Seed)
 		rec.Scopes = newScopes
-		_, _ = SaveAdminKey(dir, a.Rand, rec, pass)
+		if _, saveErr := saveAdminKeyOverwrite(dir, a.Rand, rec, pass); saveErr != nil {
+			_, _ = fmt.Fprintf(a.Stderr, "WARNING: chain AUM applied, but failed to update local key record %s: %v\n", kidHex, saveErr)
+		}
 	}
 
 	if g.jsonOut {
@@ -982,6 +1056,9 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return &exitCodeError{code: 2, msg: "authority secrets export: unexpected positional argument(s)"}
+	}
 	if strings.TrimSpace(*outPath) == "" {
 		return errors.New("--out FILE is required (authority secrets are never printed to stdout)")
 	}
@@ -1051,7 +1128,7 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	}
 	defer zeroBytes(payload)
 	payload = append(payload, '\n')
-	if err := writeFile0600(*outPath, payload); err != nil {
+	if err := writeFile0600Exclusive(*outPath, payload); err != nil {
 		return err
 	}
 
@@ -1525,10 +1602,11 @@ func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
 		return err
 	}
-	if *devHex == "" && fs.NArg() > 0 {
-		*devHex = fs.Arg(0)
+	targetDevHex, err := singleIDFlagOrArg("device invite", "--device", *devHex, fs.Args())
+	if err != nil {
+		return err
 	}
-	deviceID, err := decodeHexRange(*devHex, 1, 32)
+	deviceID, err := decodeHexRange(targetDevHex, 1, 32)
 	if err != nil {
 		return &exitCodeError{code: 2, msg: fmt.Sprintf("device: %v", err)}
 	}
@@ -1595,7 +1673,7 @@ func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 		return err
 	}
 	if *outPath != "" {
-		if err := writeFile0600(*outPath, append(raw, '\n')); err != nil {
+		if err := writeFile0600Exclusive(*outPath, append(raw, '\n')); err != nil {
 			return err
 		}
 	}
@@ -1622,16 +1700,36 @@ func (a *App) cmdDeviceRevoke(ctx context.Context, g *globalOpts, args []string)
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
 		return err
 	}
-	if *idHex == "" && fs.NArg() > 0 {
-		*idHex = fs.Arg(0)
-	}
-	deviceID, err := decodeHexRange(*idHex, 1, 32)
+	targetDevHex, err := singleIDFlagOrArg("device revoke", "--id", *idHex, fs.Args())
 	if err != nil {
-		return fmt.Errorf("id: %w", err)
+		return err
+	}
+	deviceID, err := decodeHexRange(targetDevHex, 1, 32)
+	if err != nil {
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("device revoke: id: %v", err)}
 	}
 	deps, err := parseDeps(depsFlag)
 	if err != nil {
 		return err
+	}
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	_, _, st, err := w.EvalState()
+	if err != nil {
+		return err
+	}
+	ek := oplog.EntityKey{Type: oplog.EntityDevice, ID: string(deviceID)}
+	if st.Revoked[ek] {
+		return fmt.Errorf("device %x is already revoked", deviceID)
+	}
+	if _, ok := st.Entities[ek]; !ok {
+		return fmt.Errorf("device %x not found in local state", deviceID)
 	}
 	body, err := BuildDeviceRevokeBody(deviceID)
 	if err != nil {
@@ -1723,7 +1821,7 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	var masterKey []byte
 	if owner, oErr := LoadOwnerSecrets(dir, pass, a.Stderr); oErr == nil {
 		masterKey = owner.MasterSecret
-		defer zeroBytes(masterKey)
+		defer zeroOwnerSecrets(owner)
 	}
 
 	raw, err := a.Exporter.ExportBundle(ctx, BundleExportRequest{
@@ -1743,15 +1841,17 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	if err != nil {
 		return err
 	}
-	w.Config.BundleSeq[audKey] = nextSeq
-	if err := w.SaveConfig(); err != nil {
-		return err
-	}
 	if *outPath != "" {
-		return writeFile0600(*outPath, raw)
+		if err := writeFile0600Exclusive(*outPath, raw); err != nil {
+			return err
+		}
+	} else {
+		if _, err := a.Stdout.Write(raw); err != nil {
+			return err
+		}
 	}
-	_, err = a.Stdout.Write(raw)
-	return err
+	w.Config.BundleSeq[audKey] = nextSeq
+	return w.SaveConfig()
 }
 
 func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
@@ -1814,7 +1914,7 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	var masterKey []byte
 	if owner, oErr := LoadOwnerSecrets(dir, pass, a.Stderr); oErr == nil {
 		masterKey = owner.MasterSecret
-		defer zeroBytes(masterKey)
+		defer zeroOwnerSecrets(owner)
 	}
 
 	nowSec := uint64(0)
@@ -1835,7 +1935,7 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 		return err
 	}
 	if *outPath != "" {
-		return writeFile0600(*outPath, raw)
+		return writeFile0600Exclusive(*outPath, raw)
 	}
 	_, err = a.Stdout.Write(raw)
 	return err
@@ -2115,6 +2215,23 @@ func submitStatusLabel(s uint8) string {
 	default:
 		return fmt.Sprintf("status(%d)", s)
 	}
+}
+
+func singleIDFlagOrArg(cmd, flagName, flagVal string, args []string) (string, error) {
+	if flagVal != "" && len(args) > 0 {
+		return "", &exitCodeError{code: 2, msg: fmt.Sprintf("%s: unexpected positional argument(s) with %s", cmd, flagName)}
+	}
+	if len(args) > 1 {
+		return "", &exitCodeError{code: 2, msg: fmt.Sprintf("%s: expected a single %s value", cmd, flagName)}
+	}
+	val := flagVal
+	if val == "" && len(args) == 1 {
+		val = args[0]
+	}
+	if strings.TrimSpace(val) == "" {
+		return "", &exitCodeError{code: 2, msg: fmt.Sprintf("%s: %s is required", cmd, flagName)}
+	}
+	return val, nil
 }
 
 func decodeHexLen(s string, exact int) ([]byte, error) {

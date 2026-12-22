@@ -141,6 +141,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(raw)
 
 	dir, err := g.resolvedStateDir()
 	if err != nil {
@@ -181,8 +182,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return fmt.Errorf("load owner secrets to derive extsub_secret: %w", err)
 	}
-	defer zeroBytes(owner.MasterSecret)
-	defer zeroBytes(owner.RootSeed)
+	defer zeroOwnerSecrets(owner)
 
 	extsubSec, err := extsub.Secret(owner.MasterSecret, netID[:], *secretGen)
 	if err != nil {
@@ -491,8 +491,7 @@ func (a *App) cmdResAssign(ctx context.Context, g *globalOpts, args []string) er
 
 	// Best-effort sealing of a synthetic DeviceProfile when owner secrets are present locally.
 	if owner, oErr := LoadOwnerSecrets(dir, pass, nil); oErr == nil {
-		defer zeroBytes(owner.MasterSecret)
-		defer zeroBytes(owner.RootSeed)
+		defer zeroOwnerSecrets(owner)
 		if netID, nErr := w.NetworkID(); nErr == nil {
 			secGen := fieldUintOr(resFields, oplog.ResourceSecretGen, 0)
 			if extSec, sErr := extsub.Secret(owner.MasterSecret, netID[:], secGen); sErr == nil {

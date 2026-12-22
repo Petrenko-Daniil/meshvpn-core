@@ -545,14 +545,16 @@ func (s *fileStorage) Sync() error {
 	if len(s.pending) == 0 {
 		return nil
 	}
+	for _, op := range s.pending {
+		if _, ok := s.pathFor(op.Key); !ok {
+			return fmt.Errorf("invalid storage key %q", op.Key)
+		}
+	}
 	if err := os.MkdirAll(s.root, dirMode); err != nil {
 		return err
 	}
 	for _, op := range s.pending {
-		p, ok := s.pathFor(op.Key)
-		if !ok {
-			return fmt.Errorf("invalid storage key %q", op.Key)
-		}
+		p, _ := s.pathFor(op.Key)
 		if op.Delete {
 			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err

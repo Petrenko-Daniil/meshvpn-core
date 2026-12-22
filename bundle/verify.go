@@ -85,9 +85,13 @@ func Verify(raw []byte, r Recipient, local *Local, now uint64) (*Verified, error
 	}
 	out := &Verified{Bundle: b, ChainPath: path, ChainHead: path[len(path)-1]}
 	// 5. issuer.
-	if out.BundleHash, err = b.Hash(); err != nil {
+	// DecodeBundle already verified that raw is canonical and re-encodes
+	// identically to b, so strip field 23 directly instead of re-encoding b.
+	unsigned, err := withoutField23(raw)
+	if err != nil {
 		return nil, err
 	}
+	out.BundleHash = crypto.Sum(unsigned)
 	msg := SigMsg(out.BundleHash)
 	found, failed := false, false
 	for _, s := range b.Signatures {

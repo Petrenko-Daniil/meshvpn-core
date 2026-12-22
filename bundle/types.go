@@ -518,7 +518,9 @@ func (x *NodeExtCredBox) UnmarshalCBOR(b []byte) error {
 func (x NodeSlots) MarshalCBOR() ([]byte, error) {
 	type plain NodeSlots
 	p := plain(x)
-	fillRequired(&p)
+	if p.Slots == nil {
+		p.Slots = []NodeSlot{}
+	}
 	return cbor.MarshalRecord(p)
 }
 
@@ -532,7 +534,9 @@ func (x *NodeSlots) UnmarshalCBOR(b []byte) error {
 func (x NodeSlot) MarshalCBOR() ([]byte, error) {
 	type plain NodeSlot
 	p := plain(x)
-	fillRequired(&p)
+	if p.UID == nil {
+		p.UID = []byte{}
+	}
 	return cbor.MarshalRecord(p)
 }
 
@@ -545,9 +549,7 @@ func (x *NodeSlot) UnmarshalCBOR(b []byte) error {
 // MarshalCBOR implements cbor.Marshaler.
 func (x NodeAwgPeer) MarshalCBOR() ([]byte, error) {
 	type plain NodeAwgPeer
-	p := plain(x)
-	fillRequired(&p)
-	return cbor.MarshalRecord(p)
+	return cbor.MarshalRecord(plain(x))
 }
 
 // UnmarshalCBOR implements cbor.Unmarshaler.
@@ -784,7 +786,12 @@ func (x *DeviceCreds) UnmarshalCBOR(b []byte) error {
 func (x NodeCred) MarshalCBOR() ([]byte, error) {
 	type plain NodeCred
 	p := plain(x)
-	fillRequired(&p)
+	if p.Target == nil {
+		p.Target = []byte{}
+	}
+	if p.Secret == nil {
+		p.Secret = []byte{}
+	}
 	return cbor.MarshalRecord(p)
 }
 

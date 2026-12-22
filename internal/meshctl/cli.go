@@ -1329,7 +1329,8 @@ func (a *App) cmdNode(ctx context.Context, g *globalOpts, args []string) error {
 	awgKeyHex := fs.String("awg-key", "", "AmneziaWG X25519 public key (64 hex chars)")
 	awgPool4 := fs.String("awg-ipv4-pool", "", "AmneziaWG IPv4 /16 pool CIDR")
 	awgPool6 := fs.String("awg-ipv6-pool", "", "AmneziaWG IPv6 /64 pool CIDR")
-	fs.Var(&awgObfsFlag, "awg-obfs", "AmneziaWG obfs key=value (repeatable)")
+	fs.Var(&awgObfsFlag, "awg-obfs", "AmneziaWG obfs key=value (repeatable); omitted: random valid set is generated")
+	awgNoObfs := fs.Bool("awg-no-obfs", false, "AmneziaWG node without obfuscation (plain WireGuard framing); no random set is generated")
 	fs.Var(&depsFlag, "dep", "causal dependency op_hash hex (repeatable)")
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
@@ -1417,16 +1418,11 @@ func (a *App) cmdNode(ctx context.Context, g *globalOpts, args []string) error {
 			IPv4Pool:  *awgPool4,
 			IPv6Pool:  *awgPool6,
 		}
-		if len(awgObfsFlag) > 0 {
-			ap.Obfs = map[string]any{}
-			for _, kv := range awgObfsFlag {
-				k, v, err := parseParamKV(kv)
-				if err != nil {
-					return fmt.Errorf("awg-obfs: %w", err)
-				}
-				ap.Obfs[k] = v
-			}
+		obfs, err := awgObfsForNodeAdd(awgObfsFlag, *awgNoObfs, nil)
+		if err != nil {
+			return err
 		}
+		ap.Obfs = obfs
 		spec.AWG = ap
 	}
 

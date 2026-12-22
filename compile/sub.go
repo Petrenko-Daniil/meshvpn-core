@@ -486,7 +486,7 @@ func vlessLink(e entry, kind node.TransportKind, id string) string {
 	q.Set("sid", hex.EncodeToString(bytesParam(e.p, ParamSID)))
 	if kind == node.XHTTP {
 		q.Set("type", "xhttp")
-		q.Set("path", text(e.p, ParamPath))
+		q.Set("path", orDefault(text(e.p, ParamPath), "/"))
 		q.Set("mode", text(e.p, ParamMode))
 	} else {
 		q.Set("type", "tcp")

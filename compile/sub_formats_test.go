@@ -545,6 +545,65 @@ func TestXrayAndClashNeverEmitInsecure(t *testing.T) {
 	}
 }
 
+func TestXHTTPDefaultPathAcrossFormats(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	baseView, c := out.views[string(devA)], out.creds[string(devA)]
+	xhIdx := slices.IndexFunc(baseView.Entries, func(e bundle.EntryPoint) bool {
+		return e.Transport.Protocol == ProtoVLESS && text(e.Transport.Params, ParamNetwork) == "xhttp"
+	})
+	if xhIdx < 0 {
+		t.Fatal("fixture missing XHTTP entry")
+	}
+	v := *baseView
+	v.Entries = slices.Clone(baseView.Entries)
+	e := v.Entries[xhIdx]
+	e.Transport.Params = maps.Clone(e.Transport.Params)
+	delete(e.Transport.Params, ParamPath)
+	v.Entries[xhIdx] = e
+
+	linksRaw, err := RenderSubscription(&v, c, "links")
+	if err != nil {
+		t.Fatalf("links: %v", err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(linksRaw)))
+	if err != nil {
+		t.Fatalf("decode links: %v", err)
+	}
+	var checkedLink bool
+	for _, line := range strings.Split(strings.TrimSpace(string(decoded)), "\n") {
+		u, err := url.Parse(line)
+		if err != nil {
+			t.Fatalf("parse link: %v", err)
+		}
+		if u.Query().Get("type") == "xhttp" {
+			if got := u.Query().Get("path"); got != "/" {
+				t.Fatalf("links xhttp default path = %q, want %q", got, "/")
+			}
+			checkedLink = true
+		}
+	}
+	if !checkedLink {
+		t.Fatal("links output missing xhttp URI")
+	}
+
+	xrayRaw, err := RenderSubscription(&v, c, "xray")
+	if err != nil {
+		t.Fatalf("xray: %v", err)
+	}
+	if !strings.Contains(string(xrayRaw), `"path": "/"`) {
+		t.Fatalf("xray output missing default path \"/\":\n%s", xrayRaw)
+	}
+
+	clashRaw, err := RenderSubscription(&v, c, "clash")
+	if err != nil {
+		t.Fatalf("clash: %v", err)
+	}
+	if !strings.Contains(string(clashRaw), `path: "/"`) {
+		t.Fatalf("clash output missing default path \"/\":\n%s", clashRaw)
+	}
+}
+
 func assertHas(t *testing.T, cond bool, desc string) {
 	t.Helper()
 	if !cond {

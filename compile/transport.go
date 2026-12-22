@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -70,6 +69,15 @@ var errSkip = errors.New("compile: endpoint skipped")
 func text(p map[string]bundle.Scalar, k string) string {
 	s, _ := p[k].Value().(string)
 	return s
+}
+
+// hostPort joins a host and a port the way net.JoinHostPort does, without
+// importing package net (determinism rule: core/compile has no network access).
+func hostPort(host, port string) string {
+	if strings.Contains(host, ":") {
+		return "[" + host + "]:" + port
+	}
+	return host + ":" + port
 }
 
 // classify returns the server transport of a profile.
@@ -201,7 +209,7 @@ func serverParams(n *Node, kind node.TransportKind, params map[string]bundle.Sca
 		}
 		dest := text(params, ParamDest)
 		if dest == "" {
-			dest = net.JoinHostPort(sni, "443")
+			dest = hostPort(sni, "443")
 		}
 		r := &node.RealityParams{Dest: dest, ServerNames: []string{sni}, PrivateKey: KeyReality}
 		for _, s := range n.Reality.ShortIDs {

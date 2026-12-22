@@ -54,6 +54,9 @@ type opCopy struct {
 // usable; call NewSet.
 type Set struct {
 	ops map[Hash][]opCopy
+	// added lists the op_hash of every copy stored, in Add order, so that a
+	// Replay can see what changed since it last looked.
+	added []Hash
 }
 
 // NewSet returns an empty set.
@@ -75,6 +78,7 @@ func (s *Set) Add(raw []byte) (Hash, error) {
 			return h, nil
 		}
 	}
+	s.added = append(s.added, h)
 	s.ops[h] = append(s.ops[h], opCopy{op: op, raw: string(raw)})
 	slices.SortFunc(s.ops[h], func(a, b opCopy) int { return bytes.Compare([]byte(a.raw), []byte(b.raw)) })
 	return h, nil
@@ -288,45 +292,56 @@ type State struct {
 func (e *Evaluator) State() *State {
 	acc := map[EntityKey]*entityAcc{}
 	for _, h := range e.set.Hashes() {
-		if !e.Valid(h) {
-			continue
+		if e.Valid(h) {
+			e.fold(acc, h)
 		}
-		op := e.set.ops[h][0].op
-		k := EntityKey{op.Body.Entity.Type, string(op.Body.Entity.ID)}
-		a := acc[k]
-		if a == nil {
-			a = &entityAcc{fields: map[uint64]register{}}
-			acc[k] = a
+	}
+	return e.materialize(acc)
+}
+
+// fold merges the valid op h into acc and returns its entity. The merge is
+// commutative and associative (maximum by order key, monotone revoke), so
+// folding ops one at a time in any order gives the same accumulator.
+func (e *Evaluator) fold(acc map[EntityKey]*entityAcc, h Hash) EntityKey {
+	op := e.set.ops[h][0].op
+	k := EntityKey{op.Body.Entity.Type, string(op.Body.Entity.ID)}
+	a := acc[k]
+	if a == nil {
+		a = &entityAcc{fields: map[uint64]register{}}
+		acc[k] = a
+	}
+	ok := op.orderKey(h)
+	switch op.Body.Action {
+	case ActionRevoke:
+		a.revoked = true
+	case ActionTombstone:
+		if a.tomb == nil || a.tomb.compare(ok) < 0 {
+			a.tomb = &ok
 		}
-		ok := op.orderKey(h)
-		switch op.Body.Action {
-		case ActionRevoke:
-			a.revoked = true
-		case ActionTombstone:
-			if a.tomb == nil || a.tomb.compare(ok) < 0 {
-				a.tomb = &ok
+	case ActionPut:
+		fw := FieldWinner{
+			Time:   op.Time,
+			Author: bytes.Clone(op.Author.Key),
+			OpHash: h,
+			Fields: op.Body.Fields,
+		}
+		for _, d := range op.Deps {
+			dh := Hash(d)
+			fw.Deps = append(fw.Deps, dh)
+			if cs, ok := e.set.ops[dh]; ok && cs[0].op.Time > fw.MaxDepTime {
+				fw.MaxDepTime = cs[0].op.Time
 			}
-		case ActionPut:
-			fw := FieldWinner{
-				Time:   op.Time,
-				Author: bytes.Clone(op.Author.Key),
-				OpHash: h,
-				Fields: op.Body.Fields,
-			}
-			for _, d := range op.Deps {
-				dh := Hash(d)
-				fw.Deps = append(fw.Deps, dh)
-				if cs, ok := e.set.ops[dh]; ok && cs[0].op.Time > fw.MaxDepTime {
-					fw.MaxDepTime = cs[0].op.Time
-				}
-			}
-			for f, v := range op.Body.Fields {
-				if cur, has := a.fields[f]; !has || cur.key.compare(ok) < 0 {
-					a.fields[f] = register{key: ok, value: v, winner: fw}
-				}
+		}
+		for f, v := range op.Body.Fields {
+			if cur, has := a.fields[f]; !has || cur.key.compare(ok) < 0 {
+				a.fields[f] = register{key: ok, value: v, winner: fw}
 			}
 		}
 	}
+	return k
+}
+
+func (e *Evaluator) materialize(acc map[EntityKey]*entityAcc) *State {
 	netID, _ := e.chain.NetworkID()
 	st := &State{
 		Network:  netID[:],
@@ -335,24 +350,30 @@ func (e *Evaluator) State() *State {
 		Winners:  map[EntityKey]map[uint64]FieldWinner{},
 	}
 	for k, a := range acc {
-		if a.revoked {
-			st.Revoked[k] = true
-			continue
-		}
-		vis := map[uint64]cbor.RawMessage{}
-		win := map[uint64]FieldWinner{}
-		for f, r := range a.fields {
-			if a.tomb == nil || r.key.compare(*a.tomb) > 0 {
-				vis[f] = r.value
-				win[f] = r.winner
-			}
-		}
-		if len(vis) > 0 {
-			st.Entities[k] = vis
-			st.Winners[k] = win
-		}
+		a.publish(st, k)
 	}
 	return st
+}
+
+// publish writes the visible part of entity k into st, which must not hold
+// Entities or Winners entries for k yet.
+func (a *entityAcc) publish(st *State, k EntityKey) {
+	if a.revoked {
+		st.Revoked[k] = true
+		return
+	}
+	vis := map[uint64]cbor.RawMessage{}
+	win := map[uint64]FieldWinner{}
+	for f, r := range a.fields {
+		if a.tomb == nil || r.key.compare(*a.tomb) > 0 {
+			vis[f] = r.value
+			win[f] = r.winner
+		}
+	}
+	if len(vis) > 0 {
+		st.Entities[k] = vis
+		st.Winners[k] = win
+	}
 }
 
 type stateRecord struct {

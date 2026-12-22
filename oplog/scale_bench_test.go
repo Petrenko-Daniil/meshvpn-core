@@ -91,3 +91,32 @@ func BenchmarkReplay10k(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkState10k evaluates an already decoded 10k set in full: what adding
+// one op cost a store before Replay.
+func BenchmarkState10k(b *testing.B) {
+	c, raws, now := benchDeviceOps(b, benchScaleDevices)
+	s := NewSet()
+	for _, raw := range raws {
+		if _, err := s.Add(raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for b.Loop() {
+		NewEvaluator(c, s, now).State()
+	}
+}
+
+// BenchmarkReplayCold10k is the first evaluation with NewReplay.
+func BenchmarkReplayCold10k(b *testing.B) {
+	c, raws, now := benchDeviceOps(b, benchScaleDevices)
+	s := NewSet()
+	for _, raw := range raws {
+		if _, err := s.Add(raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for b.Loop() {
+		NewReplay(c, s, now)
+	}
+}

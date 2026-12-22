@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	gosync "sync"
@@ -190,7 +189,6 @@ type MemStore struct {
 	opSet           *oplog.Set
 	ops             map[oplog.Hash]*opEntry
 	byAuthor        map[authorInc]map[oplog.Hash]struct{}
-	refHashes       map[oplog.Hash]struct{}
 	dirtyOps        bool
 	cachedOpsDig    crypto.Hash
 	cachedHashes    []oplog.Hash
@@ -207,9 +205,10 @@ type MemStore struct {
 	cachedState         *oplog.State
 	cachedStateDigestOK bool
 	cachedStateDigest   crypto.Hash
-	pendingStateOps     []oplog.Hash
-	pendingFullEval     bool
-	stateEvalCount      uint64
+	// replay continues the last evaluation when ops are only added. It is
+	// nil until the first evaluation and after any other mutation.
+	replay         *oplog.Replay
+	stateEvalCount uint64
 }
 
 // NewMemStore creates an empty in-memory Store.
@@ -222,7 +221,6 @@ func NewMemStore() *MemStore {
 		opSet:      oplog.NewSet(),
 		ops:        map[oplog.Hash]*opEntry{},
 		byAuthor:   map[authorInc]map[oplog.Hash]struct{}{},
-		refHashes:  map[oplog.Hash]struct{}{},
 		dirtyOps:   true,
 	}
 }
@@ -655,9 +653,8 @@ func (s *MemStore) putNormalizedOpMemoryOnly(op *oplog.Op, h oplog.Hash, sig [cr
 		s.byAuthor[ai] = set
 	}
 	set[h] = struct{}{}
-	s.recordOpRefsLocked(op)
 	s.dirtyOps = true
-	s.invalidateStateCacheForNewOpLocked(h)
+	s.invalidateStateCacheForNewOpLocked()
 	return true, "", nil
 }
 
@@ -1202,43 +1199,19 @@ func (s *MemStore) IngestOp(expectedNet chain.Hash, rawOp []byte) (IngestResult,
 	}, nil
 }
 
-// maxPendingStateOps bounds the queue of new op hashes eligible for
-// incremental state evaluation before falling back to a full replay.
-const maxPendingStateOps = 256
-
-func (s *MemStore) recordOpRefsLocked(op *oplog.Op) {
-	if len(op.PrevByAuthor) == crypto.HashSize {
-		s.refHashes[oplog.Hash(op.PrevByAuthor)] = struct{}{}
-	}
-	for _, d := range op.Deps {
-		if len(d) == crypto.HashSize {
-			s.refHashes[oplog.Hash(d)] = struct{}{}
-		}
-	}
-}
-
 func (s *MemStore) invalidateStateCacheLocked() {
-	s.stateVersion++
-	s.cachedStateOK = false
+	s.invalidateStateCacheForNewOpLocked()
 	s.cachedState = nil
-	s.cachedStateDigestOK = false
-	s.cachedStateDigest = crypto.Hash{}
-	s.pendingStateOps = nil
-	s.pendingFullEval = true
+	s.replay = nil
 }
 
-func (s *MemStore) invalidateStateCacheForNewOpLocked(h oplog.Hash) {
+// invalidateStateCacheForNewOpLocked marks the cached state stale but keeps
+// the replay, which picks up newly added ops by itself.
+func (s *MemStore) invalidateStateCacheForNewOpLocked() {
 	s.stateVersion++
 	s.cachedStateOK = false
 	s.cachedStateDigestOK = false
 	s.cachedStateDigest = crypto.Hash{}
-	if s.pendingFullEval || s.cachedState == nil || len(s.pendingStateOps) >= maxPendingStateOps {
-		s.pendingFullEval = true
-		s.pendingStateOps = nil
-		s.cachedState = nil
-		return
-	}
-	s.pendingStateOps = append(s.pendingStateOps, h)
 }
 
 func (s *MemStore) stateCacheHitLocked(now hlc.Timestamp) bool {
@@ -1314,111 +1287,11 @@ func (s *MemStore) computeStateValidityBoundsLocked(now hlc.Timestamp) (hlc.Time
 	return minValid, maxValid
 }
 
-// tryIncrementalStateLocked applies pending newly inserted ops onto the
-// previous immutable cachedState when doing so is provably equivalent to a
-// full oplog.Evaluator.State() replay:
-//   - the chain is unchanged (cachedStateHead and cachedStateChainVer match),
-//   - no existing op gained/evicted a copy (pendingFullEval is false),
-//   - now remains within the previous [cachedStateMin, cachedStateMax] bounds,
-//   - no pending op hash is referenced by any op's PrevByAuthor or Deps
-//     (checked against refHashes, so previously evaluated ops cannot flip
-//     validity via bad_prev or missing_deps, and self-cycles are excluded), and
-//   - every pending op is either invalid at now (no effect on State) or a
-//     valid ActionRevoke (monotone and absorbs Put/Tombstone for its entity).
-//
-// Updates are published copy-on-write so previously handed-out snapshots are
-// never mutated. Any other mutation (ActionPut, ActionTombstone, chain change,
-// duplicate-hash copy, referenced hash, or time-boundary crossing) returns
-// false and falls back to full replay.
-func (s *MemStore) tryIncrementalStateLocked(head chain.Hash, now hlc.Timestamp) bool {
-	if s.pendingFullEval || s.cachedState == nil || len(s.pendingStateOps) == 0 {
-		return false
-	}
-	if s.cachedStateHead != head || s.cachedStateChainVer != s.chainVersion {
-		return false
-	}
-	if now < s.cachedStateMin || now > s.cachedStateMax {
-		return false
-	}
-	for _, h := range s.pendingStateOps {
-		if _, referenced := s.refHashes[h]; referenced {
-			return false
-		}
-	}
-
-	ev := oplog.NewEvaluator(s.chain, s.opSet, now)
-	var revokedKeys []oplog.EntityKey
-	for _, h := range s.pendingStateOps {
-		e, ok := s.ops[h]
-		if !ok || len(e.copies) == 0 {
-			return false
-		}
-		if !ev.Valid(h) {
-			continue
-		}
-		op, err := oplog.Decode([]byte(e.copies[0].raw))
-		if err != nil || op.Body.Action != oplog.ActionRevoke {
-			return false
-		}
-		revokedKeys = append(revokedKeys, oplog.EntityKey{
-			Type: op.Body.Entity.Type,
-			ID:   string(op.Body.Entity.ID),
-		})
-	}
-
-	minValid := s.cachedStateMin
-	maxValid := s.cachedStateMax
-	nowPhys := now.Physical()
-	for _, h := range s.pendingStateOps {
-		tightenOpTimeBound(s.ops[h].time, nowPhys, &minValid, &maxValid)
-	}
-
-	prev := s.cachedState
-	var toRevoke []oplog.EntityKey
-	for _, k := range revokedKeys {
-		_, inEnt := prev.Entities[k]
-		_, inWin := prev.Winners[k]
-		if !prev.Revoked[k] || inEnt || inWin {
-			toRevoke = append(toRevoke, k)
-		}
-	}
-
-	next := prev
-	if len(toRevoke) > 0 {
-		entities := maps.Clone(prev.Entities)
-		revoked := maps.Clone(prev.Revoked)
-		if revoked == nil {
-			revoked = make(map[oplog.EntityKey]bool, len(toRevoke))
-		}
-		winners := maps.Clone(prev.Winners)
-		for _, k := range toRevoke {
-			delete(entities, k)
-			delete(winners, k)
-			revoked[k] = true
-		}
-		next = &oplog.State{
-			Network:  prev.Network,
-			Entities: entities,
-			Revoked:  revoked,
-			Winners:  winners,
-		}
-		s.cachedStateDigestOK = false
-		s.cachedStateDigest = crypto.Hash{}
-	}
-
-	s.cachedState = next
-	s.cachedStateVer = s.stateVersion
-	s.cachedStateHead = head
-	s.cachedStateChainVer = s.chainVersion
-	s.cachedStateMin = minValid
-	s.cachedStateMax = maxValid
-	s.cachedStateOK = true
-	s.pendingStateOps = nil
-	s.pendingFullEval = false
-	s.stateEvalCount++
-	return true
-}
-
+// ensureOplogStateLocked brings cachedState up to date for head and now. It
+// evaluates only the newly added ops when oplog.Replay can prove that the
+// result equals a full replay, and replays everything otherwise (chain
+// change, new copy of a known op, an added op that an evaluated op refers to,
+// or now leaving the future-op window).
 func (s *MemStore) ensureOplogStateLocked(now hlc.Timestamp) error {
 	head, ok := s.chain.Head()
 	if !ok {
@@ -1427,22 +1300,24 @@ func (s *MemStore) ensureOplogStateLocked(now hlc.Timestamp) error {
 	if s.stateCacheHitLocked(now) && s.cachedStateHead == head {
 		return nil
 	}
-	if s.tryIncrementalStateLocked(head, now) {
-		return nil
+	var st *oplog.State
+	ok = false
+	if s.replay != nil && s.cachedStateChainVer == s.chainVersion {
+		st, ok = s.replay.Update(now)
 	}
-	st := oplog.NewEvaluator(s.chain, s.opSet, now).State()
-	minValid, maxValid := s.computeStateValidityBoundsLocked(now)
+	if !ok {
+		s.replay, st = oplog.NewReplay(s.chain, s.opSet, now)
+	}
+	if st != s.cachedState {
+		s.cachedStateDigestOK = false
+		s.cachedStateDigest = crypto.Hash{}
+	}
+	s.cachedStateMin, s.cachedStateMax = s.computeStateValidityBoundsLocked(now)
 	s.cachedState = st
 	s.cachedStateVer = s.stateVersion
 	s.cachedStateHead = head
 	s.cachedStateChainVer = s.chainVersion
-	s.cachedStateMin = minValid
-	s.cachedStateMax = maxValid
 	s.cachedStateOK = true
-	s.cachedStateDigestOK = false
-	s.cachedStateDigest = crypto.Hash{}
-	s.pendingStateOps = nil
-	s.pendingFullEval = false
 	s.stateEvalCount++
 	return nil
 }

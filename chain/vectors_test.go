@@ -291,3 +291,21 @@ func TestVectorsFork(t *testing.T) {
 func TestVectorsRevoke(t *testing.T) {
 	vectors.MustLoad(t, "chain/revoke").Run(t, func(t *testing.T, c vectors.Case) { runChainCase(t, c) })
 }
+
+func TestVectorsEncodingErrors(t *testing.T) {
+	vectors.MustLoad(t, "chain/encoding_errors").Run(t, func(t *testing.T, c vectors.Case) {
+		var raw vectors.Hex
+		c.MustInput(t, "cbor", &raw)
+		want, ok := c.ExpectError()
+		if !ok {
+			t.Fatal("missing expect.error")
+		}
+		_, err := Decode(raw)
+		if err == nil {
+			t.Fatalf("Decode succeeded, want error %q", want)
+		}
+		if got := Code(err); got != want {
+			t.Fatalf("Decode error code = %q (%v), want %q", got, err, want)
+		}
+	})
+}

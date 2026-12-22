@@ -224,3 +224,77 @@ func TestVectorsDedup(t *testing.T) {
 		}
 	})
 }
+
+func TestVectorsDedupRules(t *testing.T) {
+	unmarshalEP := func(t *testing.T, raw json.RawMessage) Endpoint {
+		t.Helper()
+		var e Endpoint
+		if err := json.Unmarshal(raw, &e); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	vectors.MustLoad(t, "extsub/parse/dedup_rules").Run(t, func(t *testing.T, c vectors.Case) {
+		var kind string
+		c.MustInput(t, "kind", &kind)
+		switch kind {
+		case "compare":
+			a := External(unmarshalEP(t, c.Input["a"]))
+			b := External(unmarshalEP(t, c.Input["b"]))
+			var wantSame bool
+			var refA, refB vectors.Hex
+			c.MustExpect(t, "same_ref", &wantSame)
+			c.MustExpect(t, "ref_a", &refA)
+			c.MustExpect(t, "ref_b", &refB)
+			if !bytes.Equal(a.Ref, refA) || !bytes.Equal(b.Ref, refB) {
+				t.Fatalf("refs = (%x, %x), want (%x, %x)", a.Ref, b.Ref, refA, refB)
+			}
+			if gotSame := bytes.Equal(a.Ref, b.Ref); gotSame != wantSame {
+				t.Fatalf("same_ref = %v, want %v", gotSame, wantSame)
+			}
+		case "external":
+			x := External(unmarshalEP(t, c.Input["endpoint"]))
+			vals := func(m map[string]extsub.Scalar) map[string]any {
+				out := map[string]any{}
+				for k, v := range m {
+					out[k] = v.Value()
+				}
+				return out
+			}
+			got := map[string]any{"protocol": x.Protocol, "host": x.Host, "port": x.Port, "creds": vals(x.Creds)}
+			if x.Label != "" {
+				got["label"] = x.Label
+			}
+			if len(x.Transport) > 0 {
+				got["transport"] = vals(x.Transport)
+			}
+			if want := rawValue(t, c.Expect["external"]); !reflect.DeepEqual(asJSONValue(t, got), want) {
+				t.Fatalf("external = %v\nwant %v", asJSONValue(t, got), want)
+			}
+			var dk, ref vectors.Hex
+			c.MustExpect(t, "dedup", &dk)
+			c.MustExpect(t, "ref", &ref)
+			if k := DedupKey(x); !bytes.Equal(k[:], dk) || !bytes.Equal(x.Ref, ref) {
+				t.Fatalf("dedup_key = %x ref = %x, want %x %x", k, x.Ref, dk, ref)
+			}
+		case "collapse":
+			var eps []Endpoint
+			c.MustInput(t, "endpoints", &eps)
+			got := ExternalEndpoints(&Result{Endpoints: eps})
+			var wantRefs []vectors.Hex
+			var wantLabels []string
+			c.MustExpect(t, "refs", &wantRefs)
+			c.MustExpect(t, "labels", &wantLabels)
+			if len(got) != len(wantRefs) {
+				t.Fatalf("collapsed len = %d, want %d", len(got), len(wantRefs))
+			}
+			for i, x := range got {
+				if !bytes.Equal(x.Ref, wantRefs[i]) || x.Label != wantLabels[i] {
+					t.Fatalf("item %d = (%x, %q), want (%x, %q)", i, x.Ref, x.Label, wantRefs[i], wantLabels[i])
+				}
+			}
+		default:
+			t.Fatalf("unknown kind %q", kind)
+		}
+	})
+}

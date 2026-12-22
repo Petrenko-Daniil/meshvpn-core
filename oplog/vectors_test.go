@@ -190,3 +190,5 @@ func TestVectorsMerge(t *testing.T) { runLogSuite(t, "oplog/merge") }
 func TestVectorsResources(t *testing.T) { runLog(t, loadOrSkip(t, "oplog/resources"), false) }
 
 func TestVectorsSeats(t *testing.T) { runLog(t, loadOrSkip(t, "oplog/seats"), true) }
+
+func TestVectorsSeatLimits(t *testing.T) { runLog(t, loadOrSkip(t, "oplog/seat_limits"), true) }

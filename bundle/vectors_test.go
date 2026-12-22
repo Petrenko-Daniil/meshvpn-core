@@ -484,9 +484,11 @@ type modelJSON struct {
 			Protocol string
 			Params   map[string]any
 		}
-		Region string
-		Caps   uint64
-		Tags   []string
+		Region   string
+		Caps     uint64
+		Tags     []string
+		Provider vectors.Hex
+		Via      vectors.Hex
 	}
 	Edges []struct {
 		From, To vectors.Hex
@@ -604,7 +606,8 @@ func setValue(t *testing.T, x any, fv reflect.Value) {
 func modelFrom(t *testing.T, mj *modelJSON) *Model {
 	m := &Model{}
 	for _, n := range mj.Nodes {
-		mn := ModelNode{Ref: n.Ref, Overlay: n.Overlay, Region: n.Region, Caps: n.Caps, Tags: n.Tags}
+		mn := ModelNode{Ref: n.Ref, Overlay: n.Overlay, Region: n.Region, Caps: n.Caps, Tags: n.Tags,
+			Provider: n.Provider, Via: n.Via}
 		for _, p := range n.Public {
 			ep := ModelEndpoint{Ref: p.Ref, Address: p.Address, Port: p.Port, Transport: transportOf(t, p.Protocol, p.Params)}
 			if p.Bucket != nil {
@@ -703,6 +706,92 @@ func TestVectorsProject(t *testing.T) {
 			if !bytes.Equal(n.Ref, nodes[i]) {
 				t.Errorf("node %d = %x", i, n.Ref)
 			}
+		}
+	})
+}
+
+func TestVectorsProjectErrors(t *testing.T) {
+	vectors.MustLoad(t, "bundle/project_errors").Run(t, func(t *testing.T, c vectors.Case) {
+		var kind, variant string
+		var dev, bucket vectors.Hex
+		var mj modelJSON
+		c.MustInput(t, "kind", &kind)
+		c.MustInput(t, "variant", &variant)
+		c.MustInput(t, "device_id", &dev)
+		c.MustInput(t, "bucket", &bucket)
+		c.MustInput(t, "model", &mj)
+		v := map[string]Variant{"logical": VariantLogical, "paths": VariantPaths}[variant]
+		m := modelFrom(t, &mj)
+
+		switch kind {
+		case "reject":
+			want, ok := c.ExpectError()
+			if !ok {
+				t.Fatal("missing expect.error")
+			}
+			_, err := Project(m, v, dev, bucket)
+			if err == nil {
+				t.Fatalf("Project succeeded, want error %q", want)
+			}
+			wantSub := map[string]string{
+				"probe_sink_leak": "probe sink address",
+				"empty_bucket":    "empty bucket",
+				"unknown_variant": "unknown projection variant",
+			}[want]
+			if wantSub == "" || !strings.Contains(err.Error(), wantSub) {
+				t.Fatalf("Project error = %q, want substring %q (code %q)", err.Error(), wantSub, want)
+			}
+		case "gateway_isolation":
+			var wantNode, wantPath bool
+			var leaks []vectors.Hex
+			c.MustExpect(t, "contains_node", &wantNode)
+			c.MustExpect(t, "contains_path", &wantPath)
+			c.MustExpect(t, "must_not_contain", &leaks)
+			got, err := Project(m, v, dev, bucket)
+			if err != nil {
+				t.Fatalf("Project: %v", err)
+			}
+			raw, err := got.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, l := range leaks {
+				if bytes.Contains(raw, l) {
+					t.Errorf("view contains forbidden %x", l)
+				}
+			}
+			var hasNode, hasPath bool
+			if c.HasExpect("node_ref") {
+				var nr, pid vectors.Hex
+				c.MustExpect(t, "node_ref", &nr)
+				c.MustExpect(t, "path_id", &pid)
+				for _, n := range got.Nodes {
+					if bytes.Equal(n.Ref, nr) {
+						hasNode = true
+					}
+				}
+				for _, p := range got.Paths {
+					if bytes.Equal(p.ID, pid) {
+						hasPath = true
+					}
+				}
+			} else {
+				for _, n := range got.Nodes {
+					if bytes.Equal(n.Ref, leaks[0]) {
+						hasNode = true
+					}
+				}
+				for _, p := range got.Paths {
+					if bytes.Equal(p.ID, leaks[1]) {
+						hasPath = true
+					}
+				}
+			}
+			if hasNode != wantNode || hasPath != wantPath {
+				t.Fatalf("contains (node=%v, path=%v), want (%v, %v)", hasNode, hasPath, wantNode, wantPath)
+			}
+		default:
+			t.Fatalf("unknown kind %q", kind)
 		}
 	})
 }

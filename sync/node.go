@@ -36,6 +36,10 @@ type NodeConfig struct {
 	IncludeStateDigest bool
 }
 
+// maxWithheldReports bounds Node.withheld so repeated withholding by a peer
+// cannot grow memory without limit.
+const maxWithheldReports = 256
+
 // Node combines an Authority, Store, PeerSession reconciler, and rpc.Endpoint
 // over an injected env.Env. It satisfies sim.Node.
 type Node struct {
@@ -50,6 +54,7 @@ type Node struct {
 	withheld  []Result
 	negCache  *NegativeCache
 	syncTimer env.Timer
+	stopped   bool
 }
 
 // NewNode constructs an authority Node with the given config. Call Start(e)
@@ -75,6 +80,11 @@ func NewNode(cfg NodeConfig) *Node {
 
 // Start initializes storage, RPC handlers, and the periodic anti-entropy loop.
 func (n *Node) Start(e env.Env) {
+	if n.syncTimer != nil {
+		n.syncTimer.Stop()
+		n.syncTimer = nil
+	}
+	n.stopped = false
 	n.env = e
 	n.inFlight = map[env.NodeID]bool{}
 	st, err := OpenStorageStore(e.Storage)
@@ -136,6 +146,9 @@ func (n *Node) SubmitLocal(op []byte, aums [][]byte) (*SubmitOpResponse, error) 
 // TriggerSync immediately starts a reconciliation session with every peer that
 // does not already have one in flight.
 func (n *Node) TriggerSync() {
+	if n.stopped {
+		return
+	}
 	for _, p := range n.peers {
 		if p == n.env.Network.Self() || n.inFlight[p] {
 			continue
@@ -153,9 +166,24 @@ func (n *Node) notifyPeers() {
 	}
 }
 
+// Stop cancels the periodic anti-entropy timer and prevents rescheduling.
+func (n *Node) Stop() {
+	n.stopped = true
+	if n.syncTimer != nil {
+		n.syncTimer.Stop()
+		n.syncTimer = nil
+	}
+}
+
 func (n *Node) scheduleNextSync() {
+	if n.stopped {
+		return
+	}
 	jitter := int64(n.env.Rand.IntN(max(1, int(n.cfg.SyncIntervalMs/5))))
 	n.syncTimer = n.env.Clock.AfterFunc(n.cfg.SyncIntervalMs+jitter, func() {
+		if n.stopped {
+			return
+		}
 		n.TriggerSync()
 		n.scheduleNextSync()
 	})
@@ -168,11 +196,17 @@ func (n *Node) startPeerSync(peer env.NodeID) {
 		delete(n.inFlight, peer)
 		if len(res.WithheldIDs) > 0 {
 			n.withheld = append(n.withheld, res)
+			if len(n.withheld) > maxWithheldReports {
+				n.withheld = slices.Delete(n.withheld, 0, len(n.withheld)-maxWithheldReports)
+			}
 		}
 	})
 }
 
 func (n *Node) handleOneway(from env.NodeID, msg []byte) {
+	if n.stopped {
+		return
+	}
 	if len(msg) > 0 && msg[0] == rpcOnewayNotify && !n.inFlight[from] {
 		n.startPeerSync(from)
 	}

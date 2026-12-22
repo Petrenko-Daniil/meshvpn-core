@@ -112,8 +112,9 @@ func DefaultRateLimits() RateLimits {
 }
 
 type bucketKey struct {
-	ep  Endpoint
-	key string
+	ep   Endpoint
+	peer bool // distinguishes CallerPeerAuthority from non-peer roles on EndpointSubmitOp
+	key  string
 }
 
 type tokenBucket struct {
@@ -199,6 +200,9 @@ type RateLimiter struct {
 	clock      env.Clock
 	limits     RateLimits
 	maxBuckets int
+	hasNow     bool
+	lastRaw    int64
+	mono       int64
 	seq        uint64
 	buckets    map[bucketKey]*tokenBucket
 	fullHeap   bucketHeap
@@ -247,6 +251,30 @@ func (rl *RateLimiter) ruleFor(ep Endpoint, role CallerRole) RateLimitRule {
 	}
 }
 
+func (rl *RateLimiter) nowLocked() int64 {
+	raw := rl.clock.Now()
+	if !rl.hasNow {
+		rl.hasNow = true
+		rl.lastRaw = raw
+		rl.mono = raw
+		return raw
+	}
+	if raw > rl.lastRaw {
+		if rl.lastRaw < 0 && raw > math.MaxInt64+rl.lastRaw {
+			rl.mono = math.MaxInt64
+		} else {
+			delta := raw - rl.lastRaw
+			if rl.mono >= 0 && delta >= math.MaxInt64-rl.mono {
+				rl.mono = math.MaxInt64
+			} else {
+				rl.mono += delta
+			}
+		}
+	}
+	rl.lastRaw = raw
+	return rl.mono
+}
+
 // Allow checks and consumes 1 token for (ep, role, identityKey). If the limit
 // is exceeded, it returns (false, retryAfterSeconds) without consuming a token.
 // A rule with RatePerMin == 0 or Burst == 0 disables limiting for that endpoint.
@@ -260,17 +288,21 @@ func (rl *RateLimiter) Allow(ep Endpoint, role CallerRole, identityKey string) (
 	}
 	rate := int64(rule.RatePerMin)
 	maxTokens := int64(rule.Burst) * bucketScale
-	now := rl.clock.Now()
 
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	now := rl.nowLocked()
 
 	maxBuckets := rl.maxBuckets
 	if maxBuckets <= 0 {
 		maxBuckets = DefaultMaxRateLimitBuckets
 	}
 
-	k := bucketKey{ep: ep, key: identityKey}
+	k := bucketKey{
+		ep:   ep,
+		peer: ep == EndpointSubmitOp && role == CallerPeerAuthority,
+		key:  identityKey,
+	}
 	b, ok := rl.buckets[k]
 	if !ok {
 		rl.evictFullLocked(now)
@@ -300,16 +332,20 @@ func (rl *RateLimiter) Allow(ep Endpoint, role CallerRole, identityKey string) (
 	}
 
 	if now > b.lastMs {
-		elapsed := now - b.lastMs
-		b.lastMs = now
 		// Avoid overflow for huge elapsed intervals.
-		if elapsed > maxTokens/rate+1 {
+		if b.lastMs < 0 && now > math.MaxInt64+b.lastMs {
 			b.milliTokens = maxTokens
 		} else {
-			b.milliTokens = min(maxTokens, b.milliTokens+elapsed*rate)
+			elapsed := now - b.lastMs
+			if elapsed > maxTokens/rate+1 {
+				b.milliTokens = maxTokens
+			} else {
+				b.milliTokens = min(maxTokens, b.milliTokens+elapsed*rate)
+			}
 		}
+		b.lastMs = now
 	} else if now < b.lastMs {
-		// Clock stepped backwards: re-anchor without losing existing tokens.
+		// Re-anchor without losing existing tokens.
 		b.lastMs = now
 	}
 

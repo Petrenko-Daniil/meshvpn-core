@@ -194,6 +194,10 @@ func (ps *PeerSession) fetchSummary(cursor []byte) {
 		ps.peerAuthors = append(ps.peerAuthors, resp.Authors...)
 
 		if len(resp.NextCursor) > 0 {
+			if len(resp.Authors) == 0 || bytes.Equal(resp.NextCursor, cursor) {
+				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing summary cursor"))
+				return
+			}
 			ps.fetchSummary(resp.NextCursor)
 			return
 		}
@@ -250,6 +254,10 @@ func (ps *PeerSession) fetchChainDigest(cursor []byte) {
 		}
 		ps.peerChain = append(ps.peerChain, resp.ChainEntries...)
 		if len(resp.NextCursor) > 0 {
+			if len(resp.ChainEntries) == 0 || bytes.Equal(resp.NextCursor, cursor) {
+				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing chain cursor"))
+				return
+			}
 			ps.fetchChainDigest(resp.NextCursor)
 			return
 		}
@@ -325,6 +333,10 @@ func (ps *PeerSession) pullNextAUMBatch(cursor []byte) {
 			ps.result.WithheldIDs = append(ps.result.WithheldIDs, bytes.Clone(mid))
 		}
 		if len(resp.NextCursor) > 0 {
+			if (len(resp.AUMs) == 0 && len(resp.MissingIDs) == 0) || bytes.Equal(resp.NextCursor, cursor) {
+				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing aum cursor"))
+				return
+			}
 			ps.pullNextAUMBatch(resp.NextCursor)
 			return
 		}
@@ -459,6 +471,10 @@ func (ps *PeerSession) pullRanges(remaining []AuthorRange, cursor []byte) {
 		}
 		ps.ingestOps(resp.Ops)
 		if len(resp.NextCursor) > 0 {
+			if len(resp.Ops) == 0 || bytes.Equal(resp.NextCursor, cursor) {
+				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing range cursor"))
+				return
+			}
 			ps.pullRanges(remaining, resp.NextCursor)
 			return
 		}
@@ -511,6 +527,15 @@ func (ps *PeerSession) nextBucketPrefix(cursor []byte) {
 			return
 		}
 		for _, pb := range resp.Buckets {
+			if len(prefix) < 4 {
+				if len(pb.Prefix) != len(prefix)+1 || !bytes.HasPrefix(pb.Prefix, prefix) {
+					ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "bucket prefix does not extend query prefix"))
+					return
+				}
+			} else if !bytes.Equal(pb.Prefix, prefix) {
+				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "bucket prefix does not match query prefix"))
+				return
+			}
 			cnt, dig, bErr := BucketHash(pb.Prefix, localEntries)
 			if bErr != nil || cnt != pb.Count || !bytes.Equal(dig[:], pb.Hash) {
 				if pb.Count > ps.splitAt && len(pb.Prefix) < 4 {
@@ -521,6 +546,10 @@ func (ps *PeerSession) nextBucketPrefix(cursor []byte) {
 			}
 		}
 		if len(resp.NextCursor) > 0 {
+			if len(resp.Buckets) == 0 || bytes.Equal(resp.NextCursor, cursor) {
+				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing bucket cursor"))
+				return
+			}
 			ps.nextBucketPrefix(resp.NextCursor)
 			return
 		}
@@ -567,6 +596,10 @@ func (ps *PeerSession) nextHashPrefix(cursor []byte) {
 			}
 		}
 		if len(resp.NextCursor) > 0 {
+			if len(resp.Hashes) == 0 || bytes.Equal(resp.NextCursor, cursor) {
+				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing hashes cursor"))
+				return
+			}
 			ps.nextHashPrefix(resp.NextCursor)
 			return
 		}
@@ -639,6 +672,10 @@ func (ps *PeerSession) pullNextOpBatch(cursor []byte) {
 			ps.result.WithheldIDs = append(ps.result.WithheldIDs, bytes.Clone(mid))
 		}
 		if len(resp.NextCursor) > 0 {
+			if (len(resp.Ops) == 0 && len(resp.MissingIDs) == 0) || bytes.Equal(resp.NextCursor, cursor) {
+				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "non-progressing op cursor"))
+				return
+			}
 			// Remove satisfied IDs from pendingOpReqIDs; remaining may arrive on next page.
 			ps.removeSatisfiedPending(gotHashes, resp.MissingIDs)
 			ps.pullNextOpBatch(resp.NextCursor)

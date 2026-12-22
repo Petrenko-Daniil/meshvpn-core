@@ -409,6 +409,12 @@ func (a *Authority) SyncOps(caller Caller, req *SyncOpsRequest) (*SyncOpsRespons
 		if err := cbor.Unmarshal(req.Cursor, &cur); err != nil {
 			return nil, fail(CodeBadValue, HTTPStatusBadRequest, "invalid cursor")
 		}
+		if len(cur.AUMIDs) > MaxSyncOpsAUMIDs || len(cur.OpIDs) > MaxSyncOpsOpIDs || len(cur.Ranges) > MaxSyncOpsRanges {
+			return nil, fail(CodePayloadTooLarge, HTTPStatusPayloadTooLarge, "cursor id/range list exceeds limit")
+		}
+		if len(cur.RangeSkipHash) != 0 && len(cur.RangeSkipHash) != crypto.HashSize {
+			return nil, ErrBadLength
+		}
 	} else {
 		cur = syncOpsCursor{
 			AUMIDs: a.sortAUMIDsTopological(req.AUMIDs),

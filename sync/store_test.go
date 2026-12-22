@@ -870,3 +870,124 @@ func BenchmarkMemStoreStateDigest(b *testing.B) {
 		b.Fatalf("expected zero re-evaluations on repeated StateDigest, got %d", st.stateEvalCount-evalsBefore)
 	}
 }
+
+// TestMemStoreStateCacheNearZeroTime checks that the validity bounds never build
+// a negative HLC physical time when now or op times are at or near zero, and
+// that cached results match a fresh evaluation at those boundaries.
+func TestMemStoreStateCacheNearZeroTime(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	// Op times: 0 and 1000 are far below the future window (threshold < 0),
+	// MaxFutureMs gives threshold == 0, and MaxFutureMs+5000 gives threshold == 5000.
+	opTimes := []int64{0, 1_000, oplog.MaxFutureMs, oplog.MaxFutureMs + 5_000}
+	var prev []byte
+	for i, ts := range opTimes {
+		raw, h := f.makeOp(t, f.admin, 1, uint64(i+1), prev, ts, fmt.Sprintf("z-%d", i), fmt.Sprintf("zv-%d", i))
+		hc := h
+		prev = hc[:]
+		if _, _, err := st.PutOp(raw); err != nil {
+			t.Fatalf("PutOp(time=%d): %v", ts, err)
+		}
+	}
+
+	queries := []hlc.Timestamp{
+		hlc.New(0, 0),
+		hlc.New(0, hlc.MaxLogical),
+		hlc.New(1, 0),
+		hlc.New(4_999, hlc.MaxLogical),
+		hlc.New(5_000, 0),
+		hlc.New(0, 0),
+	}
+	for _, q := range queries {
+		gotSt, err := st.OplogState(q)
+		if err != nil {
+			t.Fatalf("OplogState(%v): %v", q, err)
+		}
+		gotDig, err := st.StateDigest(q)
+		if err != nil {
+			t.Fatalf("StateDigest(%v): %v", q, err)
+		}
+		wantSt, wantDig := uncachedEval(t, st, q)
+		assertStateEqual(t, gotSt, wantSt)
+		if gotDig != wantDig {
+			t.Fatalf("StateDigest(%v) = %x, want %x", q, gotDig, wantDig)
+		}
+	}
+
+	// The op at time 0 is valid at now=0, so its entity must be present there.
+	st0, err := st.OplogState(hlc.New(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st0.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "z-0"}]; !ok {
+		t.Fatal("z-0 (time 0) missing at now=0")
+	}
+	// At now=0 the op at MaxFutureMs+5000 is still deferred (window opens at 5000).
+	if _, ok := st0.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "z-3"}]; ok {
+		t.Fatal("z-3 must be deferred at now=0")
+	}
+	st5, err := st.OplogState(hlc.New(5_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st5.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "z-3"}]; !ok {
+		t.Fatal("z-3 must be visible at now=5000")
+	}
+}
+
+// TestMemStoreStateCacheBackwardsNowMatchesFresh moves now backwards inside a
+// cached validity interval and checks that every answer equals a fresh
+// evaluation with the evaluator directly.
+func TestMemStoreStateCacheBackwardsNowMatchesFresh(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	const baseMs = int64(10_000)
+	const thresholdMs = baseMs + 5_000
+	futureOpMs := thresholdMs + oplog.MaxFutureMs
+
+	rawNow, h1 := f.makeOp(t, f.admin, 1, 1, nil, baseMs, "b-now", "Present")
+	rawFuture, _ := f.makeOp(t, f.admin, 1, 2, h1[:], futureOpMs, "b-future", "Deferred")
+	if _, _, err := st.PutOp(rawNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.PutOp(rawFuture); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fill the cache at a late time, then walk backwards through the same
+	// interval and past the window boundary.
+	seq := []hlc.Timestamp{
+		hlc.New(thresholdMs+100, 0),
+		hlc.New(thresholdMs+1, 0),
+		hlc.New(thresholdMs, 0),
+		hlc.New(thresholdMs-1, hlc.MaxLogical),
+		hlc.New(baseMs, 0),
+		hlc.New(0, 0),
+	}
+	if _, err := st.OplogState(seq[0]); err != nil {
+		t.Fatal(err)
+	}
+	fillEvals := st.stateEvalCount
+	for _, q := range seq {
+		gotSt, err := st.OplogState(q)
+		if err != nil {
+			t.Fatalf("OplogState(%v): %v", q, err)
+		}
+		gotDig, err := st.StateDigest(q)
+		if err != nil {
+			t.Fatalf("StateDigest(%v): %v", q, err)
+		}
+		wantSt, wantDig := uncachedEval(t, st, q)
+		assertStateEqual(t, gotSt, wantSt)
+		if gotDig != wantDig {
+			t.Fatalf("StateDigest(%v) = %x, want %x", q, gotDig, wantDig)
+		}
+	}
+	// Only the step that leaves the cached interval (thresholdMs-1, below the
+	// window's lower bound) re-evaluates; the others are cache hits.
+	if got := st.stateEvalCount - fillEvals; got != 1 {
+		t.Fatalf("re-evaluations on backwards walk = %d, want 1", got)
+	}
+}

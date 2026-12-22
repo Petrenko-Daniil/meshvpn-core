@@ -1206,21 +1206,33 @@ func (s *MemStore) stateCacheHitLocked(now hlc.Timestamp) bool {
 // HLC interval around now over which oplog evaluation cannot cross any
 // future-op window boundary (op.Time - oplog.MaxFutureMs) or KeyDef.NotAfter
 // boundary.
+//
+// The bounds are conservative over-invalidation: the evaluator compares
+// op.Time and KeyDef.NotAfter with now only through the physical part, so an
+// interval that is narrower than necessary can only cause extra recomputation,
+// never a stale result. Seat expiry is outside this cache: State() does not
+// call Seats(), so seat expiry never feeds into the cached OplogState.
 func (s *MemStore) computeStateValidityBoundsLocked(now hlc.Timestamp) (hlc.Timestamp, hlc.Timestamp) {
 	minValid := hlc.Timestamp(0)
 	maxValid := hlc.Timestamp(math.MaxUint64)
-	nowPhys := now.Physical()
+	nowPhys := now.Physical() // always >= 0: the physical part is 48 unsigned bits
 
 	for _, e := range s.ops {
 		threshold := hlc.FromUint64(e.time).Physical() - oplog.MaxFutureMs
+		if threshold <= 0 {
+			// The op is inside the future window at every non-negative
+			// physical time: there is no lower bound to add.
+			continue
+		}
 		if threshold <= nowPhys {
-			if threshold > 0 {
-				lo := hlc.New(threshold, 0)
-				if lo > minValid {
-					minValid = lo
-				}
+			// Here threshold >= 1, so hlc.New never sees a negative value.
+			lo := hlc.New(threshold, 0)
+			if lo > minValid {
+				minValid = lo
 			}
 		} else {
+			// threshold > nowPhys >= 0, so threshold-1 >= 0 and hlc.New
+			// is safe; the bound is the last timestamp before the window opens.
 			hi := hlc.New(threshold-1, hlc.MaxLogical)
 			if hi < maxValid {
 				maxValid = hi
@@ -1228,6 +1240,9 @@ func (s *MemStore) computeStateValidityBoundsLocked(now hlc.Timestamp) (hlc.Time
 		}
 	}
 
+	// KeyDef.NotAfter: the evaluator compares op.Time to NotAfter, not now; only
+	// the future-timestamp window above depends on now. The bounds derived here
+	// are therefore conservative over-invalidation, never stale results.
 	for _, h := range s.aumOrder {
 		naRaw := s.aumMeta[h].keyNotAfter
 		if naRaw == 0 {

@@ -991,3 +991,395 @@ func TestMemStoreStateCacheBackwardsNowMatchesFresh(t *testing.T) {
 		t.Fatalf("re-evaluations on backwards walk = %d, want 1", got)
 	}
 }
+
+func makeRevokeOp(t *testing.T, f *testFixture, signer crypto.PrivateKey, inc, seq uint64, prev []byte, tsMs int64, entType uint8, entID string, deps ...[]byte) ([]byte, oplog.Hash) {
+	t.Helper()
+	pub := signer.Public()
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+	op := &oplog.Op{
+		Version:      1,
+		Network:      f.netID[:],
+		Author:       oplog.SignerID{Key: kid[:], Incarnation: inc},
+		Seq:          seq,
+		PrevByAuthor: prev,
+		Deps:         deps,
+		TrustHead:    f.head[:],
+		Time:         hlc.New(tsMs, 0).Uint64(),
+		Body: oplog.OpBody{
+			Entity: oplog.EntityRef{Type: entType, ID: []byte(entID)},
+			Action: oplog.ActionRevoke,
+		},
+	}
+	if err := op.Sign(signer); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := op.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := op.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, h
+}
+
+func TestMemStoreOplogStateSnapshotImmutabilityAndIncrementalRevoke(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	raw1, h1 := f.makeOp(t, f.admin, 1, 1, nil, 10_000, "u1", "Alice")
+	raw2, h2 := f.makeOp(t, f.admin, 1, 2, h1[:], 10_100, "u2", "Bob")
+	for _, raw := range [][]byte{raw1, raw2} {
+		if _, _, err := st.PutOp(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := hlc.New(11_000, 0)
+	snap1, err := st.OplogStateSnapshot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap1Again, err := st.OplogStateSnapshot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap1 != snap1Again {
+		t.Fatal("repeated OplogStateSnapshot calls returned different pointers")
+	}
+	dig1, err := st.StateDigest(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc1, err := snap1.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutating the defensive clone from OplogState must not affect the cached snapshot.
+	clone1, err := st.OplogState(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clone1 == snap1 {
+		t.Fatal("OplogState returned the cached snapshot pointer directly")
+	}
+	ek1 := oplog.EntityKey{Type: oplog.EntityUser, ID: "u1"}
+	ek2 := oplog.EntityKey{Type: oplog.EntityUser, ID: "u2"}
+	clone1.Network[0] ^= 0xff
+	clone1.Entities[ek1][oplog.UserDisplayName][0] ^= 0xff
+	delete(clone1.Entities, ek2)
+	clone1.Revoked[ek1] = true
+	gotEnc1, err := snap1.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotEnc1, enc1) {
+		t.Fatal("mutating OplogState clone corrupted cached snapshot")
+	}
+
+	// Unreferenced invalid (future) revoke keeps the exact same snapshot pointer and digest.
+	futureMs := int64(11_000) + oplog.MaxFutureMs + 5_000
+	revFutureRaw, hRevFuture := makeRevokeOp(t, f, f.admin, 1, 3, h2[:], futureMs, oplog.EntityDevice, "dev-future")
+	if _, _, err := st.PutOp(revFutureRaw); err != nil {
+		t.Fatal(err)
+	}
+	evalsBefore := st.stateEvalCount
+	snapFuture, err := st.OplogStateSnapshot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapFuture != snap1 {
+		t.Fatal("invalid future revoke should reuse immutable base snapshot pointer")
+	}
+	digFuture, err := st.StateDigest(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if digFuture != dig1 {
+		t.Fatalf("digest changed for deferred future revoke: %x vs %x", digFuture, dig1)
+	}
+	if st.stateEvalCount != evalsBefore+1 {
+		t.Fatalf("stateEvalCount = %d, want %d", st.stateEvalCount, evalsBefore+1)
+	}
+
+	// Valid unreferenced revoke (with PrevByAuthor pointing to an already-evaluated op)
+	// publishes a new snapshot copy-on-write without mutating snap1.
+	revDevRaw, hRevDev := makeRevokeOp(t, f, f.admin, 1, 4, hRevFuture[:], 11_000, oplog.EntityDevice, "dev-1")
+	if _, _, err := st.PutOp(revDevRaw); err != nil {
+		t.Fatal(err)
+	}
+	// Put a device first via a separate author so revocation removes it from Entities/Winners.
+	putDevOp := &oplog.Op{
+		Version:   1,
+		Network:   f.netID[:],
+		Author:    oplog.SignerID{Key: func() []byte { p := f.admin2.Public(); k := chain.KeyIDOf(chain.KeyTypeEd25519, p[:]); return k[:] }(), Incarnation: 1},
+		Seq:       1,
+		TrustHead: f.head[:],
+		Time:      hlc.New(10_500, 0).Uint64(),
+		Body: oplog.OpBody{
+			Entity: oplog.EntityRef{Type: oplog.EntityDevice, ID: []byte("dev-2")},
+			Action: oplog.ActionPut,
+			Fields: map[uint64]cbor.RawMessage{
+				oplog.DeviceUser: func() cbor.RawMessage { b, _ := cbor.Marshal([]byte("u1")); return b }(),
+			},
+		},
+	}
+	if err := putDevOp.Sign(f.admin2); err != nil {
+		t.Fatal(err)
+	}
+	putDevRaw, err := putDevOp.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	putDevHash, err := putDevOp.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.PutOp(putDevRaw); err != nil {
+		t.Fatal(err)
+	}
+	snapWithDev, err := st.OplogStateSnapshot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encWithDev, err := snapWithDev.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ekDev2 := oplog.EntityKey{Type: oplog.EntityDevice, ID: "dev-2"}
+	if _, ok := snapWithDev.Entities[ekDev2]; !ok {
+		t.Fatal("dev-2 missing before revoke")
+	}
+
+	// Revoke dev-2: must take incremental path and leave snapWithDev untouched.
+	revDev2Raw, hRevDev2 := makeRevokeOp(t, f, f.admin, 1, 5, hRevDev[:], 11_000, oplog.EntityDevice, "dev-2")
+	if _, _, err := st.PutOp(revDev2Raw); err != nil {
+		t.Fatal(err)
+	}
+	snapAfterRev, err := st.OplogStateSnapshot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapAfterRev == snapWithDev {
+		t.Fatal("expected new snapshot pointer after valid revoke")
+	}
+	if !snapAfterRev.Revoked[ekDev2] {
+		t.Fatal("dev-2 should be revoked in snapAfterRev")
+	}
+	if _, ok := snapAfterRev.Entities[ekDev2]; ok {
+		t.Fatal("dev-2 should be removed from Entities in snapAfterRev")
+	}
+	if _, ok := snapAfterRev.Winners[ekDev2]; ok {
+		t.Fatal("dev-2 should be removed from Winners in snapAfterRev")
+	}
+	// Old snapshot must remain completely unchanged.
+	encWithDevAfter, err := snapWithDev.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encWithDevAfter, encWithDev) {
+		t.Fatal("previously published snapshot was mutated by subsequent revoke")
+	}
+	if snapWithDev.Revoked[ekDev2] {
+		t.Fatal("previously published snapshot Revoked map was mutated")
+	}
+	wantAfterRev, wantDigAfterRev := uncachedEval(t, st, now)
+	assertStateEqual(t, snapAfterRev, wantAfterRev)
+	gotDigAfterRev, err := st.StateDigest(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDigAfterRev != wantDigAfterRev {
+		t.Fatalf("StateDigest after incremental revoke = %x, want %x", gotDigAfterRev, wantDigAfterRev)
+	}
+
+	// Advancing now past future revoke's MaxFutureMs boundary activates dev-future.
+	later := hlc.New(futureMs-oplog.MaxFutureMs, 0)
+	snapLater, err := st.OplogStateSnapshot(later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLater, wantDigLater := uncachedEval(t, st, later)
+	assertStateEqual(t, snapLater, wantLater)
+	if !snapLater.Revoked[oplog.EntityKey{Type: oplog.EntityDevice, ID: "dev-future"}] {
+		t.Fatal("dev-future must be revoked once now crosses MaxFutureMs")
+	}
+	if gotDigLater, err := st.StateDigest(later); err != nil || gotDigLater != wantDigLater {
+		t.Fatalf("StateDigest(later) = (%x, %v), want %x", gotDigLater, err, wantDigLater)
+	}
+
+	// Adding a pending op whose hash is referenced by another pending op's PrevByAuthor
+	// (with a mismatched seq) must fall back to full replay and match fresh evaluation.
+	badRevRaw, hBadRev := makeRevokeOp(t, f, f.admin, 1, 6, hRevDev2[:], 11_000, oplog.EntityDevice, "dev-3")
+	// Craft a child op with wrong PrevByAuthor pointing to badRevRaw while both are pending.
+	depRevRaw, _ := makeRevokeOp(t, f, f.admin, 1, 99, hBadRev[:], 11_000, oplog.EntityDevice, "dev-4", putDevHash[:])
+	// First insert child (seq=99, prev=hBadRev), then parent (seq=6): parent invalidates child.
+	if _, _, err := st.PutOp(depRevRaw); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.PutOp(badRevRaw); err != nil {
+		t.Fatal(err)
+	}
+	snapBadPrev, err := st.OplogStateSnapshot(later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBadPrev, wantDigBadPrev := uncachedEval(t, st, later)
+	assertStateEqual(t, snapBadPrev, wantBadPrev)
+	if gotDig, err := st.StateDigest(later); err != nil || gotDig != wantDigBadPrev {
+		t.Fatalf("StateDigest(badPrev) = (%x, %v), want %x", gotDig, err, wantDigBadPrev)
+	}
+
+	// Verify snap1 was never mutated throughout the entire sequence.
+	finalEnc1, err := snap1.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(finalEnc1, enc1) {
+		t.Fatal("initial snapshot snap1 changed after subsequent mutations")
+	}
+}
+
+func TestMemStoreOplogStateSnapshotConcurrent(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	// Seed baseline ops so snapshots have content from the start.
+	var prev []byte
+	var seq uint64
+	for i := range 20 {
+		seq++
+		raw, h := f.makeOp(t, f.admin, 1, seq, prev, 10_000+int64(i), fmt.Sprintf("u-%d", i), fmt.Sprintf("User %d", i))
+		if _, _, err := st.PutOp(raw); err != nil {
+			t.Fatal(err)
+		}
+		prev = h[:]
+	}
+
+	baseNow := hlc.New(20_000, 0)
+	if _, err := st.OplogStateSnapshot(baseNow); err != nil {
+		t.Fatal(err)
+	}
+
+	type captured struct {
+		st  *oplog.State
+		enc []byte
+	}
+	var (
+		wg        gosync.WaitGroup
+		mu        gosync.Mutex
+		snaps     []captured
+		done      = make(chan struct{})
+		readerErr = make(chan error, 8)
+	)
+
+	for r := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				now := hlc.New(20_000+int64((i+id)%5), 0)
+				snap, err := st.OplogStateSnapshot(now)
+				if err != nil {
+					readerErr <- err
+					return
+				}
+				// Read every map reachable from snap concurrently with writers.
+				for _, fields := range snap.Entities {
+					for _, raw := range fields {
+						_ = len(raw)
+					}
+				}
+				for _, v := range snap.Revoked {
+					_ = v
+				}
+				for _, wm := range snap.Winners {
+					for _, w := range wm {
+						_ = len(w.Author) + len(w.Deps)
+					}
+				}
+				if i%10 == 0 {
+					mu.Lock()
+					need := len(snaps) < 64
+					mu.Unlock()
+					if need {
+						enc, err := snap.Encode()
+						if err != nil {
+							readerErr <- err
+							return
+						}
+						mu.Lock()
+						if len(snaps) < 64 {
+							snaps = append(snaps, captured{st: snap, enc: enc})
+						}
+						mu.Unlock()
+					}
+				}
+			}
+		}(r)
+	}
+
+	// Writer interleaves Put, valid Revoke, invalid future Revoke, and duplicate copies.
+	for i := range 30 {
+		seq++
+		switch i % 3 {
+		case 0:
+			raw, h := makeRevokeOp(t, f, f.admin, 1, seq, prev, 15_000+int64(i), oplog.EntityUser, fmt.Sprintf("u-%d", i%20))
+			if _, _, err := st.PutOp(raw); err != nil {
+				t.Fatal(err)
+			}
+			prev = h[:]
+		case 1:
+			raw, h := makeRevokeOp(t, f, f.admin, 1, seq, prev, 20_000+oplog.MaxFutureMs+10_000+int64(i), oplog.EntityDevice, fmt.Sprintf("df-%d", i))
+			if _, _, err := st.PutOp(raw); err != nil {
+				t.Fatal(err)
+			}
+			prev = h[:]
+		default:
+			raw, h := f.makeOp(t, f.admin, 1, seq, prev, 15_000+int64(i), fmt.Sprintf("new-%d", i), "New")
+			if _, _, err := st.PutOp(raw); err != nil {
+				t.Fatal(err)
+			}
+			// Re-put duplicate to exercise no-op path.
+			if _, _, err := st.PutOp(raw); err != nil {
+				t.Fatal(err)
+			}
+			prev = h[:]
+		}
+	}
+	close(done)
+	wg.Wait()
+	close(readerErr)
+	for err := range readerErr {
+		t.Fatalf("concurrent reader error: %v", err)
+	}
+
+	// Every snapshot captured during concurrent mutations must still encode identically.
+	for i, c := range snaps {
+		gotEnc, err := c.st.Encode()
+		if err != nil {
+			t.Fatalf("snapshot[%d].Encode: %v", i, err)
+		}
+		if !bytes.Equal(gotEnc, c.enc) {
+			t.Fatalf("snapshot[%d] mutated after publication", i)
+		}
+	}
+
+	// Final state must exactly match fresh full evaluation.
+	gotFinal, err := st.OplogStateSnapshot(baseNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFinal, wantDig := uncachedEval(t, st, baseNow)
+	assertStateEqual(t, gotFinal, wantFinal)
+	if gotDig, err := st.StateDigest(baseNow); err != nil || gotDig != wantDig {
+		t.Fatalf("final StateDigest = (%x, %v), want %x", gotDig, err, wantDig)
+	}
+}

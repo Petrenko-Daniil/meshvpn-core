@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/node"
@@ -78,6 +80,12 @@ const (
 //     sing-box pins public keys (requires sing-box >= 1.13), not leaf
 //     certificates, and insecure TLS is never emitted.
 func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, error) {
+	if v == nil || c == nil {
+		return nil, fmt.Errorf("compile: nil view or credentials")
+	}
+	if !bytes.Equal(v.DeviceID, c.DeviceID) {
+		return nil, fmt.Errorf("compile: device id mismatch between view and credentials")
+	}
 	byTarget := map[string]*bundle.NodeCred{}
 	for i := range c.Creds {
 		byTarget[string(c.Creds[i].Target)] = &c.Creds[i]
@@ -390,12 +398,62 @@ type entry struct {
 	cred *bundle.NodeCred
 }
 
+func sanitizeRegion(s string) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	var b strings.Builder
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if r == 0x1b {
+			if i+1 < len(rs) && rs[i+1] == '[' {
+				i += 2
+				for i < len(rs) && (rs[i] < 0x40 || rs[i] > 0x7e) {
+					i++
+				}
+			} else if i+1 < len(rs) && rs[i+1] == ']' {
+				i += 2
+				for i < len(rs) && rs[i] != 0x07 && rs[i] != 0x1b {
+					i++
+				}
+				if i+1 < len(rs) && rs[i] == 0x1b && rs[i+1] == '\\' {
+					i++
+				}
+			} else {
+				i++
+			}
+			continue
+		}
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == '\u2028' || r == '\u2029' ||
+			r == '\u061c' || r == '\u200e' || r == '\u200f' ||
+			(r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') ||
+			r == utf8.RuneError || (!unicode.IsPrint(r) && r != ' ') {
+			continue
+		}
+		switch r {
+		case '"', '\'', '`', '/', '\\', '#', '?', '@', '&':
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := b.String()
+	for strings.Contains(out, "..") {
+		out = strings.ReplaceAll(out, "..", "")
+	}
+	return strings.Trim(out, " .")
+}
+
 func entryName(region string, kind node.TransportKind, ref []byte) string {
 	n := string(kind) + "-" + hex.EncodeToString(ref)
-	if region != "" {
-		n = region + "-" + n
+	if r := sanitizeRegion(region); r != "" {
+		n = r + "-" + n
 	}
 	return n
+}
+
+func escapeUserInfo(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
 func bytesParam(p map[string]bundle.Scalar, k string) []byte {
@@ -463,7 +521,7 @@ func hy2Link(e entry) (string, error) {
 		q.Set("sni", sni)
 	}
 	q.Set("pinSHA256", pin)
-	return "hysteria2://" + url.PathEscape(string(e.cred.Secret)) + "@" + e.host.String() + "/?" + q.Encode() +
+	return "hysteria2://" + escapeUserInfo(string(e.cred.Secret)) + "@" + e.host.String() + "/?" + q.Encode() +
 		"#" + url.PathEscape(e.name), nil
 }
 
@@ -501,10 +559,10 @@ func awgConf(e entry) (string, error) {
 		return "", fmt.Errorf("awg secret must be 32 bytes")
 	}
 	var addrs []string
-	if a, ok := netip.AddrFromSlice(e.cred.Addr4); ok {
+	if a, ok := netip.AddrFromSlice(e.cred.Addr4); ok && a.Is4() {
 		addrs = append(addrs, netip.PrefixFrom(a, 32).String())
 	}
-	if a, ok := netip.AddrFromSlice(e.cred.Addr6); ok {
+	if a, ok := netip.AddrFromSlice(e.cred.Addr6); ok && a.Is6() && !a.Is4In6() {
 		addrs = append(addrs, netip.PrefixFrom(a, 128).String())
 	}
 	if len(addrs) == 0 {

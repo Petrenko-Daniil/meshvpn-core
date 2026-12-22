@@ -175,10 +175,21 @@ type clashProxy struct {
 }
 
 // yamlQuote encodes s as a double-quoted YAML 1.2 scalar using JSON string
-// escaping, preventing newlines or special characters from breaking structure.
+// escaping plus \u00xx for DEL and C1 controls (including U+0085 NEL, a
+// YAML 1.1 line break), preventing newlines or special characters from
+// breaking structure.
 func yamlQuote(s string) string {
 	b, _ := json.Marshal(s)
-	return string(b)
+	var out strings.Builder
+	out.Grow(len(b))
+	for _, r := range string(b) {
+		if r >= 0x7f && r <= 0x9f {
+			fmt.Fprintf(&out, `\u%04x`, r)
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
 }
 
 func vlessClashProxy(e entry, kind node.TransportKind, id string) (clashProxy, error) {
@@ -259,7 +270,9 @@ func awgClashProxy(e entry) (clashProxy, error) {
 		return clashProxy{}, fmt.Errorf("clash: awg entry %s missing public key", e.name)
 	}
 	addr4, ok4 := netip.AddrFromSlice(e.cred.Addr4)
+	ok4 = ok4 && addr4.Is4()
 	addr6, ok6 := netip.AddrFromSlice(e.cred.Addr6)
+	ok6 = ok6 && addr6.Is6() && !addr6.Is4In6()
 	if !ok4 && !ok6 {
 		return clashProxy{}, fmt.Errorf("clash: awg credential has no address")
 	}

@@ -48,7 +48,7 @@ func Model(st *State, in ViewInput) *bundle.Model {
 
 func modelWithIndex(st *State, x *index, in ViewInput) *bundle.Model {
 	m := &bundle.Model{
-		Edges: in.Edges, Paths: in.Paths, ExitClasses: in.ExitClasses,
+		Edges: in.Edges, Paths: slices.Clone(in.Paths), ExitClasses: in.ExitClasses,
 		Tactics: in.Tactics, ProbeSink: in.ProbeSink,
 	}
 	for i := range st.Nodes {

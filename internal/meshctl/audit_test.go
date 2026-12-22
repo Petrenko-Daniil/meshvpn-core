@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -129,15 +130,20 @@ func TestSecretFilesRefuseOverwriteAndMode0600(t *testing.T) {
 	assertUnchanged(secOut)
 
 	// Symlink target must also not be overwritten.
-	linkTarget := writeSentinel("symlink-target.json")
-	linkPath := filepath.Join(dir, "symlink.json")
-	if err := os.Symlink(linkTarget, linkPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := runCLI(t, nowMs, nil, "--state-dir", stateDir, "authority", "secrets", "export", "--out", linkPath); !errors.Is(err, os.ErrExist) {
-		t.Fatalf("authority secrets export symlink overwrite: want os.ErrExist, got %v", err)
-	}
-	assertUnchanged(linkTarget)
+	t.Run("symlink_target_not_overwritten", func(t *testing.T) {
+		linkTarget := writeSentinel("symlink-target.json")
+		linkPath := filepath.Join(dir, "symlink.json")
+		if err := os.Symlink(linkTarget, linkPath); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink creation unavailable on Windows: %v", err)
+			}
+			t.Fatal(err)
+		}
+		if _, _, err := runCLI(t, nowMs, nil, "--state-dir", stateDir, "authority", "secrets", "export", "--out", linkPath); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("authority secrets export symlink overwrite: want os.ErrExist, got %v", err)
+		}
+		assertUnchanged(linkTarget)
+	})
 
 	// Add an authority so invite can run.
 	authPriv, _, err := GenerateEd25519Key(rand.Reader)

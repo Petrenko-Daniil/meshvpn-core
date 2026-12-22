@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -183,6 +184,9 @@ func checkKeyFilePerms(path string, warn io.Writer) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
+	}
+	if runtime.GOOS == "windows" {
+		return nil
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 && warn != nil {
 		_, _ = fmt.Fprintf(warn, "WARNING: key file %s has permissive mode %04o; expected 0600\n", path, perm)

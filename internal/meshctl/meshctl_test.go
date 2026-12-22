@@ -1174,6 +1174,64 @@ func TestBundleExportDeviceAndNodeReal(t *testing.T) {
 	}
 }
 
+func TestBundleExportBadInput(t *testing.T) {
+	nowMs := int64(1_700_000_000_000)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	if _, errOut, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "init", "--name", "bad-export-net", "--no-passphrase"); err != nil {
+		t.Fatal(err, errOut)
+	}
+	nowMs += 10_000
+
+	valid16 := strings.Repeat("aa", 16)
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "invalid audience",
+			args:    []string{"--audience", "router", "--id", valid16},
+			wantErr: "invalid audience",
+		},
+		{
+			name:    "empty id",
+			args:    []string{"--audience", "device"},
+			wantErr: "id:",
+		},
+		{
+			name:    "non-hex id",
+			args:    []string{"--audience", "device", "--id", "zz"},
+			wantErr: "id:",
+		},
+		{
+			name:    "zero ttl",
+			args:    []string{"--audience", "device", "--id", valid16, "--ttl", "0s"},
+			wantErr: "not_after must be greater than created",
+		},
+		{
+			name:    "negative ttl",
+			args:    []string{"--audience", "device", "--id", valid16, "--ttl", "-1h"},
+			wantErr: "not_after must be greater than created",
+		},
+		{
+			name:    "wrong node id length",
+			args:    []string{"--audience", "node", "--id", valid16},
+			wantErr: "node_id must be 32 bytes",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--state-dir", stateDir, "bundle", "export"}, tc.args...)
+			_, _, err := runCLI(t, nowMs, nil, args...)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
 func TestSubExportReal(t *testing.T) {
 	nowMs := int64(1_700_000_000_000)
 	stateDir := filepath.Join(t.TempDir(), "state")

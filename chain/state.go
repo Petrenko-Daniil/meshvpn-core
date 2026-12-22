@@ -33,10 +33,13 @@ func (s *State) clone() *State {
 // Params returns the chain parameters.
 func (s *State) Params() Params { return s.params }
 
-// Key returns the active key with id kid.
+// Key returns a copy of the active key with id kid.
 func (s *State) Key(kid KeyID) (KeyDef, bool) {
 	k, ok := s.keys[kid]
-	return k, ok
+	if !ok {
+		return KeyDef{}, false
+	}
+	return cloneKeyDef(k), true
 }
 
 // Revoked returns the revocation mode of kid, if it is revoked.
@@ -45,8 +48,39 @@ func (s *State) Revoked(kid KeyID) (RevokeMode, bool) {
 	return m, ok
 }
 
-// LogAnchor returns the last anchored log checkpoint, or nil.
-func (s *State) LogAnchor() *LogAnchor { return s.anchor }
+// LogAnchor returns a copy of the last anchored log checkpoint, or nil.
+func (s *State) LogAnchor() *LogAnchor { return cloneLogAnchor(s.anchor) }
+
+func cloneUnknown(u cbor.Unknown) cbor.Unknown {
+	if u == nil {
+		return nil
+	}
+	out := make(cbor.Unknown, len(u))
+	for k, v := range u {
+		out[k] = bytes.Clone(v)
+	}
+	return out
+}
+
+func cloneKeyDef(k KeyDef) KeyDef {
+	k.Public = bytes.Clone(k.Public)
+	if k.Scopes != nil {
+		k.Scopes = append(make([]string, 0, len(k.Scopes)), k.Scopes...)
+	}
+	k.Unknown = cloneUnknown(k.Unknown)
+	return k
+}
+
+func cloneLogAnchor(a *LogAnchor) *LogAnchor {
+	if a == nil {
+		return nil
+	}
+	return &LogAnchor{
+		CheckpointOp: bytes.Clone(a.CheckpointOp),
+		StateDigest:  bytes.Clone(a.StateDigest),
+		Unknown:      cloneUnknown(a.Unknown),
+	}
+}
 
 // ChainWeight is the sum of weights of the active keys among kids that have
 // the chain:* scope. Each key is counted once.
@@ -75,12 +109,12 @@ func sortedIDs[V any](m map[KeyID]V) []KeyID {
 	return ids
 }
 
-// ChainState returns the canonical form of s: keys and revoked entries in
-// ascending key_id order.
+// ChainState returns a copy of the canonical form of s: keys and revoked
+// entries in ascending key_id order.
 func (s *State) ChainState() ChainState {
-	cs := ChainState{Params: s.params, Keys: []KeyDef{}, LogAnchor: s.anchor}
+	cs := ChainState{Params: s.params, Keys: []KeyDef{}, LogAnchor: cloneLogAnchor(s.anchor)}
 	for _, kid := range sortedIDs(s.keys) {
-		cs.Keys = append(cs.Keys, s.keys[kid])
+		cs.Keys = append(cs.Keys, cloneKeyDef(s.keys[kid]))
 	}
 	for _, kid := range sortedIDs(s.revoked) {
 		cs.Revoked = append(cs.Revoked, Revoked{KeyID: kid[:], Mode: uint64(s.revoked[kid])})

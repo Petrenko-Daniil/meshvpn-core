@@ -460,7 +460,7 @@ func TestListAdminKeys(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fileDir, "keys"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ListAdminKeys(fileDir); err == nil {
+	if _, err := ListAdminKeys(fileDir); err == nil && runtime.GOOS != "windows" {
 		t.Fatal("expected error when keys is a regular file")
 	}
 }

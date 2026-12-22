@@ -1,0 +1,872 @@
+package sync
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	gosync "sync"
+	"testing"
+
+	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
+)
+
+func uncachedEval(t testing.TB, st *MemStore, now hlc.Timestamp) (*oplog.State, crypto.Hash) {
+	t.Helper()
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	ost := oplog.NewEvaluator(st.chain, st.opSet, now).State()
+	dig, err := ost.Digest()
+	if err != nil {
+		t.Fatalf("uncached Digest: %v", err)
+	}
+	return ost, dig
+}
+
+func assertStateEqual(t testing.TB, got, want *oplog.State) {
+	t.Helper()
+	gotEnc, err := got.Encode()
+	if err != nil {
+		t.Fatalf("got.Encode: %v", err)
+	}
+	wantEnc, err := want.Encode()
+	if err != nil {
+		t.Fatalf("want.Encode: %v", err)
+	}
+	if !bytes.Equal(gotEnc, wantEnc) {
+		t.Fatalf("encoded OplogState mismatch")
+	}
+	if len(got.Winners) != len(want.Winners) {
+		t.Fatalf("Winners len = %d, want %d", len(got.Winners), len(want.Winners))
+	}
+	for ek, wMap := range want.Winners {
+		gMap, ok := got.Winners[ek]
+		if !ok || len(gMap) != len(wMap) {
+			t.Fatalf("Winners[%+v] len = %d (ok=%v), want %d", ek, len(gMap), ok, len(wMap))
+		}
+		for f, ww := range wMap {
+			gw, ok := gMap[f]
+			if !ok {
+				t.Fatalf("Winners[%+v][%d] missing", ek, f)
+			}
+			if gw.Time != ww.Time || gw.OpHash != ww.OpHash || gw.MaxDepTime != ww.MaxDepTime ||
+				!bytes.Equal(gw.Author, ww.Author) || len(gw.Deps) != len(ww.Deps) {
+				t.Fatalf("Winners[%+v][%d] = %+v, want %+v", ek, f, gw, ww)
+			}
+			for i := range ww.Deps {
+				if gw.Deps[i] != ww.Deps[i] {
+					t.Fatalf("Winners[%+v][%d].Deps[%d] mismatch", ek, f, i)
+				}
+			}
+		}
+	}
+}
+
+func TestMemStoreOplogStateCacheHitAndDigestReuse(t *testing.T) {
+	empty := NewMemStore()
+	if _, err := empty.OplogState(hlc.New(10_000, 0)); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("empty OplogState err = %v, want ErrUnavailable", err)
+	}
+	if dig, err := empty.StateDigest(hlc.New(10_000, 0)); err != nil || dig != (crypto.Hash{}) {
+		t.Fatalf("empty StateDigest = (%x, %v), want zero hash and nil err", dig, err)
+	}
+	if empty.stateEvalCount != 0 {
+		t.Fatalf("empty stateEvalCount = %d, want 0", empty.stateEvalCount)
+	}
+
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+	raw1, _ := f.makeOp(t, f.admin, 1, 1, nil, 10_000, "u1", "Alice")
+	if _, _, err := st.PutOp(raw1); err != nil {
+		t.Fatal(err)
+	}
+
+	now := hlc.New(10_000, 0)
+	ost1, err := st.OplogState(now)
+	if err != nil {
+		t.Fatalf("OplogState 1: %v", err)
+	}
+	if st.stateEvalCount != 1 {
+		t.Fatalf("after first OplogState: stateEvalCount = %d, want 1", st.stateEvalCount)
+	}
+
+	// Repeated OplogState at same and later valid timestamps hits cache.
+	ost2, err := st.OplogState(now)
+	if err != nil {
+		t.Fatalf("OplogState 2: %v", err)
+	}
+	ost3, err := st.OplogState(hlc.New(50_000, 7))
+	if err != nil {
+		t.Fatalf("OplogState 3: %v", err)
+	}
+	if st.stateEvalCount != 1 {
+		t.Fatalf("after cached OplogState calls: stateEvalCount = %d, want 1", st.stateEvalCount)
+	}
+	wantSt, wantDig := uncachedEval(t, st, now)
+	assertStateEqual(t, ost1, wantSt)
+	assertStateEqual(t, ost2, wantSt)
+	assertStateEqual(t, ost3, wantSt)
+
+	// StateDigest reuses cached OplogState without re-running Evaluator, and caches digest.
+	dig1, err := st.StateDigest(now)
+	if err != nil {
+		t.Fatalf("StateDigest 1: %v", err)
+	}
+	dig2, err := st.StateDigest(hlc.New(60_000, 0))
+	if err != nil {
+		t.Fatalf("StateDigest 2: %v", err)
+	}
+	if st.stateEvalCount != 1 {
+		t.Fatalf("after StateDigest calls: stateEvalCount = %d, want 1", st.stateEvalCount)
+	}
+	if dig1 != wantDig || dig2 != wantDig {
+		t.Fatalf("StateDigest = %x / %x, want %x", dig1, dig2, wantDig)
+	}
+
+	// Reverse order: StateDigest first, then OplogState reuses cached state.
+	st2 := f.loadStore(t)
+	if _, _, err := st2.PutOp(raw1); err != nil {
+		t.Fatal(err)
+	}
+	digA, err := st2.StateDigest(now)
+	if err != nil {
+		t.Fatalf("st2 StateDigest: %v", err)
+	}
+	ostA, err := st2.OplogState(now)
+	if err != nil {
+		t.Fatalf("st2 OplogState: %v", err)
+	}
+	if st2.stateEvalCount != 1 {
+		t.Fatalf("st2 stateEvalCount = %d, want 1", st2.stateEvalCount)
+	}
+	if digA != wantDig {
+		t.Fatalf("st2 StateDigest = %x, want %x", digA, wantDig)
+	}
+	assertStateEqual(t, ostA, wantSt)
+}
+
+func TestMemStoreOplogStateCacheNoMutableLeak(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	raw1, h1 := f.makeOp(t, f.admin, 1, 1, nil, 10_000, "u1", "Alice")
+	raw2, h2 := f.makeOp(t, f.admin, 1, 2, h1[:], 10_100, "u2", "Bob", h1[:])
+	// Also revoke a device entity so Revoked map is populated.
+	pub := f.admin.Public()
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+	revOp := &oplog.Op{
+		Version:      1,
+		Network:      f.netID[:],
+		Author:       oplog.SignerID{Key: kid[:], Incarnation: 1},
+		Seq:          3,
+		PrevByAuthor: h2[:],
+		TrustHead:    f.head[:],
+		Time:         hlc.New(10_200, 0).Uint64(),
+		Body: oplog.OpBody{
+			Entity: oplog.EntityRef{Type: oplog.EntityDevice, ID: []byte("dev1")},
+			Action: oplog.ActionRevoke,
+		},
+	}
+	if err := revOp.Sign(f.admin); err != nil {
+		t.Fatal(err)
+	}
+	revRaw, err := revOp.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, raw := range [][]byte{raw1, raw2, revRaw} {
+		if _, _, err := st.PutOp(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := hlc.New(11_000, 0)
+	wantSt, wantDig := uncachedEval(t, st, now)
+
+	got1, err := st.OplogState(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate every mutable field on the returned *oplog.State.
+	ek1 := oplog.EntityKey{Type: oplog.EntityUser, ID: "u1"}
+	ek2 := oplog.EntityKey{Type: oplog.EntityUser, ID: "u2"}
+	ekDev := oplog.EntityKey{Type: oplog.EntityDevice, ID: "dev1"}
+	got1.Network[0] ^= 0xff
+	got1.Entities[ek1][oplog.UserDisplayName][0] ^= 0xff
+	got1.Entities[ek1][999] = cbor.RawMessage{0x01}
+	delete(got1.Entities, ek2)
+	delete(got1.Revoked, ekDev)
+	got1.Revoked[ek1] = true
+	w2 := got1.Winners[ek2][oplog.UserDisplayName]
+	w2.Author[0] ^= 0xff
+	w2.Deps[0][0] ^= 0xff
+	w2.Fields[oplog.UserDisplayName][0] ^= 0xff
+	delete(got1.Winners, ek1)
+
+	// Cached state and digest must remain completely untouched and still hit cache.
+	got2, err := st.OplogState(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dig, err := st.StateDigest(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 1 {
+		t.Fatalf("stateEvalCount = %d, want 1", st.stateEvalCount)
+	}
+	assertStateEqual(t, got2, wantSt)
+	if dig != wantDig {
+		t.Fatalf("StateDigest corrupted after caller mutation: got %x, want %x", dig, wantDig)
+	}
+}
+
+func TestMemStoreOplogStateCacheInvalidateOnMutations(t *testing.T) {
+	f := newTestFixture(t)
+	mem := newTestMemStorage()
+	st, err := OpenStorageStore(mem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddAUMsAtomic(f.aumRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	now := hlc.New(10_000, 0)
+	if _, err := st.OplogState(now); err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 1 {
+		t.Fatalf("initial stateEvalCount = %d, want 1", st.stateEvalCount)
+	}
+
+	// 1. PutOp invalidates cache; duplicate PutOp does not.
+	raw1, h1 := f.makeOp(t, f.admin, 1, 1, nil, 10_000, "u1", "Alice")
+	if _, added, err := st.PutOp(raw1); err != nil || !added {
+		t.Fatalf("PutOp 1 = (%v, %v)", added, err)
+	}
+	stAfterPut, err := st.OplogState(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 2 {
+		t.Fatalf("after PutOp: stateEvalCount = %d, want 2", st.stateEvalCount)
+	}
+	if _, ok := stAfterPut.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "u1"}]; !ok {
+		t.Fatal("u1 missing after PutOp")
+	}
+
+	if _, added, err := st.PutOp(raw1); err != nil || added {
+		t.Fatalf("duplicate PutOp = (%v, %v)", added, err)
+	}
+	if _, err := st.OplogState(now); err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 2 {
+		t.Fatalf("duplicate PutOp should not invalidate cache: stateEvalCount = %d, want 2", st.stateEvalCount)
+	}
+
+	// 2. IngestOp invalidates cache; duplicate IngestOp does not.
+	raw2, h2 := f.makeOp(t, f.admin, 1, 2, h1[:], 10_100, "u2", "Bob")
+	if res, err := st.IngestOp(f.netID, raw2); err != nil || !res.Added {
+		t.Fatalf("IngestOp 2 = (%+v, %v)", res, err)
+	}
+	stAfterIngest, err := st.OplogState(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 3 {
+		t.Fatalf("after IngestOp: stateEvalCount = %d, want 3", st.stateEvalCount)
+	}
+	if _, ok := stAfterIngest.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "u2"}]; !ok {
+		t.Fatal("u2 missing after IngestOp")
+	}
+
+	if res, err := st.IngestOp(f.netID, raw2); err != nil || res.Added {
+		t.Fatalf("duplicate IngestOp = (%+v, %v)", res, err)
+	}
+	if _, err := st.OplogState(now); err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 3 {
+		t.Fatalf("duplicate IngestOp should not invalidate cache: stateEvalCount = %d, want 3", st.stateEvalCount)
+	}
+
+	// 3. SubmitAndCommitOp invalidates cache; duplicate SubmitAndCommitOp does not.
+	raw3, _ := f.makeOp(t, f.admin2, 1, 1, nil, 10_200, "u3", "Carol")
+	if res, err := st.SubmitAndCommitOp(f.netID, nil, raw3, now); err != nil || res.Status != SubmitAccepted {
+		t.Fatalf("SubmitAndCommitOp 3 = (%+v, %v)", res, err)
+	}
+	stAfterSubmit, err := st.OplogState(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 4 {
+		t.Fatalf("after SubmitAndCommitOp: stateEvalCount = %d, want 4", st.stateEvalCount)
+	}
+	if _, ok := stAfterSubmit.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "u3"}]; !ok {
+		t.Fatal("u3 missing after SubmitAndCommitOp")
+	}
+
+	if res, err := st.SubmitAndCommitOp(f.netID, nil, raw3, now); err != nil || res.Status != SubmitDuplicate {
+		t.Fatalf("duplicate SubmitAndCommitOp = (%+v, %v)", res, err)
+	}
+	if _, err := st.OplogState(now); err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 4 {
+		t.Fatalf("duplicate SubmitAndCommitOp should not invalidate cache: stateEvalCount = %d, want 4", st.stateEvalCount)
+	}
+
+	// 4. AddAUM (RevokeFull of admin2) invalidates cache and drops u3 from materialized state.
+	digBeforeRevoke, err := st.StateDigest(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokeAdmin2 := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindRemoveKey,
+		Prev:    f.head[:],
+		KeyID:   f.admin2KID[:],
+		Revoke:  &chain.RevokeSpec{Mode: chain.RevokeFull},
+		Created: 2000,
+	}
+	if err := revokeAdmin2.Sign(f.root); err != nil {
+		t.Fatal(err)
+	}
+	revokeRaw, err := revokeAdmin2.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokeHash, err := revokeAdmin2.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AddAUM(revokeRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	stAfterRevoke, err := st.OplogState(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digAfterRevoke, err := st.StateDigest(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 5 {
+		t.Fatalf("after AddAUM revoke: stateEvalCount = %d, want 5", st.stateEvalCount)
+	}
+	if _, ok := stAfterRevoke.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "u3"}]; ok {
+		t.Fatal("u3 should be dropped after admin2 full revocation")
+	}
+	if digAfterRevoke == digBeforeRevoke {
+		t.Fatal("StateDigest did not change after AddAUM full revocation")
+	}
+
+	// 5. AddAUMsAtomic invalidates cache.
+	noop := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindNoOp,
+		Prev:    revokeHash[:],
+		Created: 2001,
+	}
+	if err := noop.Sign(f.root); err != nil {
+		t.Fatal(err)
+	}
+	noopRaw, err := noop.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddAUMsAtomic([][]byte{noopRaw}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.OplogState(now); err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 6 {
+		t.Fatalf("after AddAUMsAtomic: stateEvalCount = %d, want 6", st.stateEvalCount)
+	}
+
+	// 6. Reload via OpenStorageStore produces identical state/digest and caches cleanly.
+	reloaded, err := OpenStorageStore(mem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadedSt, err := reloaded.OplogState(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadedDig, err := reloaded.StateDigest(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.stateEvalCount != 1 {
+		t.Fatalf("reloaded stateEvalCount = %d, want 1", reloaded.stateEvalCount)
+	}
+	if reloadedDig != digAfterRevoke {
+		t.Fatalf("reloaded StateDigest = %x, want %x", reloadedDig, digAfterRevoke)
+	}
+	assertStateEqual(t, reloadedSt, stAfterRevoke)
+	_ = h2
+}
+
+func TestMemStoreOplogStateCacheInvalidateOnFutureWindow(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	const baseMs = int64(10_000)
+	const thresholdMs = baseMs + 5_000
+	futureOpMs := thresholdMs + oplog.MaxFutureMs
+
+	rawNow, h1 := f.makeOp(t, f.admin, 1, 1, nil, baseMs, "u-now", "Present")
+	rawFuture, _ := f.makeOp(t, f.admin, 1, 2, h1[:], futureOpMs, "u-future", "Deferred")
+	if _, _, err := st.PutOp(rawNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.PutOp(rawFuture); err != nil {
+		t.Fatal(err)
+	}
+
+	ekNow := oplog.EntityKey{Type: oplog.EntityUser, ID: "u-now"}
+	ekFuture := oplog.EntityKey{Type: oplog.EntityUser, ID: "u-future"}
+
+	// Before threshold: future op is deferred.
+	tBefore := hlc.New(baseMs, 0)
+	ostBefore, err := st.OplogState(tBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digBefore, err := st.StateDigest(tBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 1 {
+		t.Fatalf("stateEvalCount = %d, want 1", st.stateEvalCount)
+	}
+	if _, ok := ostBefore.Entities[ekNow]; !ok {
+		t.Fatal("u-now missing before threshold")
+	}
+	if _, ok := ostBefore.Entities[ekFuture]; ok {
+		t.Fatal("u-future must be deferred before threshold")
+	}
+
+	// Just below threshold (last logical tick of thresholdMs-1): still cache HIT.
+	tJustBefore := hlc.New(thresholdMs-1, hlc.MaxLogical)
+	if _, err := st.OplogState(tJustBefore); err != nil {
+		t.Fatal(err)
+	}
+	if dig, err := st.StateDigest(tJustBefore); err != nil || dig != digBefore {
+		t.Fatalf("digest just before threshold = (%x, %v), want %x", dig, err, digBefore)
+	}
+	if st.stateEvalCount != 1 {
+		t.Fatalf("just before threshold should hit cache: stateEvalCount = %d, want 1", st.stateEvalCount)
+	}
+
+	// At exact threshold: future op becomes valid -> cache MISS and updated state.
+	tAt := hlc.New(thresholdMs, 0)
+	ostAt, err := st.OplogState(tAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digAt, err := st.StateDigest(tAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 2 {
+		t.Fatalf("at threshold should miss cache: stateEvalCount = %d, want 2", st.stateEvalCount)
+	}
+	if _, ok := ostAt.Entities[ekFuture]; !ok {
+		t.Fatal("u-future must become visible at threshold")
+	}
+	if digAt == digBefore {
+		t.Fatal("StateDigest must change once future op enters window")
+	}
+	wantAt, wantDigAt := uncachedEval(t, st, tAt)
+	assertStateEqual(t, ostAt, wantAt)
+	if digAt != wantDigAt {
+		t.Fatalf("StateDigest at threshold = %x, want %x", digAt, wantDigAt)
+	}
+
+	// After threshold: cache HIT.
+	if _, err := st.OplogState(hlc.New(thresholdMs+60_000, 42)); err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 2 {
+		t.Fatalf("after threshold should hit cache: stateEvalCount = %d, want 2", st.stateEvalCount)
+	}
+
+	// Moving now backward across the threshold invalidates cache and hides u-future again.
+	ostBack, err := st.OplogState(tJustBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digBack, err := st.StateDigest(tJustBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 3 {
+		t.Fatalf("moving now backward across threshold should miss cache: stateEvalCount = %d, want 3", st.stateEvalCount)
+	}
+	if _, ok := ostBack.Entities[ekFuture]; ok {
+		t.Fatal("u-future must be deferred again when now moves back below threshold")
+	}
+	if digBack != digBefore {
+		t.Fatalf("StateDigest moving back = %x, want %x", digBack, digBefore)
+	}
+}
+
+func TestMemStoreOplogStateCacheInvalidateOnKeyNotAfter(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	expKey := makeKey(t, 42)
+	notAfter := hlc.New(20_000, 5)
+	kd := makeKeyDef(expKey, chain.RoleAdmin, 10, "users:write")
+	kd.NotAfter = notAfter.Uint64()
+
+	addExp := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    f.head[:],
+		Key:     kd,
+		Created: 1500,
+	}
+	if err := addExp.Sign(f.root); err != nil {
+		t.Fatal(err)
+	}
+	addExpRaw, err := addExp.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expHead, err := addExp.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AddAUM(addExpRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	makeExpOp := func(seq uint64, prev []byte, ts hlc.Timestamp, id, name string) ([]byte, oplog.Hash) {
+		pub := expKey.Public()
+		kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+		vRaw, err := cbor.Marshal(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := &oplog.Op{
+			Version:      1,
+			Network:      f.netID[:],
+			Author:       oplog.SignerID{Key: kid[:], Incarnation: 1},
+			Seq:          seq,
+			PrevByAuthor: prev,
+			TrustHead:    expHead[:],
+			Time:         ts.Uint64(),
+			Body: oplog.OpBody{
+				Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: []byte(id)},
+				Action: oplog.ActionPut,
+				Fields: map[uint64]cbor.RawMessage{oplog.UserDisplayName: vRaw},
+			},
+		}
+		if err := op.Sign(expKey); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := op.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := op.Hash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, h
+	}
+
+	// Valid op (op.Time <= NotAfter) and expired op (op.Time > NotAfter).
+	expRaw1, expH1 := makeExpOp(1, nil, hlc.New(15_000, 0), "u-ok", "BeforeExpiry")
+	if _, _, err := st.PutOp(expRaw1); err != nil {
+		t.Fatal(err)
+	}
+	expRaw2, _ := makeExpOp(2, expH1[:], notAfter+1, "u-exp", "AfterExpiry")
+	if _, _, err := st.PutOp(expRaw2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before NotAfter: evaluates once.
+	ost1, err := st.OplogState(hlc.New(15_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 1 {
+		t.Fatalf("stateEvalCount = %d, want 1", st.stateEvalCount)
+	}
+	if _, ok := ost1.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "u-ok"}]; !ok {
+		t.Fatal("u-ok missing")
+	}
+	if _, ok := ost1.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "u-exp"}]; ok {
+		t.Fatal("u-exp should be rejected as key_expired")
+	}
+
+	// Exact NotAfter (inclusive): still cache HIT.
+	if _, err := st.OplogState(notAfter); err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 1 {
+		t.Fatalf("at exact NotAfter should hit cache: stateEvalCount = %d, want 1", st.stateEvalCount)
+	}
+
+	// Crossing NotAfter (notAfter + 1): invalidates cache and re-evaluates.
+	ost2, err := st.OplogState(notAfter + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 2 {
+		t.Fatalf("crossing NotAfter should invalidate cache: stateEvalCount = %d, want 2", st.stateEvalCount)
+	}
+	want2, wantDig2 := uncachedEval(t, st, notAfter+1)
+	assertStateEqual(t, ost2, want2)
+	if dig2, err := st.StateDigest(notAfter + 1); err != nil || dig2 != wantDig2 {
+		t.Fatalf("StateDigest after NotAfter = (%x, %v), want %x", dig2, err, wantDig2)
+	}
+
+	// Further after NotAfter: cache HIT.
+	if _, err := st.OplogState(hlc.New(30_000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 2 {
+		t.Fatalf("past NotAfter should hit cache: stateEvalCount = %d, want 2", st.stateEvalCount)
+	}
+
+	// Moving back to <= NotAfter invalidates cache again.
+	if _, err := st.OplogState(notAfter); err != nil {
+		t.Fatal(err)
+	}
+	if st.stateEvalCount != 3 {
+		t.Fatalf("moving back across NotAfter should invalidate cache: stateEvalCount = %d, want 3", st.stateEvalCount)
+	}
+}
+
+func TestMemStoreOplogStateCacheEquivalence(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	// Add an expiring key and several ops across different future thresholds.
+	expKey := makeKey(t, 77)
+	notAfter := hlc.New(25_000, 0)
+	kd := makeKeyDef(expKey, chain.RoleAdmin, 10, "users:write")
+	kd.NotAfter = notAfter.Uint64()
+	addExp := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    f.head[:],
+		Key:     kd,
+		Created: 1200,
+	}
+	if err := addExp.Sign(f.root); err != nil {
+		t.Fatal(err)
+	}
+	rawAUM, _ := addExp.Encode()
+	if _, _, err := st.AddAUM(rawAUM); err != nil {
+		t.Fatal(err)
+	}
+
+	opTimes := []int64{
+		5_000,
+		10_000,
+		oplog.MaxFutureMs + 12_000,
+		oplog.MaxFutureMs + 25_000,
+		oplog.MaxFutureMs + 40_000,
+	}
+	var prev []byte
+	for i, ts := range opTimes {
+		raw, h := f.makeOp(t, f.admin, 1, uint64(i+1), prev, ts, fmt.Sprintf("u-%d", i), fmt.Sprintf("v-%d", i))
+		hc := h
+		prev = hc[:]
+		if _, _, err := st.PutOp(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Query in non-monotonic order across all boundaries.
+	queries := []hlc.Timestamp{
+		hlc.Timestamp(0),
+		hlc.New(11_999, hlc.MaxLogical),
+		hlc.New(12_000, 0),
+		hlc.New(24_999, hlc.MaxLogical),
+		hlc.New(25_000, 0),
+		hlc.New(25_000, 1),
+		hlc.New(39_999, hlc.MaxLogical),
+		hlc.New(40_000, 0),
+		hlc.New(100_000, 0),
+		hlc.New(12_000, 0),
+		hlc.New(0, 0),
+		hlc.New(40_000, 12),
+	}
+	for _, q := range queries {
+		gotSt, err := st.OplogState(q)
+		if err != nil {
+			t.Fatalf("OplogState(%v): %v", q, err)
+		}
+		gotDig, err := st.StateDigest(q)
+		if err != nil {
+			t.Fatalf("StateDigest(%v): %v", q, err)
+		}
+		wantSt, wantDig := uncachedEval(t, st, q)
+		assertStateEqual(t, gotSt, wantSt)
+		if gotDig != wantDig {
+			t.Fatalf("StateDigest(%v) = %x, want %x", q, gotDig, wantDig)
+		}
+	}
+}
+
+func TestMemStoreOplogStateCacheConcurrent(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	// Pre-populate ops to ingest concurrently.
+	const numOps = 24
+	rawOps := make([][]byte, numOps)
+	var prev []byte
+	for i := range numOps {
+		raw, h := f.makeOp(t, f.admin, 1, uint64(i+1), prev, 10_000+int64(i*100), fmt.Sprintf("u-%d", i%8), fmt.Sprintf("val-%d", i))
+		hc := h
+		prev = hc[:]
+		rawOps[i] = raw
+	}
+
+	var wg gosync.WaitGroup
+	// Writer goroutine ingesting ops.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for _, raw := range rawOps {
+			if _, err := st.IngestOp(f.netID, raw); err != nil {
+				t.Errorf("IngestOp: %v", err)
+				return
+			}
+		}
+	}()
+
+	// Concurrent reader goroutines calling OplogState (mutating their clones) and StateDigest.
+	for g := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 40 {
+				now := hlc.New(10_000+int64((id+i)*500), uint16(i))
+				ost, err := st.OplogState(now)
+				if err != nil {
+					t.Errorf("OplogState: %v", err)
+					return
+				}
+				// Mutate returned clone to verify no shared state races.
+				if len(ost.Network) > 0 {
+					ost.Network[0] ^= 0xaa
+				}
+				ost.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "mut"}] = map[uint64]cbor.RawMessage{1: {0x01}}
+				ost.Revoked[oplog.EntityKey{Type: oplog.EntityUser, ID: "mut"}] = true
+
+				if _, err := st.StateDigest(now); err != nil {
+					t.Errorf("StateDigest: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	finalNow := hlc.New(50_000, 0)
+	gotSt, err := st.OplogState(finalNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDig, err := st.StateDigest(finalNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSt, wantDig := uncachedEval(t, st, finalNow)
+	assertStateEqual(t, gotSt, wantSt)
+	if gotDig != wantDig {
+		t.Fatalf("final StateDigest = %x, want %x", gotDig, wantDig)
+	}
+}
+
+func populateBenchmarkStore(b *testing.B, numOps, numEntities int) (*MemStore, hlc.Timestamp) {
+	b.Helper()
+	f := newTestFixture(b)
+	st := f.loadStore(b)
+	var prev []byte
+	for i := range numOps {
+		raw, h := f.makeOp(
+			b,
+			f.admin,
+			1,
+			uint64(i+1),
+			prev,
+			10_000+int64(i),
+			fmt.Sprintf("user-%03d", i%numEntities),
+			fmt.Sprintf("display-%d", i),
+		)
+		hc := h
+		prev = hc[:]
+		if _, _, err := st.PutOp(raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return st, hlc.New(20_000, 0)
+}
+
+func BenchmarkMemStoreOplogState(b *testing.B) {
+	st, now := populateBenchmarkStore(b, 200, 50)
+	// Warm the cache once before timing repeated calls.
+	if _, err := st.OplogState(now); err != nil {
+		b.Fatal(err)
+	}
+	evalsBefore := st.stateEvalCount
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		ost, err := st.OplogState(now)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(ost.Entities) != 50 {
+			b.Fatalf("unexpected entity count %d", len(ost.Entities))
+		}
+	}
+	b.StopTimer()
+	if st.stateEvalCount != evalsBefore {
+		b.Fatalf("expected zero re-evaluations on repeated OplogState, got %d", st.stateEvalCount-evalsBefore)
+	}
+}
+
+func BenchmarkMemStoreStateDigest(b *testing.B) {
+	st, now := populateBenchmarkStore(b, 200, 50)
+	// Warm the cache and digest once before timing repeated calls.
+	if _, err := st.StateDigest(now); err != nil {
+		b.Fatal(err)
+	}
+	evalsBefore := st.stateEvalCount
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		dig, err := st.StateDigest(now)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if dig == (crypto.Hash{}) {
+			b.Fatal("unexpected zero digest")
+		}
+	}
+	b.StopTimer()
+	if st.stateEvalCount != evalsBefore {
+		b.Fatalf("expected zero re-evaluations on repeated StateDigest, got %d", st.stateEvalCount-evalsBefore)
+	}
+}

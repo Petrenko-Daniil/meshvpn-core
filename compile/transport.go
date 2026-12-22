@@ -79,10 +79,14 @@ func classify(protocol string, params map[string]bundle.Scalar) (node.TransportK
 		if text(params, ParamSecurity) != "reality" {
 			return "", "", fmt.Errorf("%w: vless needs security=reality", errSkip)
 		}
-		if text(params, ParamNetwork) == "xhttp" {
+		switch net := text(params, ParamNetwork); net {
+		case "", "tcp":
+			return node.RealityVision, creds.VLESS, nil
+		case "xhttp":
 			return node.XHTTP, creds.VLESS, nil
+		default:
+			return "", "", fmt.Errorf("%w: vless network %q is not supported", errSkip, net)
 		}
-		return node.RealityVision, creds.VLESS, nil
 	case ProtoHysteria2:
 		return node.Hysteria2, creds.Hysteria2, nil
 	case ProtoAWG:

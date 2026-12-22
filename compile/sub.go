@@ -29,9 +29,26 @@ type Subscription struct {
 	// (XHTTP is excluded because upstream sing-box has no xhttp transport; AWG
 	// is delivered as .conf only).
 	SingBox []byte
+	// Xray is a complete runnable Xray-core JSON profile covering VLESS
+	// Reality-Vision, VLESS XHTTP, and native Hysteria2 (pinnedPeerCertSha256).
+	// AWG is excluded because Xray has no AmneziaWG obfuscation parameters.
+	Xray []byte
+	// Clash is a complete runnable Clash / mihomo (>= 1.19) YAML profile
+	// covering VLESS Reality-Vision, VLESS XHTTP, Hysteria2 (fingerprint),
+	// and AmneziaWG (amnezia-wg-option).
+	Clash []byte
 	// Skipped lists entries that could not be expressed for third-party
 	// clients, as "<name>: <reason>".
 	Skipped []string
+
+	sbCount    int
+	xrayCount  int
+	clashCount int
+	sbSkip     []string
+	xraySkip   []string
+	clashSkip  []string
+	linkSkip   []string
+	awgSkip    []string
 }
 
 // AWGConfig is one AmneziaWG configuration file.
@@ -72,6 +89,10 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 	sub := &Subscription{}
 	var proxies []map[string]any
 	var proxyTags []string
+	var xrayProxies []map[string]any
+	var xrayTags []string
+	var clashProxies []clashProxy
+	var clashTags []string
 	for _, e := range v.Entries {
 		nc := byTarget[string(e.Ref)]
 		if nc == nil {
@@ -79,7 +100,13 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 		}
 		kind, _, err := kindOf(e.Transport)
 		if err != nil {
-			sub.Skipped = append(sub.Skipped, fmt.Sprintf("%x: %v", e.Ref, err))
+			msg := fmt.Sprintf("%x: %v", e.Ref, err)
+			sub.Skipped = append(sub.Skipped, msg)
+			sub.linkSkip = append(sub.linkSkip, msg)
+			sub.sbSkip = append(sub.sbSkip, msg)
+			sub.xraySkip = append(sub.xraySkip, msg)
+			sub.clashSkip = append(sub.clashSkip, msg)
+			sub.awgSkip = append(sub.awgSkip, msg)
 			continue
 		}
 		addr, ok := netip.AddrFromSlice(e.Address)
@@ -99,31 +126,89 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 			sub.Links = append(sub.Links, vlessLink(ep, kind, id))
 			proxies = append(proxies, vlessOutbound(ep, id))
 			proxyTags = append(proxyTags, ep.name)
+			xob, err := vlessXrayOutbound(ep, kind, id)
+			if err != nil {
+				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
+			}
+			xrayProxies = append(xrayProxies, xob)
+			xrayTags = append(xrayTags, ep.name)
+			cp, err := vlessClashProxy(ep, kind, id)
+			if err != nil {
+				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
+			}
+			clashProxies = append(clashProxies, cp)
+			clashTags = append(clashTags, ep.name)
 		case node.XHTTP:
 			id, err := uuidOf(nc.Secret)
 			if err != nil {
 				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
 			}
 			sub.Links = append(sub.Links, vlessLink(ep, kind, id))
-			sub.Skipped = append(sub.Skipped, ep.name+": sing-box: xhttp transport is not supported by upstream sing-box")
+			msg := ep.name + ": sing-box: xhttp transport is not supported by upstream sing-box"
+			sub.Skipped = append(sub.Skipped, msg)
+			sub.sbSkip = append(sub.sbSkip, msg)
+			xob, err := vlessXrayOutbound(ep, kind, id)
+			if err != nil {
+				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
+			}
+			xrayProxies = append(xrayProxies, xob)
+			xrayTags = append(xrayTags, ep.name)
+			cp, err := vlessClashProxy(ep, kind, id)
+			if err != nil {
+				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
+			}
+			clashProxies = append(clashProxies, cp)
+			clashTags = append(clashTags, ep.name)
 		case node.Hysteria2:
 			if text(ep.p, ParamObfs) != "" {
-				sub.Skipped = append(sub.Skipped, ep.name+": hysteria2 obfs password is not available to clients")
+				msg := ep.name + ": hysteria2 obfs password is not available to clients"
+				sub.Skipped = append(sub.Skipped, msg)
+				sub.linkSkip = append(sub.linkSkip, msg)
+				sub.sbSkip = append(sub.sbSkip, msg)
+				sub.xraySkip = append(sub.xraySkip, msg)
+				sub.clashSkip = append(sub.clashSkip, msg)
 				continue
 			}
-			sub.Links = append(sub.Links, hy2Link(ep))
+			link, err := hy2Link(ep)
+			if err != nil {
+				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
+			}
+			sub.Links = append(sub.Links, link)
 			if ob, ok := hy2Outbound(ep); ok {
 				proxies = append(proxies, ob)
 				proxyTags = append(proxyTags, ep.name)
 			} else {
-				sub.Skipped = append(sub.Skipped, ep.name+": sing-box: no hysteria2 SPKI pin")
+				msg := ep.name + ": sing-box: no hysteria2 SPKI pin"
+				sub.Skipped = append(sub.Skipped, msg)
+				sub.sbSkip = append(sub.sbSkip, msg)
 			}
+			xob, err := hy2XrayOutbound(ep)
+			if err != nil {
+				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
+			}
+			xrayProxies = append(xrayProxies, xob)
+			xrayTags = append(xrayTags, ep.name)
+			cp, err := hy2ClashProxy(ep)
+			if err != nil {
+				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
+			}
+			clashProxies = append(clashProxies, cp)
+			clashTags = append(clashTags, ep.name)
 		case node.AmneziaWG:
 			conf, err := awgConf(ep)
 			if err != nil {
 				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
 			}
 			sub.AWG = append(sub.AWG, AWGConfig{Name: ep.name, Conf: conf})
+			sub.linkSkip = append(sub.linkSkip, ep.name+": links: amneziawg is delivered as .conf only")
+			sub.sbSkip = append(sub.sbSkip, ep.name+": sing-box: amneziawg is delivered as .conf only")
+			sub.xraySkip = append(sub.xraySkip, ep.name+": xray: amneziawg obfuscation is not supported by xray")
+			cp, err := awgClashProxy(ep)
+			if err != nil {
+				return nil, fmt.Errorf("compile: entry %x: %w", e.Ref, err)
+			}
+			clashProxies = append(clashProxies, cp)
+			clashTags = append(clashTags, ep.name)
 		}
 	}
 	doc, err := json.MarshalIndent(singBoxProfile(proxies, proxyTags), "", "  ")
@@ -131,7 +216,72 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 		return nil, fmt.Errorf("compile: sing-box: %w", err)
 	}
 	sub.SingBox = append(doc, '\n')
+	sub.sbCount = len(proxyTags)
+	xdoc, err := json.MarshalIndent(xrayProfile(xrayProxies, xrayTags), "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("compile: xray: %w", err)
+	}
+	sub.Xray = append(xdoc, '\n')
+	sub.xrayCount = len(xrayTags)
+	sub.Clash = clashProfile(clashProxies, clashTags)
+	sub.clashCount = len(clashTags)
 	return sub, nil
+}
+
+// RenderSubscription renders a single third-party subscription format from a
+// device view and credentials. It returns a clear error if the format is
+// unknown or if no entry in the view can be expressed in that format.
+func RenderSubscription(v *bundle.ClientView, c *bundle.DeviceCreds, format string) ([]byte, error) {
+	if format == "" {
+		format = "links"
+	}
+	if err := checkSubFormat(format); err != nil {
+		return nil, err
+	}
+	sub, err := Subscribe(v, c)
+	if err != nil {
+		return nil, err
+	}
+	switch format {
+	case "links":
+		if len(sub.Links) == 0 {
+			return nil, noEntriesError("links", sub.linkSkip)
+		}
+		return []byte(base64.StdEncoding.EncodeToString([]byte(strings.Join(sub.Links, "\n")))), nil
+	case "xray":
+		if sub.xrayCount == 0 {
+			return nil, noEntriesError("xray", sub.xraySkip)
+		}
+		return sub.Xray, nil
+	case "singbox":
+		if sub.sbCount == 0 {
+			return nil, noEntriesError("singbox", sub.sbSkip)
+		}
+		return sub.SingBox, nil
+	case "clash":
+		if sub.clashCount == 0 {
+			return nil, noEntriesError("clash", sub.clashSkip)
+		}
+		return sub.Clash, nil
+	case "awg":
+		if len(sub.AWG) == 0 {
+			return nil, noEntriesError("awg", sub.awgSkip)
+		}
+		confs := make([]string, len(sub.AWG))
+		for i, cfg := range sub.AWG {
+			confs[i] = cfg.Conf
+		}
+		return []byte(strings.Join(confs, "\n")), nil
+	default:
+		return nil, fmt.Errorf("compile: unsupported subscription format %q", format)
+	}
+}
+
+func noEntriesError(format string, reasons []string) error {
+	if len(reasons) == 0 {
+		return fmt.Errorf("no %s entries in subscription", format)
+	}
+	return fmt.Errorf("no %s entries in subscription (%s)", format, strings.Join(reasons, "; "))
 }
 
 const (
@@ -284,14 +434,18 @@ func vlessOutbound(e entry, id string) map[string]any {
 	}
 }
 
-func hy2Link(e entry) string {
+func hy2Link(e entry) (string, error) {
+	pin, err := checkHy2Pin(e)
+	if err != nil {
+		return "", fmt.Errorf("links: %w", err)
+	}
 	q := url.Values{}
 	if sni := text(e.p, ParamSNI); sni != "" {
 		q.Set("sni", sni)
 	}
-	q.Set("pinSHA256", hex.EncodeToString(bytesParam(e.p, ParamPin)))
+	q.Set("pinSHA256", pin)
 	return "hysteria2://" + url.PathEscape(string(e.cred.Secret)) + "@" + e.host.String() + "/?" + q.Encode() +
-		"#" + url.PathEscape(e.name)
+		"#" + url.PathEscape(e.name), nil
 }
 
 func hy2Outbound(e entry) (map[string]any, bool) {

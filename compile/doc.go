@@ -10,8 +10,10 @@
 //     its K_N[g] keys;
 //   - DeviceBundle (issuer side): a device's bundle.ClientView (through
 //     bundle.Project) and its plaintext bundle.DeviceCreds;
-//   - Subscribe: third-party subscriptions (vless://, hysteria2://, AWG
-//     .conf, sing-box JSON) derived from a ClientView and its DeviceCreds.
+//   - Subscribe: third-party subscriptions (vless://, hysteria2://, Xray JSON,
+//     sing-box JSON, Clash/mihomo YAML, AWG .conf) derived from a ClientView
+//     and its DeviceCreds. RenderSubscription selects one format and returns
+//     an error when no entry can be expressed in that format.
 //   - PlanLeases (issuer side): the AwgLease ops (grant, relocate after a
 //     lost conflict, release) an authority holding awg:lease writes so that
 //     every active device slot has an AWG address on every node serving AWG

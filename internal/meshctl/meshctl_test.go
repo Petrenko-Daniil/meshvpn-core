@@ -1180,63 +1180,143 @@ func TestSubExportReal(t *testing.T) {
 	_, _, userIDHex, devIDHex, _ := setupExportTestNetwork(t, stateDir, nowMs)
 	nowMs += 10_000
 
-	// 1. links format (user-level fallback to lowest active device).
-	linksOut, errOut, err := runCLI(t, nowMs, nil,
-		"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--format", "links")
-	if err != nil {
-		t.Fatalf("sub export links failed: %v\nstderr: %s", err, errOut)
-	}
-	decodedLinks, err := base64.StdEncoding.DecodeString(strings.TrimSpace(linksOut))
-	if err != nil {
-		t.Fatalf("decode base64 links output: %v\nraw: %q", err, linksOut)
-	}
-	if !strings.Contains(string(decodedLinks), "vless://") || !strings.Contains(string(decodedLinks), "192.0.2.10:443") {
-		t.Fatalf("unexpected decoded links output: %q", string(decodedLinks))
+	tests := []struct {
+		format string
+		args   []string
+		outOut bool
+		check  func(t *testing.T, raw []byte)
+	}{
+		{
+			format: "links",
+			args:   []string{"--user", userIDHex, "--format", "links"},
+			check: func(t *testing.T, raw []byte) {
+				decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+				if err != nil {
+					t.Fatalf("decode base64 links output: %v\nraw: %q", err, raw)
+				}
+				for _, want := range []string{"vless://", "192.0.2.10:443", "security=reality", "flow=xtls-rprx-vision"} {
+					if !strings.Contains(string(decoded), want) {
+						t.Fatalf("links output missing %q: %q", want, decoded)
+					}
+				}
+			},
+		},
+		{
+			format: "xray",
+			args:   []string{"--user", userIDHex, "--device", devIDHex, "--format", "xray"},
+			check: func(t *testing.T, raw []byte) {
+				var doc struct {
+					Inbounds  []map[string]any `json:"inbounds"`
+					Outbounds []map[string]any `json:"outbounds"`
+					Routing   map[string]any   `json:"routing"`
+				}
+				if err := json.Unmarshal(raw, &doc); err != nil {
+					t.Fatalf("decode xray json: %v\nraw: %s", err, raw)
+				}
+				if len(doc.Inbounds) != 1 || len(doc.Outbounds) < 2 || doc.Routing["domainStrategy"] != "AsIs" {
+					t.Fatalf("unexpected xray profile: %s", raw)
+				}
+				s := string(raw)
+				for _, want := range []string{`"protocol": "vless"`, `"security": "reality"`, `"realitySettings"`, `"publicKey"`, `"shortId"`, `"192.0.2.10"`} {
+					if !strings.Contains(s, want) {
+						t.Fatalf("xray output missing %q:\n%s", want, s)
+					}
+				}
+			},
+		},
+		{
+			format: "singbox",
+			args:   []string{"--user", userIDHex, "--device", devIDHex, "--format", "singbox"},
+			check: func(t *testing.T, raw []byte) {
+				var doc struct {
+					Outbounds []map[string]any `json:"outbounds"`
+				}
+				if err := json.Unmarshal(raw, &doc); err != nil {
+					t.Fatalf("decode singbox json: %v\nraw: %s", err, raw)
+				}
+				if len(doc.Outbounds) == 0 {
+					t.Fatalf("expected non-empty singbox outbounds: %s", raw)
+				}
+				s := string(raw)
+				for _, want := range []string{`"type": "tun"`, `"type": "vless"`, `"reality"`, `"192.0.2.10"`} {
+					if !strings.Contains(s, want) {
+						t.Fatalf("singbox output missing %q:\n%s", want, s)
+					}
+				}
+			},
+		},
+		{
+			format: "clash",
+			args:   []string{"--user", userIDHex, "--device", devIDHex, "--format", "clash"},
+			check: func(t *testing.T, raw []byte) {
+				s := string(raw)
+				for _, want := range []string{
+					"proxies:", "proxy-groups:", "rules:",
+					"type: vless", "reality-opts:", "public-key:", "short-id:",
+					"type: wireguard", "amnezia-wg-option:", "jc: 4",
+					"192.0.2.10",
+				} {
+					if !strings.Contains(s, want) {
+						t.Fatalf("clash output missing %q:\n%s", want, s)
+					}
+				}
+			},
+		},
+		{
+			format: "awg",
+			args:   []string{"--user", userIDHex, "--device", devIDHex, "--format", "awg"},
+			outOut: true,
+			check: func(t *testing.T, raw []byte) {
+				for _, want := range []string{"[Interface]", "PrivateKey = ", "[Peer]", "PublicKey = ", "Jc = 4"} {
+					if !strings.Contains(string(raw), want) {
+						t.Fatalf("awg output missing %q: %q", want, raw)
+					}
+				}
+			},
+		},
 	}
 
-	// 2. singbox format with explicit --device.
-	sbOut, errOut, err := runCLI(t, nowMs, nil,
-		"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--device", devIDHex, "--format", "singbox")
-	if err != nil {
-		t.Fatalf("sub export singbox failed: %v\nstderr: %s", err, errOut)
-	}
-	var sbDoc struct {
-		Outbounds []map[string]any `json:"outbounds"`
-	}
-	if err := json.Unmarshal([]byte(sbOut), &sbDoc); err != nil {
-		t.Fatalf("decode singbox json: %v\nraw: %s", err, sbOut)
-	}
-	if len(sbDoc.Outbounds) == 0 {
-		t.Fatalf("expected non-empty singbox outbounds: %s", sbOut)
-	}
-
-	// 3. awg format writing to 0600 file.
-	awgFile := filepath.Join(t.TempDir(), "awg.conf")
-	if _, errOut, err := runCLI(t, nowMs, nil,
-		"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--device", devIDHex, "--format", "awg", "--out", awgFile); err != nil {
-		t.Fatalf("sub export awg failed: %v\nstderr: %s", err, errOut)
-	}
-	assertMode0600(t, awgFile)
-	awgBytes, err := os.ReadFile(awgFile) //nolint:gosec // G304: test temp file
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(awgBytes), "[Interface]") || !strings.Contains(string(awgBytes), "[Peer]") {
-		t.Fatalf("unexpected awg output: %q", string(awgBytes))
+	for _, tc := range tests {
+		t.Run(tc.format, func(t *testing.T) {
+			args := append([]string{"--state-dir", stateDir, "sub", "export"}, tc.args...)
+			var got []byte
+			if tc.outOut {
+				outFile := filepath.Join(t.TempDir(), tc.format+".out")
+				args = append(args, "--out", outFile)
+				if _, errOut, err := runCLI(t, nowMs, nil, args...); err != nil {
+					t.Fatalf("sub export %s failed: %v\nstderr: %s", tc.format, err, errOut)
+				}
+				assertMode0600(t, outFile)
+				var err error
+				got, err = os.ReadFile(outFile) //nolint:gosec // G304: test temp file
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				out, errOut, err := runCLI(t, nowMs, nil, args...)
+				if err != nil {
+					t.Fatalf("sub export %s failed: %v\nstderr: %s", tc.format, err, errOut)
+				}
+				got = []byte(out)
+			}
+			tc.check(t, got)
+		})
 	}
 
-	// 4. Unsupported formats fail clearly instead of returning empty payloads.
-	for _, f := range []string{"xray", "clash"} {
-		_, _, err := runCLI(t, nowMs, nil,
-			"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--format", f)
-		if err == nil || !strings.Contains(err.Error(), "supported: links, singbox, awg") {
-			t.Fatalf("format %s: want an error listing the supported formats, got %v", f, err)
-		}
+	// Unsupported formats fail clearly listing all supported formats.
+	_, _, err := runCLI(t, nowMs, nil,
+		"--state-dir", stateDir, "sub", "export", "--user", userIDHex, "--format", "unknown")
+	if err == nil || !strings.Contains(err.Error(), "supported: links, xray, singbox, clash, awg") {
+		t.Fatalf("unknown format: want error listing all supported formats, got %v", err)
 	}
-	// The help text no longer offers formats meshctl cannot render.
+	// The help text advertises all supported formats including xray and clash.
 	_, helpOut, err := runCLI(t, nowMs, nil, "sub", "export", "-h")
-	if err != nil || strings.Contains(helpOut, "xray") || strings.Contains(helpOut, "clash") {
-		t.Fatalf("sub export help still lists xray/clash (err %v):\n%s", err, helpOut)
+	if err != nil || !strings.Contains(helpOut, "links, xray, singbox, clash, awg") {
+		t.Fatalf("sub export help does not list all supported formats (err %v):\n%s", err, helpOut)
+	}
+	_, subHelpOut, err := runCLI(t, nowMs, nil, "sub", "--help")
+	if err != nil || !strings.Contains(subHelpOut, "links|xray|singbox|clash|awg") {
+		t.Fatalf("sub help does not list all supported formats (err %v):\n%s", err, subHelpOut)
 	}
 }
 

@@ -1757,7 +1757,7 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	if len(args) == 0 || args[0] != "export" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sub export --user <32-hex> [--device <hex>] [--format links|singbox|awg] [--out <file>]")
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sub export --user <32-hex> [--device <hex>] [--format "+strings.Join(SupportedSubscriptionFormats, "|")+"] [--out <file>]")
 			return nil
 		}
 		return &exitCodeError{code: 2, msg: "usage: meshctl sub export [flags]"}

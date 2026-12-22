@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -27,10 +26,9 @@ import (
 // ErrNotImplemented is returned by UnimplementedExporter when core/compile is not wired.
 var ErrNotImplemented = errors.New("not implemented yet: core/compile is not available")
 
-// SupportedSubscriptionFormats lists the formats `meshctl sub export` renders.
-// spec/proto/authority/README.md §4.5 also names "xray" and "clash"; core/compile
-// does not render them yet, so meshctl does not offer them.
-var SupportedSubscriptionFormats = []string{"links", "singbox", "awg"}
+// SupportedSubscriptionFormats lists the formats `meshctl sub export` renders,
+// matching spec/proto/authority/README.md §4.5 and core/compile.SubscriptionFormats.
+var SupportedSubscriptionFormats = slices.Clone(compile.SubscriptionFormats)
 
 // BundleExportRequest carries the inputs needed by core/compile to build and sign
 // an offline NetworkBundle (ADR-0027, spec/bundle/README.md).
@@ -385,29 +383,11 @@ func (CompileExporter) ExportSubscription(ctx context.Context, req SubExportRequ
 	if err != nil {
 		return nil, fmt.Errorf("sub export: %w", err)
 	}
-	sub, err := compile.Subscribe(view, dc)
+	raw, err := compile.RenderSubscription(view, dc, format)
 	if err != nil {
 		return nil, fmt.Errorf("sub export: %w", err)
 	}
-
-	switch format {
-	case "links":
-		payload := base64.StdEncoding.EncodeToString([]byte(strings.Join(sub.Links, "\n")))
-		return []byte(payload), nil
-	case "singbox":
-		return sub.SingBox, nil
-	case "awg":
-		if len(sub.AWG) == 0 {
-			return nil, errors.New("sub export: no awg entries in subscription")
-		}
-		confs := make([]string, len(sub.AWG))
-		for i, c := range sub.AWG {
-			confs[i] = c.Conf
-		}
-		return []byte(strings.Join(confs, "\n")), nil
-	default:
-		return nil, fmt.Errorf("sub export: unsupported format %q", format)
-	}
+	return raw, nil
 }
 
 // checkSubFormat rejects formats meshctl cannot render, listing the supported ones.

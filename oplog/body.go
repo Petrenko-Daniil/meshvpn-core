@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/crypto"
 )
@@ -46,6 +47,8 @@ const (
 	AwgLeaseSlot    uint64 = 3
 	AwgLeaseSlotGen uint64 = 4
 	AwgLeaseIPv4    uint64 = 5
+
+	AuthorityListEntries uint64 = 1
 )
 
 // maxInt is the largest counter value allowed in fields (2^63-1).
@@ -207,6 +210,51 @@ var fieldChecks = map[uint8]map[uint64]fieldCheck{
 		DeviceSlot: u63, DeviceSlotGen: u63, DeviceManual: isBool, DeviceSlotGrace: u63},
 	EntityAwgLease: {AwgLeaseNode: key32, AwgLeaseUID: bytesLen(16, 16), AwgLeaseSlot: u63,
 		AwgLeaseSlotGen: u63, AwgLeaseIPv4: bytesLen(4, 4)},
+	EntityAuthorityList: {AuthorityListEntries: authorityEntries},
+}
+
+func authorityEntries(v any) bool {
+	entries, ok := v.([]any)
+	if !ok || len(entries) < 1 || len(entries) > 32 {
+		return false
+	}
+	var prev []byte
+	for _, item := range entries {
+		m, ok := uintKeyed(item)
+		if !ok || !key32(m[uint64(1)]) || !key32(m[uint64(2)]) || !authorityURLs(m[uint64(3)]) {
+			return false
+		}
+		node, _ := m[uint64(1)].([]byte)
+		if prev != nil && bytes.Compare(prev, node) >= 0 {
+			return false
+		}
+		prev = node
+	}
+	return true
+}
+
+func authorityURLs(v any) bool {
+	urls, ok := v.([]any)
+	if !ok || len(urls) < 1 || len(urls) > 4 {
+		return false
+	}
+	var prev string
+	for _, item := range urls {
+		m, ok := uintKeyed(item)
+		if !ok {
+			return false
+		}
+		s, ok := m[uint64(1)].(string)
+		if !ok || !authurl.Valid(s) || prev >= s {
+			return false
+		}
+		// An optional field with its zero value is never written.
+		if w, has := m[uint64(2)]; has && w != true {
+			return false
+		}
+		prev = s
+	}
+	return true
 }
 
 // bodyOK runs README §6 step 7. The entity type and action are already
@@ -217,6 +265,10 @@ func bodyOK(op *Op) bool {
 		return false
 	}
 	if b.Entity.Type == EntityNetwork && !bytes.Equal(b.Entity.ID, op.Network) {
+		return false
+	}
+	if b.Entity.Type == EntityAuthorityList && (!bytes.Equal(b.Entity.ID, op.Network) ||
+		len(op.Deps) != 0 || b.Fields[AuthorityListEntries] == nil) {
 		return false
 	}
 	if (b.Entity.Type == EntityAwgLease || b.Entity.Type == EntitySeatLease) && len(b.Entity.ID) != 32 {

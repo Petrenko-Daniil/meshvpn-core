@@ -45,6 +45,7 @@ const (
 	EntityUser             uint8 = 4
 	EntityDevice           uint8 = 5
 	EntityAwgLease         uint8 = 6
+	EntityAuthorityList    uint8 = 12
 )
 
 // Op is a config log operation (README §2). Unknown fields are kept and are

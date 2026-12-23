@@ -25,6 +25,14 @@ func (e *Engine) Tick() []Action {
 		active := counts[id] > 0
 		e.timers(p, active, now)
 	}
+	if e.wantExplore {
+		// Deferred from move() (meshvpn#33): now that timers() has assigned
+		// every path's own, more specific probe want for this tick (e.g. a
+		// correlated sibling check), fill in the idle ones nothing else
+		// asked to probe yet, so their reason is still the specific one.
+		e.triggerExploreProbes(now)
+		e.wantExplore = false
+	}
 	// Issue probes in priority order so a never-verified path that failed its
 	// initial verify probe (Suspect/Failed) cannot starve other never-verified
 	// Healthy paths on the same entry under the NewTLSInterval budget.
@@ -318,9 +326,13 @@ func handshakeReason(why ReasonCode) bool {
 }
 
 // confirming reports whether a deep probe with this reason confirms a
-// suspected freeze: it gets the short confirm timeout.
+// suspected freeze: it gets the short confirm timeout. ReasonMassReprobe is
+// included: an idle candidate explored concurrently after the active path
+// failed (meshvpn#33) must fail fast on a frozen one too, not wait out the
+// full ProbeTimeout, or exploring it is no faster than discovering it the
+// old way (by trying it as primary).
 func confirming(why ReasonCode) bool {
-	return why == ReasonStall || why == ReasonRxGap || why == ReasonCorrelated
+	return why == ReasonStall || why == ReasonRxGap || why == ReasonCorrelated || why == ReasonMassReprobe
 }
 
 // confirmTimeout is the timeout of a deep confirm probe:

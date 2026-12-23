@@ -626,6 +626,23 @@ func (e *Engine) move(p *pathState, to State, why ReasonCode, detail string, now
 	if (p.state == Healthy || p.state == Recovering) && (to == Suspect || to == Failed) {
 		p.flaps++ // a drop: drives the recovery hold-down and upgrade damping
 		p.droppedAt = now
+		if p.spec.ID == e.primary[keyTCP] || p.spec.ID == e.primary[keyUDP] {
+			// The path actually carrying traffic for a class just dropped out
+			// of healthy (suspect is enough: selectPrimary moves off it on the
+			// very next Route call, before it is ever confirmed failed). A
+			// frozen candidate's handshake still passes (CLIENT.md §3.5), so
+			// the rest of the idle candidate set can look just as healthy as a
+			// true survivor until each is individually probed. Diagnosing
+			// them one at a time, only as each in turn becomes the new
+			// primary, chains a freeze-diagnosis cycle per undiagnosed
+			// candidate in front of the real survivor (meshvpn#33). Probing
+			// the idle ones now, concurrently, demotes any zombie among them
+			// below healthy well before it would otherwise be tried as
+			// primary or hedge backup. Deferred to the next Tick (see
+			// wantExplore) so it never races a more specific want, such as a
+			// correlated sibling check, and overwrites its reason.
+			e.wantExplore = true
+		}
 	}
 	if to == Healthy || to == Recovering {
 		p.droppedAt = time.Time{}
@@ -652,6 +669,40 @@ func (e *Engine) move(p *pathState, to State, why ReasonCode, detail string, now
 		} else {
 			p.tlsFailAt = time.Time{}
 		}
+	}
+}
+
+// triggerExploreProbes requests a deep probe of every other idle healthy
+// candidate right after the active path of a class failed (meshvpn#33), so
+// they are diagnosed concurrently instead of one at a time as each is tried
+// in turn as the new primary or hedge backup. A candidate with a live
+// connection or warm standby already gets its own probing (active keepalive,
+// WarmDeepInterval) and is left to it; one sharing a failure domain with the
+// path that just dropped is left to the correlated check (timers(), via
+// correlate()), which already covers exactly that case and decides its own
+// pace; an idle, uncorrelated one has no probing at all until now, and each
+// is on its own entry node, so the per-node new-handshake budget
+// (Config.MaxParallelTLS, Config.NewTLSInterval) lets them all start this
+// tick without contending with each other. Rate-limited to at most once per
+// ProbeInterval so a burst of failures does not re-trigger it repeatedly.
+func (e *Engine) triggerExploreProbes(now time.Time) {
+	if now.Sub(e.lastExploreProbe) < e.cfg.ProbeInterval {
+		return
+	}
+	fired := false
+	for _, id := range e.order {
+		q := e.paths[id]
+		if q.state != Healthy || q.corr > 0 || q.probeWant || q.probeInFlight || e.hasLiveConns(id) {
+			continue
+		}
+		if !q.lastDeep.IsZero() && now.Sub(q.lastDeep) < e.cfg.ProbeInterval {
+			continue
+		}
+		e.wantProbe(q, ProbeDeep, ReasonMassReprobe)
+		fired = true
+	}
+	if fired {
+		e.lastExploreProbe = now
 	}
 }
 

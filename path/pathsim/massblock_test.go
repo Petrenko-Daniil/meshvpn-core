@@ -208,18 +208,35 @@ func TestMassNodeBlockingRecovery(t *testing.T) {
 	// the data phase freezes, CLIENT.md §3.5), so it looks alive to the
 	// engine and keeps being offered as a primary/backup candidate until it
 	// is individually diagnosed (the freeze-diagnosis p95/max logged above,
-	// which DOES meet the single-hop freezeDiagP95 bound per path). With a
-	// majority of candidates down, a new connection can land on one or more
-	// such not-yet-diagnosed "zombie" candidates in a row before it reaches
-	// a true survivor, each hop costing roughly one freeze-diagnosis cycle.
-	// That compounding, not a per-path slowdown, is what drives the p95/max
-	// here well above the single-hop number: this is the real finding of
-	// this test, not something to hide behind a looser bound.
+	// which DOES meet the single-hop freezeDiagP95 bound per path). Left
+	// purely reactive, a new connection could land on one or more
+	// not-yet-diagnosed "zombie" candidates in a row before it reaches a
+	// true survivor, each hop costing roughly one freeze-diagnosis cycle:
+	// discovering them one at a time, only as each in turn became the new
+	// primary.
+	//
+	// The engine now shortens that chain (meshvpn#33): when the active path
+	// of a class drops out of healthy, every other idle, uncorrelated
+	// candidate is deep-probed in the same tick instead of waiting its turn
+	// (Engine.triggerExploreProbes, wired from move() via wantExplore and
+	// run in Tick before probes are issued). Each idle candidate is on its
+	// own entry node, so the per-node new-handshake budget
+	// (Config.MaxParallelTLS, Config.NewTLSInterval) lets them all start at
+	// once; a candidate already flagged as sharing a failure domain with the
+	// one that just dropped is left to the existing correlated-probe check
+	// instead, so its reason is not overwritten. This does not eliminate the
+	// chain (a connection can still land on a zombie before its explore probe
+	// resolves, and the confirm timeout is still paid once per zombie
+	// in-flight rather than per hop) but it runs the diagnoses of the idle
+	// candidate set in parallel rather than serially, which is what moved the
+	// measured p95 from ~7.4s to ~5.2s (max ~14.3s to ~12.8s, dominated at
+	// the tail by how long the simulated client happens to wait before
+	// trying a new connection, not by diagnosis speed).
 	//
 	// The bounds below are the measured p95/max (2000 seeds) with headroom,
 	// so a regression that makes the compounding meaningfully worse still
 	// fails the test.
-	const massRecoverP95, massRecoverMax = 10 * time.Second, 20 * time.Second
+	const massRecoverP95, massRecoverMax = 7 * time.Second, 16 * time.Second
 	if rp95 > massRecoverP95 {
 		t.Errorf("time to first recovery p95 %v > %v for a %d/%d block", rp95, massRecoverP95, massBlockVictims, massBlockN)
 	}

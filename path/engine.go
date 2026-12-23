@@ -34,18 +34,19 @@ func (s State) String() string {
 
 // Additional reason codes of the kernel (additive to contract C10).
 const (
-	ReasonAllFailed  ReasonCode = "all-failed"   // every candidate is failed; trying the least bad one
-	ReasonDialSlow   ReasonCode = "dial-slow"    // the hedged backup won the dial
-	ReasonPinExpired ReasonCode = "pin-expired"  // exit pin reached its TTL
-	ReasonExitDown   ReasonCode = "exit-down"    // pinned exit has no healthy path: exit changes now
-	ReasonKeepalive  ReasonCode = "keepalive"    // periodic probe of an active path
-	ReasonWarmCheck  ReasonCode = "warm-check"   // periodic deep probe of a warm standby
-	ReasonVerify     ReasonCode = "verify"       // first end-to-end check of a new path
-	ReasonRxGap      ReasonCode = "rx-gap"       // streaming connection went silent
-	ReasonProbeLost  ReasonCode = "probe-lost"   // no probe result within the timeout guard
-	ReasonRecovering ReasonCode = "recovering"   // probe of a failed path succeeded
-	ReasonStableWait ReasonCode = "stable-check" // deep probe at the end of the recovery window
-	ReasonCorrelated ReasonCode = "correlated"   // a path sharing failure domains with this one went down
+	ReasonAllFailed   ReasonCode = "all-failed"   // every candidate is failed; trying the least bad one
+	ReasonDialSlow    ReasonCode = "dial-slow"    // the hedged backup won the dial
+	ReasonPinExpired  ReasonCode = "pin-expired"  // exit pin reached its TTL
+	ReasonExitDown    ReasonCode = "exit-down"    // pinned exit has no healthy path: exit changes now
+	ReasonKeepalive   ReasonCode = "keepalive"    // periodic probe of an active path
+	ReasonWarmCheck   ReasonCode = "warm-check"   // periodic deep probe of a warm standby
+	ReasonVerify      ReasonCode = "verify"       // first end-to-end check of a new path
+	ReasonRxGap       ReasonCode = "rx-gap"       // streaming connection went silent
+	ReasonProbeLost   ReasonCode = "probe-lost"   // no probe result within the timeout guard
+	ReasonRecovering  ReasonCode = "recovering"   // probe of a failed path succeeded
+	ReasonStableWait  ReasonCode = "stable-check" // deep probe at the end of the recovery window
+	ReasonCorrelated  ReasonCode = "correlated"   // a path sharing failure domains with this one went down
+	ReasonMassReprobe ReasonCode = "mass-reprobe" // concurrent explore probe after the active path of a class failed
 )
 
 // Candidate is a path offered to the kernel with its prior cost: the
@@ -258,6 +259,16 @@ type Engine struct {
 	stats      Stats
 	probeSeq   ProbeID
 	countBuf   map[PathID]int // scratch of Tick (connCounts)
+
+	// lastExploreProbe rate-limits triggerExploreProbes (meshvpn#33): at most
+	// one concurrent explore pass per ProbeInterval, so a run of failures
+	// does not re-trigger it on every single one. wantExplore defers the
+	// pass to the start of the next Tick, after timers() has assigned every
+	// path's own, more specific probe want (e.g. a correlated sibling check):
+	// explore only fills in the idle paths nothing else already asked to
+	// probe, instead of racing it and overwriting a specific reason.
+	lastExploreProbe time.Time
+	wantExplore      bool
 
 	traceBuf     []TraceRecord // undrained decision trace ring buffer (trace.go)
 	traceHead    int

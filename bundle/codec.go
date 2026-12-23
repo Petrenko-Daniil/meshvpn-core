@@ -466,7 +466,7 @@ func checkStatic(rec any) error {
 		switch b.Audience.Kind {
 		case AudienceDevice:
 			if b.LegacyView != nil || b.SealedView == nil || b.DeviceCreds == nil || b.Snapshots != nil ||
-				b.NodeKeys != nil || b.NodeSlots != nil || b.NodeExtCreds != nil {
+				b.NodeKeys != nil || b.NodeSlots != nil || b.NodeExtCreds != nil || b.AuthorityList != nil {
 				return fail(CodeBadFields)
 			}
 			if len(b.SealedView) < crypto.BoxOverhead {

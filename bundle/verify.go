@@ -208,6 +208,17 @@ func Verify(raw []byte, r Recipient, local *Local, now uint64) (*Verified, error
 	return out, nil
 }
 
+// AuthorityList returns the bytes of the signed AuthorityList op the bundle
+// carries: ClientView field 11 for a device, field 18 for a node, nil when the
+// field is absent (keep the stored list). Verification does not look inside;
+// check it with oplog.AcceptAuthorityList against the bundle's chain.
+func (v *Verified) AuthorityList() []byte {
+	if v.View != nil {
+		return v.View.AuthorityList
+	}
+	return v.Bundle.AuthorityList
+}
+
 func verifySig(pub, msg, sig []byte) bool {
 	pk, err := crypto.PublicKeyFromBytes(pub)
 	if err != nil {

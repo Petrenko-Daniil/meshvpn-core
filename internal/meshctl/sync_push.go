@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/oplog"
@@ -67,7 +68,7 @@ func (c *AuthorityClient) PushToAuthorities(
 	for _, ep := range endpoints {
 		res := c.pushToOneAuthority(ctx, w, ep, netID, localHead, localOpsDig, localOps)
 		if res.Error != "" {
-			failed = append(failed, fmt.Sprintf("%s: %s", ep.URL, res.Error))
+			failed = append(failed, fmt.Sprintf("%s: %s", authurl.Redact(ep.URL), res.Error))
 		}
 		results = append(results, res)
 	}
@@ -86,11 +87,11 @@ func (c *AuthorityClient) pushToOneAuthority(
 	localOpsDig crypto.Hash,
 	localOps []localOpItem,
 ) AuthorityPushResult {
-	res := AuthorityPushResult{URL: ep.URL}
+	res := AuthorityPushResult{URL: authurl.Redact(ep.URL)}
 
 	h, err := c.Health(ctx, ep)
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = redactURLError(err).Error()
 		return res
 	}
 

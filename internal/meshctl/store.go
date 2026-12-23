@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/env"
@@ -30,6 +31,13 @@ type AuthorityEndpoint struct {
 	URL     string `json:"url"`
 	SignKey string `json:"sign_key,omitempty"` // 64-hex Ed25519 Node.sign_key pin
 	NodeID  string `json:"node_id,omitempty"`  // 64-hex node_id pin
+	WebPKI  bool   `json:"webpki,omitempty"`
+}
+
+// Redacted returns a copy of ep with its URL path redacted.
+func (ep AuthorityEndpoint) Redacted() AuthorityEndpoint {
+	ep.URL = authurl.Redact(ep.URL)
+	return ep
 }
 
 // AuthorState tracks the local signing sequence for an author key.

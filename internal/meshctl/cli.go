@@ -583,12 +583,15 @@ func (a *App) cmdKeyList(g *globalOpts, args []string) error {
 func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl key add", flag.ContinueOnError)
 	g.register(fs)
-	roleStr := fs.String("role", "admin", "key role: admin or service")
+	roleStr := fs.String("role", "admin", "key role: admin, service, or root")
 	label := fs.String("label", "", "human label for the key")
 	weight := fs.Uint("weight", 10, "key weight")
 	scopesStr := fs.String("scopes", strings.Join(DefaultAdminScopes, ","), "comma-separated scopes")
 	pubHex := fs.String("public-key", "", "existing 64-hex Ed25519 public key (omit to generate local key)")
 	authIssuer := fs.Bool("authority-issuer", false, "shortcut for authority issuer key (role=service, weight=0, scopes=awg:lease,bundle:issue)")
+	rootShortcut := fs.Bool("root", false, "shortcut for a new root key (role=root, weight=100, scopes=bundle:issue,chain:*); "+
+		"rotate the root key by adding one of these and then running 'meshctl key revoke' on the old root once the new one is distributed "+
+		"(CONTROL_PLANE.md §3: public keys rotate via AddKey + RemoveKey, never UpdateKey)")
 	setActive := fs.Bool("set-active", false, "set newly generated admin key as active_admin")
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
 		return err
@@ -599,22 +602,32 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	if *pubHex != "" && *setActive {
 		return &exitCodeError{code: 2, msg: "key add: --set-active cannot be used with --public-key (no local private key file)"}
 	}
+	if *authIssuer && *rootShortcut {
+		return &exitCodeError{code: 2, msg: "key add: --authority-issuer and --root are mutually exclusive"}
+	}
 
 	var role uint8
 	var scopes []string
 	wVal := uint16(*weight)
-	if *authIssuer {
+	switch {
+	case *authIssuer:
 		role = chain.RoleService
 		wVal = 0
 		scopes = slices.Clone(AuthorityIssuerScopes)
-	} else {
+	case *rootShortcut:
+		role = chain.RoleRoot
+		wVal = 100
+		scopes = slices.Clone(DefaultRootScopes)
+	default:
 		switch strings.ToLower(*roleStr) {
 		case "admin":
 			role = chain.RoleAdmin
 		case "service":
 			role = chain.RoleService
+		case "root":
+			role = chain.RoleRoot
 		default:
-			return fmt.Errorf("unsupported role %q (expected admin or service)", *roleStr)
+			return fmt.Errorf("unsupported role %q (expected admin, service, or root)", *roleStr)
 		}
 		if *scopesStr != "" {
 			for _, s := range strings.Split(*scopesStr, ",") {

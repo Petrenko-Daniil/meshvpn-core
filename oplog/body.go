@@ -32,15 +32,19 @@ const (
 	UserStatus      uint64 = 2
 	UserCredGen     uint64 = 3
 	UserCredGrace   uint64 = 4
+	UserCreatorKey  uint64 = 7
+	UserIDNonce     uint64 = 8
 
-	DeviceUser      uint64 = 1
-	DeviceBoxKey    uint64 = 2
-	DeviceKind      uint64 = 3
-	DeviceLabel     uint64 = 4
-	DeviceSlot      uint64 = 5
-	DeviceSlotGen   uint64 = 6
-	DeviceManual    uint64 = 7
-	DeviceSlotGrace uint64 = 8
+	DeviceUser       uint64 = 1
+	DeviceBoxKey     uint64 = 2
+	DeviceKind       uint64 = 3
+	DeviceLabel      uint64 = 4
+	DeviceSlot       uint64 = 5
+	DeviceSlotGen    uint64 = 6
+	DeviceManual     uint64 = 7
+	DeviceSlotGrace  uint64 = 8
+	DeviceCreatorKey uint64 = 9
+	DeviceIDNonce    uint64 = 10
 
 	AwgLeaseNode    uint64 = 1
 	AwgLeaseUID     uint64 = 2
@@ -297,12 +301,14 @@ func bodyOK(op *Op) bool {
 				return false
 			}
 		}
+		return resourceBodyOK(b.Entity.ID, b.Entity.Type, vals)
 	case EntityDevice:
 		if _, hasGrace := vals[DeviceSlotGrace]; hasGrace {
 			if _, hasGen := vals[DeviceSlotGen]; !hasGen {
 				return false
 			}
 		}
+		return resourceBodyOK(b.Entity.ID, b.Entity.Type, vals)
 	case EntityAwgLease:
 		return leaseIDOK(b.Entity.ID, vals)
 	case EntityResource, EntitySeatLease, EntityGroup, EntityResourcePolicy, EntityQuotaPool:

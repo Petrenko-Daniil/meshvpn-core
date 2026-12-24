@@ -123,7 +123,7 @@ func AcceptAuthorityList(c *chain.Chain, raw, stored []byte, now hlc.Timestamp) 
 		return nil, "", fail("not_authority_list")
 	}
 	e := NewEvaluator(c, NewSet(), now)
-	if _, _, code := e.checkSigner(op, h); code != StatusOK {
+	if _, _, _, code := e.checkSigner(op, h); code != StatusOK {
 		return nil, "", fail(code)
 	}
 	if code := e.checkTimeBody(op); code != StatusOK {

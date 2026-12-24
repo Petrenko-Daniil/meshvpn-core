@@ -130,7 +130,14 @@ const (
 	LabelResourceID = "resource-id"
 	LabelPolicyID   = "policy-id"
 	LabelPoolID     = "pool-id"
+	LabelUserID     = "user-id"
+	LabelDeviceID   = "device-id"
 )
+
+// createScope is the narrower scope of ADR-0041's addendum: it authorizes
+// only (User, Put) and (Device, Put), and only self-created (README §5.2,
+// §6 steps 3, 8c).
+const createScope = "users:create"
 
 // ownSuffix qualifies a res:* scope to entities the author owns (README §5.3).
 const ownSuffix = "@own"
@@ -404,12 +411,19 @@ func init() {
 	}
 	fieldChecks[EntityUser][UserGroups] = bytesList(16, 16)
 	fieldChecks[EntityUser][UserTags] = tagList
+	fieldChecks[EntityUser][UserCreatorKey] = key32
+	fieldChecks[EntityUser][UserIDNonce] = bytesLen(16, 16)
+	fieldChecks[EntityDevice][DeviceCreatorKey] = key32
+	fieldChecks[EntityDevice][DeviceIDNonce] = bytesLen(16, 16)
 	fieldChecks[EntityNode][NodeGroups] = bytesList(16, 16)
 	fieldChecks[EntityNode][NodeExitTrust] = uintIn(0, 100)
 }
 
 // creatorFields gives, per creator-derived entity type, the creator_key and
-// id_nonce field ids and the derivation label (README §5.2).
+// id_nonce field ids and the derivation label (README §5.2). User and Device
+// ids are only derived this way for ops carrying these fields (ADR-0041
+// addendum, the "users:create" scope); `meshctl` keeps issuing plain random
+// ids for people, as before.
 var creatorFields = map[uint8]struct {
 	key, nonce uint64
 	label      string
@@ -417,6 +431,8 @@ var creatorFields = map[uint8]struct {
 	EntityResource:       {ResourceCreatorKey, ResourceIDNonce, LabelResourceID},
 	EntityResourcePolicy: {PolicyCreatorKey, PolicyIDNonce, LabelPolicyID},
 	EntityQuotaPool:      {PoolCreatorKey, PoolIDNonce, LabelPoolID},
+	EntityUser:           {UserCreatorKey, UserIDNonce, LabelUserID},
+	EntityDevice:         {DeviceCreatorKey, DeviceIDNonce, LabelDeviceID},
 }
 
 // idLen16 are the entity types whose ids are 16 bytes (README §6 step 7b).
@@ -597,14 +613,17 @@ func allocatorOK(op *Op, deps []*Op, node []byte) bool {
 }
 
 // contentAuth runs §6 step 8 and returns "" or the failing code.
-func (e *Evaluator) contentAuth(op *Op, kd chain.KeyDef, ownOnly bool) string {
+func (e *Evaluator) contentAuth(op *Op, kd chain.KeyDef, ownOnly, createOnly bool) string {
 	etype := op.Body.Entity.Type
-	if !ownOnly && etype != EntitySeatLease {
+	if !ownOnly && !createOnly && etype != EntitySeatLease {
 		return ""
 	}
 	deps := e.depOps(op)
 	if ownOnly && !e.ownerOK(op, deps) {
 		return "not_owner"
+	}
+	if createOnly && !e.createOK(op, deps) {
+		return "not_creator"
 	}
 	if etype == EntitySeatLease {
 		if node, ok := AuthorityNode(kd); ok && !allocatorOK(op, deps, node) {
@@ -624,4 +643,44 @@ func hasScope(kd *chain.KeyDef, scope string) (ok, ownOnly bool) {
 		return true, true
 	}
 	return false, false
+}
+
+// createScopeActions are the (Entity.Type, Action) pairs that the narrower
+// "users:create" scope may authorize instead of "users:write" (README §5.2,
+// §6 step 3, ADR-0041 addendum): Put of a User or a Device, nothing else.
+var createScopeActions = map[[2]uint8]bool{
+	{EntityUser, ActionPut}:   true,
+	{EntityDevice, ActionPut}: true,
+}
+
+// createOK runs §6 step 8c for an author holding only the "users:create"
+// scope: the op must carry creator_key = Author.Key (so Entity.ID matches
+// the derivation of §5.2, already checked at step 7e by resourceBodyOK), and
+// a Device additionally needs its named User's own creation Put (by the same
+// author) among Deps.
+func (e *Evaluator) createOK(op *Op, deps []*Op) bool {
+	cf, ok := creatorFields[op.Body.Entity.Type]
+	if !ok {
+		return false
+	}
+	v, ok := decodeField(op, cf.key)
+	if !ok {
+		return false
+	}
+	key, ok := v.([]byte)
+	if !ok || !bytes.Equal(key, op.Author.Key) {
+		return false
+	}
+	if op.Body.Entity.Type != EntityDevice {
+		return true
+	}
+	v, ok = decodeField(op, DeviceUser)
+	if !ok {
+		return false
+	}
+	userID, ok := v.([]byte)
+	if !ok {
+		return false
+	}
+	return depsPutWith(deps, EntityUser, userID, creatorFields[EntityUser].key, op.Author.Key)
 }

@@ -174,7 +174,7 @@ func (e *Evaluator) Status(op *Op) string {
 }
 
 func (e *Evaluator) check(op *Op, h Hash, stack map[Hash]bool) string {
-	kd, ownOnly, code := e.checkSigner(op, h)
+	kd, ownOnly, createOnly, code := e.checkSigner(op, h)
 	if code != StatusOK {
 		return code
 	}
@@ -195,51 +195,57 @@ func (e *Evaluator) check(op *Op, h Hash, stack map[Hash]bool) string {
 	if code := e.checkTimeBody(op); code != StatusOK {
 		return code
 	}
-	if code := e.contentAuth(op, kd, ownOnly); code != "" {
+	if code := e.contentAuth(op, kd, ownOnly, createOnly); code != "" {
 		return code
 	}
 	return StatusOK
 }
 
 // checkSigner runs steps 1 to 3 of README §6: what depends only on the op and
-// the chain. ownOnly is true when the signer holds only the @own scope.
-func (e *Evaluator) checkSigner(op *Op, h Hash) (kd chain.KeyDef, ownOnly bool, code string) {
+// the chain. ownOnly is true when the signer holds only the @own scope;
+// createOnly is true when the signer holds only "users:create" for a
+// (User, Put) or (Device, Put) op (ADR-0041 addendum).
+func (e *Evaluator) checkSigner(op *Op, h Hash) (kd chain.KeyDef, ownOnly, createOnly bool, code string) {
 	netID, _ := e.chain.NetworkID()
 	if !bytes.Equal(op.Network, netID[:]) {
-		return kd, false, "wrong_network"
+		return kd, false, false, "wrong_network"
 	}
 	if op.Delegation != nil {
-		return kd, false, "unsupported_delegation"
+		return kd, false, false, "unsupported_delegation"
 	}
 	th := chain.Hash(op.TrustHead)
 	kid := chain.KeyID(op.Author.Key)
 	status := e.chain.SignerStatus(th, kid)
 	if status == chain.StatusUnknownTrustHead {
-		return kd, false, "unknown_trust_head"
+		return kd, false, false, "unknown_trust_head"
 	}
 	st, _ := e.chain.State(th)
 	kd, ok := st.Key(kid)
 	if !ok {
-		return kd, false, "not_authorized"
+		return kd, false, false, "not_authorized"
 	}
 	if !e.signed(op, h, kid, kd) {
-		return kd, false, "bad_signature"
+		return kd, false, false, "bad_signature"
 	}
 	if status == chain.StatusRevokedFull {
-		return kd, false, "author_revoked"
+		return kd, false, false, "author_revoked"
 	}
 	if kd.NotAfter != 0 && op.Time > kd.NotAfter {
-		return kd, false, "key_expired"
+		return kd, false, false, "key_expired"
 	}
-	scope, ok := scopes[[2]uint8{op.Body.Entity.Type, op.Body.Action}]
+	action := [2]uint8{op.Body.Entity.Type, op.Body.Action}
+	scope, ok := scopes[action]
 	if !ok {
-		return kd, false, "unsupported_body"
+		return kd, false, false, "unsupported_body"
 	}
 	scoped, ownOnly := hasScope(&kd, scope)
 	if !scoped {
-		return kd, false, "no_scope"
+		if createScopeActions[action] && kd.HasScope(createScope) {
+			return kd, false, true, StatusOK
+		}
+		return kd, false, false, "no_scope"
 	}
-	return kd, ownOnly, StatusOK
+	return kd, ownOnly, false, StatusOK
 }
 
 // checkTimeBody runs steps 6 and 7 of README §6.

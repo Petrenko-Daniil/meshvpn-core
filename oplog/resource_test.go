@@ -20,10 +20,11 @@ type resFixture struct {
 	own        crypto.PrivateKey // res:*@own only
 	issuer     crypto.PrivateKey // authority issuer key, res:lease
 	issuerNode []byte
+	webkey     crypto.PrivateKey // users:create only (ADR-0041 addendum)
 }
 
 func newResFixture(t testing.TB) *resFixture {
-	root, owner, own, issuer := testKey(t, 1), testKey(t, 2), testKey(t, 4), testKey(t, 5)
+	root, owner, own, issuer, webkey := testKey(t, 1), testKey(t, 2), testKey(t, 4), testKey(t, 5), testKey(t, 6)
 	node := bytes.Repeat([]byte{0xab}, 32)
 	c := chain.New()
 	prev := chain.Hash{}
@@ -49,7 +50,9 @@ func newResFixture(t testing.TB) *resFixture {
 	kd := keyDef(issuer, chain.RoleService, 0, "awg:lease", "res:lease")
 	kd.Label = "authority " + hex.EncodeToString(node)
 	add(&chain.AUM{Version: 1, Kind: chain.KindAddKey, Created: 4, Key: kd})
-	return &resFixture{chain: c, head: prev, owner: owner, own: own, issuer: issuer, issuerNode: node}
+	add(&chain.AUM{Version: 1, Kind: chain.KindAddKey, Created: 5,
+		Key: keyDef(webkey, chain.RoleService, 0, "users:create")})
+	return &resFixture{chain: c, head: prev, owner: owner, own: own, issuer: issuer, issuerNode: node, webkey: webkey}
 }
 
 func keyIDOf(k crypto.PrivateKey) []byte {
@@ -204,6 +207,52 @@ func TestOwnScopes(t *testing.T) {
 	wantStatus(t, st, tomb, "not_owner") // no identity: the lease op is not in Deps
 	wantStatus(t, st, policy, StatusOK)
 	wantStatus(t, st, policyTags, "not_owner")
+}
+
+// TestCreateScope exercises the "users:create" scope of ADR-0041's addendum
+// (README §5.2, §6 steps 3, 8c): a key holding only "users:create" may
+// create a new User and enroll its first Device, nothing else.
+func TestCreateScope(t *testing.T) {
+	f := newResFixture(t)
+	webKey, nonce := keyIDOf(f.webkey), rid(7)
+	uid := CreatorID(LabelUserID, webKey, nonce)
+	createUser := f.op(t, f.webkey, EntityUser, uid, ActionPut,
+		map[uint64]any{UserDisplayName: "New User", UserCreatorKey: webKey, UserIDNonce: nonce}, 1)
+
+	dnonce := rid(8)
+	did := CreatorID(LabelDeviceID, webKey, dnonce)
+	createDevice := f.op(t, f.webkey, EntityDevice, did, ActionPut,
+		map[uint64]any{DeviceUser: uid, DeviceKind: uint64(1), DeviceCreatorKey: webKey, DeviceIDNonce: dnonce},
+		1, createUser.h)
+	deviceNoDep := f.op(t, f.webkey, EntityDevice,
+		CreatorID(LabelDeviceID, webKey, rid(9)), ActionPut,
+		map[uint64]any{DeviceUser: uid, DeviceKind: uint64(1), DeviceCreatorKey: webKey, DeviceIDNonce: rid(9)}, 1)
+
+	missingFields := f.op(t, f.webkey, EntityUser, rid(10), ActionPut,
+		map[uint64]any{UserDisplayName: "No Nonce"}, 1)
+
+	// An existing User created by the admin key: webkey cannot edit it.
+	existing := f.op(t, f.owner, EntityUser, rid(11), ActionPut, map[uint64]any{UserDisplayName: "Alice"}, 1)
+	editOther := f.op(t, f.webkey, EntityUser, rid(11), ActionPut, map[uint64]any{UserDisplayName: "Renamed"}, 2)
+
+	selfEdit := f.op(t, f.webkey, EntityUser, uid, ActionPut,
+		map[uint64]any{UserDisplayName: "Renamed Self", UserCreatorKey: webKey, UserIDNonce: nonce}, 2, createUser.h)
+	tombOwn := f.op(t, f.webkey, EntityUser, uid, ActionTombstone, nil, 2)
+	revokeDevice := f.op(t, f.webkey, EntityDevice, did, ActionRevoke, nil, 2)
+	groupPut := f.op(t, f.webkey, EntityGroup, rid(12), ActionPut, map[uint64]any{GroupName: "vip"}, 1)
+
+	_, st := f.eval(t, 100, createUser, createDevice, deviceNoDep, missingFields, existing, editOther, selfEdit,
+		tombOwn, revokeDevice, groupPut)
+	wantStatus(t, st, createUser, StatusOK)
+	wantStatus(t, st, createDevice, StatusOK)
+	wantStatus(t, st, deviceNoDep, "not_creator")
+	wantStatus(t, st, missingFields, "not_creator")
+	wantStatus(t, st, existing, StatusOK)
+	wantStatus(t, st, editOther, "not_creator")
+	wantStatus(t, st, selfEdit, StatusOK)
+	wantStatus(t, st, tombOwn, "no_scope")
+	wantStatus(t, st, revokeDevice, "no_scope")
+	wantStatus(t, st, groupPut, "no_scope")
 }
 
 func TestSingleAllocator(t *testing.T) {

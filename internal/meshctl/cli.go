@@ -1384,12 +1384,27 @@ func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) erro
 }
 
 func (a *App) cmdNode(ctx context.Context, g *globalOpts, args []string) error {
-	if len(args) == 0 || args[0] != "add" {
-		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl node add --sign-key <hex> --box-key <hex> [flags]")
-			return nil
-		}
-		return &exitCodeError{code: 2, msg: "usage: meshctl node add [flags]"}
+	if len(args) == 0 {
+		return &exitCodeError{code: 2, msg: "usage: meshctl node <add|revoke> [flags]"}
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "add":
+		return a.cmdNodeAdd(ctx, g, rest)
+	case "revoke":
+		return a.cmdNodeRevoke(ctx, g, rest)
+	case "-h", "--help", "help":
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl node <add|revoke> [flags]")
+		return nil
+	default:
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown node subcommand %q", sub)}
+	}
+}
+
+func (a *App) cmdNodeAdd(ctx context.Context, g *globalOpts, args []string) error {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl node add --sign-key <hex> --box-key <hex> [flags]")
+		return nil
 	}
 	fs := flag.NewFlagSet("meshctl node add", flag.ContinueOnError)
 	g.register(fs)
@@ -1412,7 +1427,7 @@ func (a *App) cmdNode(ctx context.Context, g *globalOpts, args []string) error {
 	fs.Var(&awgObfsFlag, "awg-obfs", "AmneziaWG obfs key=value (repeatable); omitted: random valid set is generated")
 	awgNoObfs := fs.Bool("awg-no-obfs", false, "AmneziaWG node without obfuscation (plain WireGuard framing); no random set is generated")
 	fs.Var(&depsFlag, "dep", "causal dependency op_hash hex (repeatable)")
-	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
 		return err
 	}
 
@@ -1524,6 +1539,61 @@ func (a *App) cmdNode(ctx context.Context, g *globalOpts, args []string) error {
 		_, _ = fmt.Fprintf(a.Stdout, "  node_id: %s\n", hex.EncodeToString(nodeID))
 	}
 	return nil
+}
+
+// cmdNodeRevoke retires a node: operators cut a censored/blocked node loose so
+// that clients already routing through it fail over to a remaining node
+// (docs/CONTROL_PLANE.md §7 Revoke(node)). Mirrors cmdDeviceRevoke's
+// idempotency and existence checks.
+func (a *App) cmdNodeRevoke(ctx context.Context, g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl node revoke", flag.ContinueOnError)
+	g.register(fs)
+	idHex := fs.String("id", "", "node_id hex to revoke")
+	var depsFlag stringSliceFlag
+	fs.Var(&depsFlag, "dep", "causal dependency op_hash hex (repeatable)")
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+	targetNodeHex, err := singleIDFlagOrArg("node revoke", "--id", *idHex, fs.Args())
+	if err != nil {
+		return err
+	}
+	nodeID, err := decodeHexRange(targetNodeHex, 1, 32)
+	if err != nil {
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("node revoke: id: %v", err)}
+	}
+	deps, err := parseDeps(depsFlag)
+	if err != nil {
+		return err
+	}
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	_, _, st, err := w.EvalState()
+	if err != nil {
+		return err
+	}
+	ek := oplog.EntityKey{Type: oplog.EntityNode, ID: string(nodeID)}
+	if st.Revoked[ek] {
+		return fmt.Errorf("node %x is already revoked", nodeID)
+	}
+	if _, ok := st.Entities[ek]; !ok {
+		return fmt.Errorf("node %x not found in local state", nodeID)
+	}
+	body, err := BuildNodeRevokeBody(nodeID)
+	if err != nil {
+		return err
+	}
+	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+		"entity":  "node",
+		"action":  "revoke",
+		"node_id": hex.EncodeToString(nodeID),
+	})
 }
 
 func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {

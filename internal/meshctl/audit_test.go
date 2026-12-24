@@ -15,6 +15,7 @@ import (
 
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/extsub"
+	"meshvpn.local/core/oplog"
 )
 
 func TestSecretFilesRefuseOverwriteAndMode0600(t *testing.T) {
@@ -388,7 +389,7 @@ func TestDangerousOpsWrongInput(t *testing.T) {
 	// Fresh workspace for device revoke tests.
 	devDir := filepath.Join(t.TempDir(), "dev-state")
 	nowMs += 1000
-	_, _, _, devIDHex, _ := setupExportTestNetwork(t, devDir, nowMs)
+	nodeIDHex, _, _, devIDHex, _ := setupExportTestNetwork(t, devDir, nowMs)
 	nowMs += 1000
 
 	wBefore, err := OpenWorkspace(devDir, func() int64 { return nowMs }, rand.Reader)
@@ -439,6 +440,63 @@ func TestDangerousOpsWrongInput(t *testing.T) {
 	}
 	if wAfterSecond.Store.OpCount() != opsAfterFirst {
 		t.Fatalf("duplicate device revoke added an op: before=%d after=%d", opsAfterFirst, wAfterSecond.Store.OpCount())
+	}
+
+	// node revoke: same wrong-input, idempotency and materialized-state checks as device revoke.
+	if _, _, err := runCLI(t, nowMs, nil, "--state-dir", devDir, "--offline", "node", "revoke"); err == nil {
+		t.Fatal("node revoke without --id should fail")
+	}
+	if _, _, err := runCLI(t, nowMs, nil, "--state-dir", devDir, "--offline", "node", "revoke", "--id", nodeIDHex, "extra"); err == nil {
+		t.Fatal("node revoke with extra arg should fail")
+	}
+	missingNode := make([]byte, 16)
+	if _, err := io.ReadFull(rand.Reader, missingNode); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCLI(t, nowMs, nil, "--state-dir", devDir, "--offline", "node", "revoke", "--id", hex.EncodeToString(missingNode)); err == nil {
+		t.Fatal("node revoke for unknown node should fail")
+	}
+
+	wAfterUnknownNode, err := OpenWorkspace(devDir, func() int64 { return nowMs }, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opsBeforeNode := wAfterUnknownNode.Store.OpCount()
+
+	nowMs += 1000
+	if _, errOut, err := runCLI(t, nowMs, nil, "--state-dir", devDir, "--offline", "node", "revoke", "--id", nodeIDHex); err != nil {
+		t.Fatalf("node revoke: %v\n%s", err, errOut)
+	}
+	wAfterFirstNode, err := OpenWorkspace(devDir, func() int64 { return nowMs }, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opsAfterFirstNode := wAfterFirstNode.Store.OpCount()
+	if opsAfterFirstNode != opsBeforeNode+1 {
+		t.Fatalf("node revoke did not add exactly one op: before=%d after=%d", opsBeforeNode, opsAfterFirstNode)
+	}
+
+	nowMs += 1000
+	if _, _, err := runCLI(t, nowMs, nil, "--state-dir", devDir, "--offline", "node", "revoke", "--id", nodeIDHex); err == nil {
+		t.Fatal("second node revoke should fail")
+	}
+	wAfterSecondNode, err := OpenWorkspace(devDir, func() int64 { return nowMs }, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wAfterSecondNode.Store.OpCount() != opsAfterFirstNode {
+		t.Fatalf("duplicate node revoke added an op: before=%d after=%d", opsAfterFirstNode, wAfterSecondNode.Store.OpCount())
+	}
+	_, _, matNode, err := wAfterSecondNode.EvalState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeIDBytes, err := hex.DecodeString(nodeIDHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matNode.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(nodeIDBytes)}] {
+		t.Fatalf("expected node to be revoked in materialized oplog state")
 	}
 
 	// authority secrets export extra arg must fail.

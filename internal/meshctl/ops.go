@@ -951,6 +951,17 @@ func BuildDeviceRevokeBody(deviceID []byte) (oplog.OpBody, error) {
 	}, nil
 }
 
+// BuildNodeRevokeBody constructs the OpBody for a Node Revoke.
+func BuildNodeRevokeBody(nodeID []byte) (oplog.OpBody, error) {
+	if len(nodeID) < 1 || len(nodeID) > 32 {
+		return oplog.OpBody{}, fmt.Errorf("node_id length %d must be 1..32 bytes", len(nodeID))
+	}
+	return oplog.OpBody{
+		Entity: oplog.EntityRef{Type: oplog.EntityNode, ID: bytes.Clone(nodeID)},
+		Action: oplog.ActionRevoke,
+	}, nil
+}
+
 // NextUserDeviceSlot returns the lowest unused slot index d for userID in st.
 func NextUserDeviceSlot(st *oplog.State, userID []byte) uint64 {
 	if st == nil {

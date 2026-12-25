@@ -275,7 +275,7 @@ func TestSecretRotationRejectsInvalidRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	other, _ := initKeysTestState(t)
-	wrongOwner, err := os.ReadFile(filepath.Join(other, "owner.key"))
+	wrongOwner, err := os.ReadFile(filepath.Join(other, "owner.key")) //nolint:gosec // test-owned path
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestSecretRotationExternalSources(t *testing.T) {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "authority.json")
 		run("authority", "secrets", "export", "--out", path)
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) //nolint:gosec // test-owned path
 		var d exportedAuthoritySecrets
 		if err != nil || json.Unmarshal(data, &d) != nil {
 			t.Fatal("failed to read authority secrets")

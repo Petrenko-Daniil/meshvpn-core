@@ -73,3 +73,14 @@ func TestResImportWaitsForLockWhenStateDirCreatedAfterLaunch(t *testing.T) {
 		t.Fatalf("res import bypassed lock for late-created stateDir: err=%v, want DeadlineExceeded", gotErr)
 	}
 }
+
+func TestStateLockRejectsFIFO(t *testing.T) {
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, stateLockName), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if unlock, err := lockStateDirContext(t.Context(), dir, true); err == nil {
+		unlock()
+		t.Fatal("accepted a FIFO as the workspace lock")
+	}
+}

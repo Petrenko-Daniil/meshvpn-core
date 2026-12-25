@@ -3,11 +3,17 @@
 package meshctl
 
 import (
+	"context"
 	"errors"
 	"os"
 	"runtime"
 	"syscall"
 )
+
+func openStateLock(_ context.Context, path string, _ bool) (*os.File, error) {
+	// Never create a symlink target or block on a FIFO before checking the type.
+	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600) //nolint:gosec // lock file inside the operator-chosen state dir, O_NOFOLLOW
+}
 
 func lockFlags(exclusive bool) int {
 	if exclusive {

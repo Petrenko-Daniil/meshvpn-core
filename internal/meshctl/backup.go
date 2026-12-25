@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -20,9 +21,15 @@ func BackupState(dir, output string, rnd io.Reader, passphrase []byte) error {
 	if len(passphrase) == 0 {
 		return fmt.Errorf("backup requires a non-empty passphrase")
 	}
+	// WalkDir does not follow a symlink at the root and would silently
+	// archive nothing. Resolve the workspace itself, never links inside it.
+	dir, err := filepath.EvalSymlinks(filepath.Clean(dir))
+	if err != nil {
+		return fmt.Errorf("resolve backup state directory: %w", err)
+	}
 	var payload bytes.Buffer
 	tw := tar.NewWriter(&payload)
-	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -33,7 +40,7 @@ func BackupState(dir, output string, rnd io.Reader, passphrase []byte) error {
 		if relErr != nil {
 			return relErr
 		}
-		if rel == stateLockName {
+		if rel == stateLockName || (runtime.GOOS == "windows" && strings.EqualFold(rel, stateLockName)) {
 			return nil // runtime lock file, not state
 		}
 		info, err := entry.Info()

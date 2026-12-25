@@ -68,7 +68,7 @@ func TestSecretRotationDrill(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertMode0600(t, path)
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(path) //nolint:gosec // test-owned path
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +101,7 @@ func TestSecretRotationDrill(t *testing.T) {
 
 	old := export("initial.json")
 	before := device()
-	rotated := uint64(now / 1000)
+	rotated := uint64(now / 1000) //nolint:gosec // current time is positive
 	out := run("--json", "authority", "secrets", "rotate", "--grace-sec", "60")
 	var r SecretRotation
 	if json.Unmarshal([]byte(out), &r) != nil || r != (SecretRotation{SecretGen: 1, GRotatedAt: rotated, GGrace: 60}) {

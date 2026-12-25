@@ -298,6 +298,10 @@ func (w *Workspace) EvalState() (*chain.Chain, *oplog.Set, *oplog.State, error) 
 // EvalAtNow evaluates the log at max(HLC.Last(), Now()), returning the
 // evaluator and its materialized state so callers can also query Evaluator.Seats().
 func (w *Workspace) EvalAtNow() (*chain.Chain, *oplog.Set, *oplog.Evaluator, *oplog.State, error) {
+	return w.evalAt(max(w.HLC.Last(), hlc.New(w.Now(), 0)))
+}
+
+func (w *Workspace) evalAt(nowHLC hlc.Timestamp) (*chain.Chain, *oplog.Set, *oplog.Evaluator, *oplog.State, error) {
 	ch, err := w.Chain()
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -308,10 +312,6 @@ func (w *Workspace) EvalAtNow() (*chain.Chain, *oplog.Set, *oplog.Evaluator, *op
 	}
 	if _, ok := ch.Head(); !ok {
 		return ch, set, nil, nil, errors.New("local chain has no Genesis")
-	}
-	nowHLC := w.HLC.Last()
-	if wall := hlc.New(w.Now(), 0); wall > nowHLC {
-		nowHLC = wall
 	}
 	ev := oplog.NewEvaluator(ch, set, nowHLC)
 	return ch, set, ev, ev.State(), nil

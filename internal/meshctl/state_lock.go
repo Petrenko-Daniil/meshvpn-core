@@ -15,6 +15,10 @@ const stateLockName = ".meshctl.lock"
 
 const stateLockRetryDelay = 20 * time.Millisecond
 
+// Limit retries when the directory or lock pathname disappears or changes
+// during acquisition. Waiting on a held lock is governed by ctx separately.
+const maxStateLockAttempts = 8
+
 // lockStateDirContext acquires an exclusive (when exclusive is true) or shared
 // advisory lock on an existing state directory, respecting ctx cancellation.
 // The returned unlock function is idempotent. Callers must not acquire the lock
@@ -39,7 +43,7 @@ func lockDirContext(ctx context.Context, dir string, exclusive, createDir bool) 
 	cleanDir := filepath.Clean(dir)
 	lockPath := filepath.Join(cleanDir, stateLockName)
 
-	for {
+	for range maxStateLockAttempts {
 		if err := ctx.Err(); err != nil {
 			return nil, false, fmt.Errorf("lock state directory %s: %w", dir, err)
 		}
@@ -59,15 +63,29 @@ func lockDirContext(ctx context.Context, dir string, exclusive, createDir bool) 
 			}
 		}
 
-		f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // G304: fixed name in the state directory
+		f, err := openStateLock(ctx, lockPath, createDir)
 		if err != nil {
-			if createDir && errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if !createDir && errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) {
+				if info, e := os.Lstat(cleanDir); e == nil && info.Mode()&os.ModeSymlink != 0 {
+					if _, e := os.Stat(cleanDir); errors.Is(e, os.ErrNotExist) {
+						return nil, false, fmt.Errorf("state directory %s is a dangling symlink: %w", dir, e)
+					}
+				}
+				if createDir {
+					continue // another init may have rolled back
+				}
 				return nil, false, fmt.Errorf("workspace not initialized at %s (run 'meshctl init' first): %w", dir, err)
 			}
-			return nil, false, fmt.Errorf("open state lock: %w", err)
+			return nil, false, fmt.Errorf("open state lock %s: %w", lockPath, err)
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, false, fmt.Errorf("stat state lock: %w", err)
+		}
+		if !fi.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, false, fmt.Errorf("state lock %s must be a regular file", lockPath)
 		}
 
 		if err := acquireLockFile(ctx, f, exclusive); err != nil {
@@ -75,31 +93,21 @@ func lockDirContext(ctx context.Context, dir string, exclusive, createDir bool) 
 			return nil, false, fmt.Errorf("lock state directory %s: %w", dir, err)
 		}
 
-		fi, fErr := f.Stat()
-		pi, pErr := os.Lstat(lockPath)
-		if pErr == nil && pi.Mode()&os.ModeSymlink != 0 {
-			_ = unlockFile(f)
-			_ = f.Close()
-			return nil, false, fmt.Errorf("state lock %s is a symlink", lockPath)
-		}
-		if fErr == nil && fi.IsDir() {
-			_ = unlockFile(f)
-			_ = f.Close()
-			return nil, false, fmt.Errorf("state lock %s is a directory", lockPath)
-		}
-		if fErr == nil && pErr == nil && os.SameFile(fi, pi) {
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					_ = unlockFile(f)
-					_ = f.Close()
-				})
-			}, createdDir, nil
+		info, err := os.Lstat(lockPath)
+		if err == nil && info.Mode().IsRegular() && os.SameFile(fi, info) {
+			return sync.OnceFunc(func() {
+				_ = unlockFile(f)
+				_ = f.Close()
+			}), createdDir, nil
 		}
 
 		_ = unlockFile(f)
 		_ = f.Close()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, false, fmt.Errorf("verify state lock: %w", err)
+		}
 	}
+	return nil, false, fmt.Errorf("cannot acquire state lock %s: directory or lock file repeatedly missing or replaced", lockPath)
 }
 
 func acquireLockFile(ctx context.Context, f *os.File, exclusive bool) error {

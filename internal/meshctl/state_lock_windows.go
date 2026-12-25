@@ -3,10 +3,12 @@
 package meshctl
 
 import (
+	"context"
 	"errors"
 	"os"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -20,9 +22,42 @@ const (
 	lockfileFailImmediately = 0x1
 	lockfileExclusiveLock   = 0x2
 
-	errLockViolation = syscall.Errno(33)
-	errIOPending     = syscall.Errno(997)
+	errSharingViolation = syscall.Errno(32)
+	errLockViolation    = syscall.Errno(33)
+	errIOPending        = syscall.Errno(997)
 )
+
+func openStateLock(ctx context.Context, path string, initDir bool) (*os.File, error) {
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	share := uint32(syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE)
+	if initDir {
+		// Rollback must be able to delete the lock while holding it. Keep
+		// waiters at CreateFile so their handles cannot delay the deletion.
+		share = syscall.FILE_SHARE_DELETE
+	}
+	disposition := uint32(syscall.OPEN_ALWAYS)
+	for {
+		h, err := syscall.CreateFile(name, syscall.GENERIC_READ|syscall.GENERIC_WRITE, share,
+			nil, disposition, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err == nil {
+			return os.NewFile(uintptr(h), path), nil
+		}
+		if !errors.Is(err, errSharingViolation) {
+			return nil, err
+		}
+		// If the initializer rolled back, do not recreate its lock between
+		// CloseHandle and RemoveDirectory. An init can retry from Mkdir.
+		disposition = syscall.OPEN_EXISTING
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(stateLockRetryDelay):
+		}
+	}
+}
 
 func lockFlags(exclusive bool) uintptr {
 	if exclusive {

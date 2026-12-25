@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,7 @@ func TestExternalGenerationsRequiresLiveSealedCiphertext(t *testing.T) {
 	st := &oplog.State{
 		Entities: map[oplog.EntityKey]map[uint64]cbor.RawMessage{
 			{Type: oplog.EntityResource, ID: "res-empty"}: {},
-			{Type: oplog.EntityResource, ID: "res-short"}: {
+			{Type: oplog.EntityResource, ID: "res-short-sealed"}: {
 				oplog.ResourceKind:         mustTestCBOR(t, ResourceKindExtSub),
 				oplog.ResourceSourceKind:   mustTestCBOR(t, ResourceSourceInline),
 				oplog.ResourceSourceSealed: mustTestCBOR(t, shortSealed),
@@ -57,6 +58,14 @@ func TestExternalGenerationsRequiresLiveSealedCiphertext(t *testing.T) {
 				oplog.ResourceKind:         mustTestCBOR(t, ResourceKindNodeTraffic),
 				oplog.ResourceSourceSealed: mustTestCBOR(t, sealed),
 				oplog.ResourceSecretGen:    mustTestCBOR(t, uint64(0)),
+			},
+			{Type: oplog.EntityResource, ID: "missing-src-kind"}: {
+				oplog.ResourceKind:         mustTestCBOR(t, ResourceKindExtSub),
+				oplog.ResourceSourceSealed: mustTestCBOR(t, sealed),
+			},
+			{Type: oplog.EntityResource, ID: "missing-res-kind"}: {
+				oplog.ResourceSourceKind:   mustTestCBOR(t, ResourceSourceInline),
+				oplog.ResourceSourceSealed: mustTestCBOR(t, sealed),
 			},
 			revResKey: {
 				oplog.ResourceKind:         mustTestCBOR(t, ResourceKindExtSub),
@@ -97,26 +106,31 @@ func TestExternalGenerationsRequiresLiveSealedCiphertext(t *testing.T) {
 		},
 		Revoked: map[oplog.EntityKey]bool{revResKey: true},
 	}
-	if previous, stale := externalGenerations(st, 1); previous || stale {
+	projection := &oplog.SeatProjection{Seats: []oplog.SeatView{
+		{LeaseID: []byte("seat-no-profile-active"), Compiled: true},
+		{LeaseID: []byte("seat-released-with-sealed")},
+		{LeaseID: []byte("seat-cooldown-with-sealed")},
+	}}
+	if previous, stale := externalGenerations(st, projection, 1); previous || stale {
 		t.Fatalf("unsealed/revoked/released records counted at gen 1: previous=%v stale=%v", previous, stale)
 	}
-	if previous, stale := externalGenerations(st, 2); previous || stale {
+	if previous, stale := externalGenerations(st, projection, 2); previous || stale {
 		t.Fatalf("unsealed/revoked/released records counted at gen 2: previous=%v stale=%v", previous, stale)
 	}
 
 	// A non-revoked ext_sub Resource with source_sealed and omitted secret_gen
 	// defaults to generation 0, matching server/extsub/authfetch.
 	stRes := &oplog.State{Entities: map[oplog.EntityKey]map[uint64]cbor.RawMessage{
-		{Type: oplog.EntityResource, ID: "res"}: {
+		{Type: oplog.EntityResource, ID: "sealed-source-id"}: {
 			oplog.ResourceKind:         mustTestCBOR(t, ResourceKindExtSub),
 			oplog.ResourceSourceKind:   mustTestCBOR(t, ResourceSourceInline),
 			oplog.ResourceSourceSealed: mustTestCBOR(t, sealed),
 		},
 	}}
-	if previous, stale := externalGenerations(stRes, 1); !previous || stale {
+	if previous, stale := externalGenerations(stRes, projection, 1); !previous || stale {
 		t.Fatalf("sealed resource without secret_gen at gen 1: previous=%v stale=%v, want previous only", previous, stale)
 	}
-	if previous, stale := externalGenerations(stRes, 2); previous || !stale {
+	if previous, stale := externalGenerations(stRes, projection, 2); previous || !stale {
 		t.Fatalf("sealed resource without secret_gen at gen 2: previous=%v stale=%v, want stale only", previous, stale)
 	}
 
@@ -129,10 +143,11 @@ func TestExternalGenerationsRequiresLiveSealedCiphertext(t *testing.T) {
 				oplog.SeatSecretGen:     mustTestCBOR(t, uint64(0)),
 			},
 		}}
-		if previous, stale := externalGenerations(stSeat, 1); !previous || stale {
+		live := &oplog.SeatProjection{Seats: []oplog.SeatView{{LeaseID: []byte("seat"), State: state, Compiled: true}}}
+		if previous, stale := externalGenerations(stSeat, live, 1); !previous || stale {
 			t.Fatalf("state=%d sealed seat at gen 1: previous=%v stale=%v, want previous only", state, previous, stale)
 		}
-		if previous, stale := externalGenerations(stSeat, 2); previous || !stale {
+		if previous, stale := externalGenerations(stSeat, live, 2); previous || !stale {
 			t.Fatalf("state=%d sealed seat at gen 2: previous=%v stale=%v, want stale only", state, previous, stale)
 		}
 	}
@@ -299,7 +314,18 @@ func TestStateLockPostCommandStateDirAndBackup(t *testing.T) {
 		t.Fatalf("post-command --state-dir rotate failed: %v", err)
 	}
 
+	// Windows may preserve another spelling for the same lock file.
+	if runtime.GOOS == "windows" {
+		if err := os.Rename(filepath.Join(dir, stateLockName), filepath.Join(dir, strings.ToUpper(stateLockName))); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// BackupState with a trailing slash must skip .meshctl.lock and succeed while shared lock is held.
+	unlock, err := lockStateDirContext(t.Context(), dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
 	backupPath := filepath.Join(t.TempDir(), "state.meshbackup")
 	pass := []byte("backup-passphrase")
 	if err := BackupState(dir+string(os.PathSeparator), backupPath, rand.Reader, pass); err != nil {
@@ -322,7 +348,7 @@ func TestStateLockPostCommandStateDirAndBackup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if hdr.Name == stateLockName {
+		if strings.EqualFold(hdr.Name, stateLockName) {
 			t.Fatalf("backup archive unexpectedly included %s", stateLockName)
 		}
 	}
@@ -736,7 +762,7 @@ func TestSubcommandLockingHonorsFlagSetSemantics(t *testing.T) {
 					Rand:   rand.Reader,
 				}
 				errs <- app.Execute(context.Background(), []string{
-					"--state-dir", dir, "--offline", "device", "add", "--user", u.UserID, "--manual", "--label", string(rune('a' + idx)),
+					"--state-dir", dir, "--offline", "device", "add", "--user", u.UserID, "--manual", "--label", string(rune('a' + idx)), //nolint:gosec // idx is a tiny loop index
 				})
 			}(i)
 		}
@@ -993,5 +1019,140 @@ func TestSecretRotationReleasedSeatAndRevokedResourceDoNotExportPrevExtsubSecret
 	doc2Released := export("gen2-released.json")
 	if doc2Released.PrevExtsubSecretHex != "" {
 		t.Fatalf("released gen-1 seat still exported PrevExtsubSecretHex: %s", doc2Released.PrevExtsubSecretHex)
+	}
+}
+
+func TestRotationOnlyExportsCompiledSeatProfiles(t *testing.T) {
+	for _, reason := range []string{"expiry", "revoked holder", "over capacity"} {
+		t.Run(reason, func(t *testing.T) {
+			dir := t.TempDir()
+			state := filepath.Join(dir, "state")
+			now := int64(1_700_000_000_000)
+			node, _, user, _, _ := setupExportTestNetwork(t, state, now)
+			now += 10_000
+			run := func(args ...string) string {
+				t.Helper()
+				_, stderr, err := runCLI(t, now, nil, append([]string{"--state-dir", state, "--offline"}, args...)...)
+				if err != nil {
+					t.Fatalf("%v: %v", args, err)
+				}
+				return stderr
+			}
+			check := func(want bool) {
+				t.Helper()
+				file := filepath.Join(t.TempDir(), "export.json")
+				run("authority", "secrets", "export", "--out", file)
+				raw, err := os.ReadFile(file) //nolint:gosec // test-owned path
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(raw, &fields); err != nil {
+					t.Fatal(err)
+				}
+				if _, got := fields["prev_extsub_secret_hex"]; got != want {
+					t.Errorf("previous external key present = %v, want %v", got, want)
+				}
+			}
+
+			// Only the profile uses generation zero. The source already uses one.
+			run("res", "import", "--label", "test", "--file", writeTempSubFile(t, sampleFakeSubContent()), "--secret-gen", "1")
+			seat := "0"
+			if reason == "over capacity" {
+				seat = "4" // unknown capacity defaults to four seats
+			}
+			now += 1000
+			run("res", "assign", "--res", "test", "--seat", seat, "--user", user, "--not-after", "1700000020")
+			run("authority", "secrets", "rotate")
+			now = 1_700_000_019_999
+			check(reason != "over capacity")
+			switch reason {
+			case "expiry":
+				now++
+			case "revoked holder":
+				run("node", "revoke", "--id", node)
+			}
+			check(false)
+			if strings.Contains(run("authority", "secrets", "rotate"), "predates") {
+				t.Error("inactive profile caused stale-generation warning")
+			}
+		})
+	}
+}
+
+func TestInitRollbackAllowsRestore(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "new")
+	passFile := filepath.Join(dir, "pass")
+	pass := []byte("rollback-test")
+	if err := os.WriteFile(passFile, pass, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	source, _ := initKeysTestState(t)
+	backup := filepath.Join(dir, "backup")
+	if err := BackupState(source, backup, rand.Reader, pass); err != nil {
+		t.Fatal(err)
+	}
+	r := &initFailRand{stateDir: target, lockedCh: make(chan struct{}), proceedCh: make(chan struct{})}
+	close(r.proceedCh)
+	app := &App{Rand: r, Stdout: io.Discard, Stderr: io.Discard}
+	// A trailing dot denotes the same directory but cannot itself be removed on Unix.
+	stateArg := target + string(os.PathSeparator) + "."
+	err := app.Execute(t.Context(), []string{"--offline", "init", "--state-dir", stateArg, "--passphrase-file", passFile})
+	if err == nil || !strings.Contains(err.Error(), "injected rng failure") {
+		t.Fatalf("expected injected failure, got %v", err)
+	}
+	if err := RestoreState(backup, target, pass, nil); err != nil {
+		t.Fatalf("restore after failed init: %v", err)
+	}
+}
+
+func TestInitDanglingStateDir(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "state")
+	if err := os.Symlink(filepath.Join(dir, "missing"), link); err != nil {
+		t.Skip(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	unlock, _, err := lockInitDirContext(ctx, link)
+	if err == nil {
+		unlock()
+		t.Fatal("locked dangling symlink")
+	}
+	if !strings.Contains(err.Error(), "symlink") || !strings.Contains(err.Error(), link) {
+		t.Fatalf("want error identifying dangling state symlink, got %v", err)
+	}
+}
+
+func TestStateLockNeverCreatesSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "missing")
+	if err := os.Symlink(target, filepath.Join(dir, stateLockName)); err != nil {
+		t.Skip(err)
+	}
+	if unlock, err := lockStateDirContext(t.Context(), dir, true); err == nil {
+		unlock()
+		t.Fatal("locked through a symlink")
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock created symlink target: %v", err)
+	}
+}
+
+func TestBackupThroughStateDirSymlink(t *testing.T) {
+	state, _ := initKeysTestState(t)
+	dir := t.TempDir()
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(state, link); err != nil {
+		t.Skip(err)
+	}
+	backup := filepath.Join(dir, "backup")
+	pass := []byte("backup-test")
+	if err := BackupState(link, backup, rand.Reader, pass); err != nil {
+		t.Fatal(err)
+	}
+	if err := RestoreState(backup, filepath.Join(dir, "restored"), pass, nil); err != nil {
+		t.Fatalf("restore from linked state directory: %v", err)
 	}
 }

@@ -348,6 +348,8 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		warnUnpinnedAuthority(a.Stderr, ep)
 	}
 
+	// Use the lock's canonical spelling for rollback as well (e.g. state/.).
+	dir = filepath.Clean(dir)
 	unlock, createdDir, err := lockInitDirContext(ctx, dir)
 	if err != nil {
 		return err
@@ -388,13 +390,18 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 			_ = os.Remove(filepath.Join(dir, "config.json"))
 		}
 		if createdDir {
-			if entries, err := os.ReadDir(dir); err == nil && (len(entries) == 0 || (len(entries) == 1 && entries[0].Name() == stateLockName)) {
-				lockErr := os.Remove(filepath.Join(dir, stateLockName))
-				dirErr := os.Remove(dir)
-				unlock()
-				if lockErr == nil && dirErr != nil && runtime.GOOS == "windows" {
-					_ = os.Remove(dir)
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 || entries[0].Name() != stateLockName {
+				return
+			}
+			// Unlink under lock. Unix waiters must see the directory gone
+			// before they wake up and check the inode. On Windows deletion
+			// completes only after closing the delete-sharing init handle.
+			if err := os.Remove(filepath.Join(dir, stateLockName)); err == nil {
+				if runtime.GOOS == "windows" {
+					unlock()
 				}
+				_ = os.Remove(dir)
 			}
 		}
 	}()

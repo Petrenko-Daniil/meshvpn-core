@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 
-	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/extsub"
@@ -100,7 +99,7 @@ func (a *App) cmdRotateSecrets(ctx context.Context, g *globalOpts, args []string
 		return err
 	}
 	pub := priv.Public()
-	ch, _, _, st, err := w.EvalAtNow()
+	ch, _, ev, st, err := w.evalAt(hlc.New(now, 0))
 	if err != nil {
 		return err
 	}
@@ -120,7 +119,7 @@ func (a *App) cmdRotateSecrets(ctx context.Context, g *globalOpts, args []string
 		return errors.New("owner, config and chain network IDs must match")
 	}
 
-	_, stale := externalGenerations(st, next.SecretGen)
+	_, stale := externalGenerations(st, ev.Seats(), next.SecretGen)
 	w.Config.Rotation = next
 	if err := w.SaveConfig(); err != nil {
 		return err
@@ -137,83 +136,41 @@ func (a *App) cmdRotateSecrets(ctx context.Context, g *globalOpts, args []string
 
 // Source and profile ciphertext may still need the old key after grace.
 // meshd can read only the current and previous generations.
-func externalGenerations(st *oplog.State, gen uint64) (previous, stale bool) {
-	if st == nil {
-		return false, false
-	}
-	for k, fields := range st.Entities {
-		if st.Revoked[k] {
-			continue
-		}
-		g, ok := sealedExtsubSecretGen(st, k.Type, fields)
-		if !ok {
-			continue
-		}
+func externalGenerations(st *oplog.State, projection *oplog.SeatProjection, gen uint64) (previous, stale bool) {
+	record := func(g uint64) {
 		if g < gen {
 			previous = previous || gen-g == 1
 			stale = stale || gen-g > 1
 		}
 	}
+
+	// Match server/extsub/authfetch.ResourcesFromState, including its
+	// generation-zero default for sources without an explicit generation.
+	for k, fields := range st.Entities {
+		if k.Type != oplog.EntityResource || st.Revoked[k] || len(k.ID) != extsub.ResourceIDSize ||
+			fieldUintOr(fields, oplog.ResourceKind, 0) != ResourceKindExtSub {
+			continue
+		}
+		kind := fieldUintOr(fields, oplog.ResourceSourceKind, 0)
+		if (kind == ResourceSourceHTTPURL || kind == ResourceSourceInline) &&
+			len(fieldBytesOr(fields, oplog.ResourceSourceSealed)) >= extsub.MinWireSize {
+			record(fieldUintOr(fields, oplog.ResourceSecretGen, 0))
+		}
+	}
+
+	// Like the authority, use the winning epoch compiled at the wall clock.
+	// This accounts for SeatNotAfter, holder revocation and capacity limits.
+	for _, seat := range projection.Seats {
+		if !seat.Compiled {
+			continue
+		}
+		key := oplog.EntityKey{Type: oplog.EntitySeatLease, ID: string(seat.LeaseID)}
+		fields := st.Entities[key]
+		if !st.Revoked[key] && len(fieldBytesOr(fields, oplog.SeatProfileSealed)) >= extsub.MinWireSize {
+			record(fieldUintOr(fields, oplog.SeatSecretGen, 0))
+		}
+	}
 	return previous, stale
-}
-
-func sealedExtsubSecretGen(st *oplog.State, typ uint8, fields map[uint64]cbor.RawMessage) (uint64, bool) {
-	switch typ {
-	case oplog.EntityResource:
-		if kind, hasKind, err := fieldUintOptional(fields, oplog.ResourceKind); err != nil || (hasKind && kind != ResourceKindExtSub) {
-			return 0, false
-		}
-		if srcKind, hasSrcKind, err := fieldUintOptional(fields, oplog.ResourceSourceKind); err != nil ||
-			(hasSrcKind && srcKind != ResourceSourceHTTPURL && srcKind != ResourceSourceInline) {
-			return 0, false
-		}
-		if len(fieldBytesOr(fields, oplog.ResourceSourceSealed)) < extsub.MinWireSize {
-			return 0, false
-		}
-		g, _, err := fieldUintOptional(fields, oplog.ResourceSecretGen)
-		if err != nil {
-			return 0, false
-		}
-		return g, true
-	case oplog.EntitySeatLease:
-		state, hasState, err := fieldUintOptional(fields, oplog.SeatState)
-		if err != nil || !hasState || (state != uint64(oplog.SeatActive) && state != uint64(oplog.SeatDraining)) {
-			return 0, false
-		}
-		if len(fieldBytesOr(fields, oplog.SeatProfileSealed)) < extsub.MinWireSize {
-			return 0, false
-		}
-		if resID := fieldBytesOr(fields, oplog.SeatResource); len(resID) > 0 {
-			resKey := oplog.EntityKey{Type: oplog.EntityResource, ID: string(resID)}
-			if st.Revoked[resKey] {
-				return 0, false
-			}
-			if rf, ok := st.Entities[resKey]; ok {
-				if kind, hasKind, kErr := fieldUintOptional(rf, oplog.ResourceKind); kErr != nil || (hasKind && kind != ResourceKindExtSub) {
-					return 0, false
-				}
-			}
-		}
-		g, _, err := fieldUintOptional(fields, oplog.SeatSecretGen)
-		if err != nil {
-			return 0, false
-		}
-		return g, true
-	default:
-		return 0, false
-	}
-}
-
-func fieldUintOptional(fields map[uint64]cbor.RawMessage, id uint64) (uint64, bool, error) {
-	raw, ok := fields[id]
-	if !ok {
-		return 0, false, nil
-	}
-	var v uint64
-	if err := unmarshalCBOR(raw, &v); err != nil {
-		return 0, true, err
-	}
-	return v, true, nil
 }
 
 func (d *exportedAuthoritySecrets) addRotation(w *Workspace, master, networkID []byte) error {
@@ -223,7 +180,11 @@ func (d *exportedAuthoritySecrets) addRotation(w *Workspace, master, networkID [
 	}
 	d.GRotatedAt, d.GGrace = r.GRotatedAt, r.GGrace
 	prev := r.SecretGen - 1
-	if r.inGrace(w.Now() / 1000) {
+	now := w.Now()
+	if now < 0 || now > hlc.MaxPhysical {
+		return errors.New("invalid clock for secret export")
+	}
+	if r.inGrace(now / 1000) {
 		cred, err := creds.CredSecret(master, networkID, prev)
 		if err != nil {
 			return err
@@ -237,11 +198,11 @@ func (d *exportedAuthoritySecrets) addRotation(w *Workspace, master, networkID [
 		d.PrevCredSecretHex = hex.EncodeToString(cred)
 		d.PrevSubSecretHex = hex.EncodeToString(sub)
 	}
-	_, _, _, st, err := w.EvalAtNow()
+	_, _, ev, st, err := w.evalAt(hlc.New(now, 0))
 	if err != nil {
 		return err
 	}
-	needed, _ := externalGenerations(st, r.SecretGen)
+	needed, _ := externalGenerations(st, ev.Seats(), r.SecretGen)
 	if needed {
 		ext, err := extsub.Secret(master, networkID, prev)
 		if err != nil {

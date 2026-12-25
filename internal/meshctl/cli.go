@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -214,11 +215,6 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 	}
 
 	cmd, rest := rem[0], rem[1:]
-	unlock, err := lockStateForCommand(ctx, &g, cmd, rest)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	switch cmd {
 	case "version":
 		_, _ = fmt.Fprintln(a.Stdout, version.String("meshctl"))
@@ -229,11 +225,11 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 	case "init":
 		return a.cmdInit(ctx, &g, rest)
 	case "backup":
-		return a.cmdBackup(&g, rest)
+		return a.cmdBackup(ctx, &g, rest)
 	case "restore":
 		return a.cmdRestore(&g, rest)
 	case "key":
-		return a.cmdKey(&g, rest)
+		return a.cmdKey(ctx, &g, rest)
 	case "authority":
 		return a.cmdAuthority(ctx, &g, rest)
 	case "profile":
@@ -251,191 +247,15 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 	case "sub":
 		return a.cmdSub(ctx, &g, rest)
 	case "sync":
-		return a.cmdSync(ctx, &g, rest, unlock)
+		return a.cmdSync(ctx, &g, rest)
 	case "status":
-		return a.cmdStatus(ctx, &g, rest, unlock)
+		return a.cmdStatus(ctx, &g, rest)
 	case "doctor":
-		return a.cmdDoctor(&g, rest)
+		return a.cmdDoctor(ctx, &g, rest)
 	default:
 		a.printRootHelp()
 		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown command %q", cmd)}
 	}
-}
-
-type stateLockMode uint8
-
-const (
-	lockNone stateLockMode = iota
-	lockShared
-	lockExclusive
-)
-
-// lockStateForCommand acquires an exclusive lock for mutating commands or a
-// shared lock for local read/backup commands. Commands that handle their own
-// directory creation (init) or target a new directory (restore) are excluded,
-// and status/sync release the shared lock before network I/O.
-func lockStateForCommand(ctx context.Context, g *globalOpts, cmd string, rest []string) (func(), error) {
-	mode := stateLockModeForCommand(cmd, rest)
-	if mode == lockNone {
-		return func() {}, nil
-	}
-	dir, err := resolvedStateDirForArgs(g, rest)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-		return func() {}, nil
-	}
-	return lockStateDirContext(ctx, dir, mode == lockExclusive)
-}
-
-func stateLockModeForCommand(cmd string, rest []string) stateLockMode {
-	if hasHelpArg(rest) {
-		return lockNone
-	}
-	switch cmd {
-	case "version", "help", "restore", "init":
-		return lockNone
-	case "backup", "doctor", "status":
-		return lockShared
-	case "sync":
-		if len(rest) > 0 && rest[0] == "push" {
-			return lockShared
-		}
-		return lockNone
-	case "sub":
-		if len(rest) > 0 && rest[0] == "export" {
-			return lockShared
-		}
-		return lockNone
-	case "bundle":
-		if len(rest) > 0 && rest[0] == "export" {
-			return lockExclusive
-		}
-		return lockNone
-	case "profile", "user":
-		if len(rest) > 0 && rest[0] == "add" {
-			return lockExclusive
-		}
-		return lockNone
-	case "node":
-		if len(rest) > 0 && (rest[0] == "add" || rest[0] == "revoke") {
-			return lockExclusive
-		}
-		return lockNone
-	case "key":
-		if len(rest) == 0 {
-			return lockNone
-		}
-		switch rest[0] {
-		case "list":
-			return lockShared
-		case "add", "revoke", "grant-res":
-			return lockExclusive
-		default:
-			return lockNone
-		}
-	case "device":
-		if len(rest) == 0 {
-			return lockNone
-		}
-		switch rest[0] {
-		case "invite":
-			return lockShared
-		case "add", "revoke":
-			return lockExclusive
-		default:
-			return lockNone
-		}
-	case "res":
-		if len(rest) == 0 {
-			return lockNone
-		}
-		switch rest[0] {
-		case "list", "status":
-			return lockShared
-		case "import", "assign", "release":
-			return lockExclusive
-		default:
-			return lockNone
-		}
-	case "authority":
-		if len(rest) == 0 {
-			return lockNone
-		}
-		switch rest[0] {
-		case "list":
-			return lockShared
-		case "add", "remove", "publish":
-			return lockExclusive
-		case "secrets":
-			if len(rest) > 1 {
-				switch rest[1] {
-				case "rotate":
-					return lockExclusive
-				case "export":
-					return lockShared
-				}
-			}
-			return lockNone
-		default:
-			return lockNone
-		}
-	default:
-		return lockNone
-	}
-}
-
-func hasHelpArg(args []string) bool {
-	if len(args) > 0 && args[0] == "help" {
-		return true
-	}
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		if a == "-h" || a == "--help" || a == "-help" {
-			return true
-		}
-	}
-	return false
-}
-
-func resolvedStateDirForArgs(g *globalOpts, rest []string) (string, error) {
-	if dir, ok := scanStateDirFlag(rest); ok && dir != "" {
-		return dir, nil
-	}
-	return g.resolvedStateDir()
-}
-
-func scanStateDirFlag(args []string) (string, bool) {
-	var val string
-	var found bool
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			break
-		}
-		if a == "--state-dir" || a == "-state-dir" {
-			if i+1 < len(args) {
-				val = args[i+1]
-				found = true
-				i++
-			}
-			continue
-		}
-		if strings.HasPrefix(a, "--state-dir=") {
-			val = strings.TrimPrefix(a, "--state-dir=")
-			found = true
-			continue
-		}
-		if strings.HasPrefix(a, "-state-dir=") {
-			val = strings.TrimPrefix(a, "-state-dir=")
-			found = true
-			continue
-		}
-	}
-	return val, found
 }
 
 func (a *App) printRootHelp() {
@@ -528,18 +348,8 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		warnUnpinnedAuthority(a.Stderr, ep)
 	}
 
-	_, dirStatErr := os.Stat(dir)
-	dirExisted := dirStatErr == nil
-	if !dirExisted {
-		if err := os.MkdirAll(dir, dirMode); err != nil {
-			return fmt.Errorf("create state dir: %w", err)
-		}
-	}
-	unlock, err := lockStateDirContext(ctx, dir, true)
+	unlock, createdDir, err := lockInitDirContext(ctx, dir)
 	if err != nil {
-		if !dirExisted {
-			_ = os.Remove(dir)
-		}
 		return err
 	}
 	defer unlock()
@@ -577,11 +387,14 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		if createdConfig {
 			_ = os.Remove(filepath.Join(dir, "config.json"))
 		}
-		if !dirExisted {
-			unlock()
+		if createdDir {
 			if entries, err := os.ReadDir(dir); err == nil && (len(entries) == 0 || (len(entries) == 1 && entries[0].Name() == stateLockName)) {
-				_ = os.Remove(filepath.Join(dir, stateLockName))
-				_ = os.Remove(dir)
+				lockErr := os.Remove(filepath.Join(dir, stateLockName))
+				dirErr := os.Remove(dir)
+				unlock()
+				if lockErr == nil && dirErr != nil && runtime.GOOS == "windows" {
+					_ = os.Remove(dir)
+				}
 			}
 		}
 	}()
@@ -635,6 +448,7 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		return err
 	}
 	localInitDone = true
+	unlock()
 
 	var submittedTo string
 	if !g.offline && len(auths) > 0 {
@@ -684,20 +498,20 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdKey(g *globalOpts, args []string) error {
+func (a *App) cmdKey(ctx context.Context, g *globalOpts, args []string) error {
 	if len(args) == 0 {
 		return &exitCodeError{code: 2, msg: "usage: meshctl key <list|add|revoke|grant-res> [flags]"}
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
 	case "list":
-		return a.cmdKeyList(g, rest)
+		return a.cmdKeyList(ctx, g, rest)
 	case "add":
-		return a.cmdKeyAdd(g, rest)
+		return a.cmdKeyAdd(ctx, g, rest)
 	case "revoke":
-		return a.cmdKeyRevoke(g, rest)
+		return a.cmdKeyRevoke(ctx, g, rest)
 	case "grant-res":
-		return a.cmdKeyGrantRes(g, rest)
+		return a.cmdKeyGrantRes(ctx, g, rest)
 	case "-h", "--help", "help":
 		_, _ = fmt.Fprint(a.Stderr, `Usage: meshctl key <list|add|revoke|grant-res> [flags]
 
@@ -712,7 +526,7 @@ can grant them using the root key in either of two ways, followed by 'meshctl sy
 	}
 }
 
-func (a *App) cmdKeyList(g *globalOpts, args []string) error {
+func (a *App) cmdKeyList(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl key list", flag.ContinueOnError)
 	g.register(fs)
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
@@ -722,6 +536,12 @@ func (a *App) cmdKeyList(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -785,7 +605,7 @@ func (a *App) cmdKeyList(g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
+func (a *App) cmdKeyAdd(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl key add", flag.ContinueOnError)
 	g.register(fs)
 	roleStr := fs.String("role", "admin", "key role: admin, service, or root")
@@ -862,6 +682,14 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -963,7 +791,7 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
+func (a *App) cmdKeyRevoke(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl key revoke", flag.ContinueOnError)
 	g.register(fs)
 	idHex := fs.String("id", "", "64-hex key_id to revoke")
@@ -997,6 +825,14 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1041,7 +877,7 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
+func (a *App) cmdKeyGrantRes(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl key grant-res", flag.ContinueOnError)
 	g.register(fs)
 	idHex := fs.String("id", "", "64-hex key_id to grant res:write, res:lease, res:policy (defaults to active_admin)")
@@ -1072,6 +908,14 @@ func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1160,7 +1004,7 @@ func (a *App) cmdAuthority(ctx context.Context, g *globalOpts, args []string) er
 	case "publish":
 		return a.cmdAuthorityPublish(ctx, g, rest)
 	case "secrets":
-		return a.cmdAuthoritySecrets(g, rest)
+		return a.cmdAuthoritySecrets(ctx, g, rest)
 	case "list":
 		fs := flag.NewFlagSet("meshctl authority list", flag.ContinueOnError)
 		g.register(fs)
@@ -1171,6 +1015,12 @@ func (a *App) cmdAuthority(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return err
 		}
+		unlock, err := lockStateDirContext(ctx, dir, false)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1230,6 +1080,12 @@ func (a *App) cmdAuthority(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return err
 		}
+		unlock, err := lockStateDirContext(ctx, dir, true)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1274,6 +1130,12 @@ func (a *App) cmdAuthority(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return err
 		}
+		unlock, err := lockStateDirContext(ctx, dir, true)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1317,6 +1179,12 @@ func (a *App) cmdAuthorityPublish(ctx context.Context, g *globalOpts, args []str
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1378,9 +1246,9 @@ func (s exportedAuthoritySecrets) String() string {
 // GoString redacts all secret fields.
 func (s exportedAuthoritySecrets) GoString() string { return s.String() }
 
-func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
+func (a *App) cmdAuthoritySecrets(ctx context.Context, g *globalOpts, args []string) error {
 	if len(args) > 0 && args[0] == "rotate" {
-		return a.cmdRotateSecrets(g, args[1:])
+		return a.cmdRotateSecrets(ctx, g, args[1:])
 	}
 	const usage = "meshctl authority secrets export --out FILE [--secret-gen G]\n       meshctl authority secrets rotate [--grace-sec SECONDS] [--secret-gen N] [--force]"
 	if len(args) == 0 || args[0] != "export" {
@@ -1415,6 +1283,14 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1492,7 +1368,7 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string, unlock func()) error {
+func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string) error {
 	if len(args) == 0 || args[0] != "push" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sync push [flags]")
@@ -1517,6 +1393,14 @@ func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string, unlock 
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1546,9 +1430,7 @@ func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string, unlock 
 	}
 
 	netID, _ := w.NetworkID()
-	if unlock != nil {
-		unlock()
-	}
+	unlock()
 	results, pushErr := client.PushToAuthorities(ctx, w, auths)
 	if g.jsonOut {
 		if err := a.writeJSON(map[string]any{
@@ -1624,6 +1506,16 @@ func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) erro
 	if err != nil {
 		return err
 	}
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	return a.signAndSubmit(ctx, g, body, nil, map[string]any{
 		"entity":     "profile",
 		"profile_id": *idStr,
@@ -1777,6 +1669,16 @@ func (a *App) cmdNodeAdd(ctx context.Context, g *globalOpts, args []string) erro
 	if err != nil {
 		return err
 	}
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if err := a.signAndSubmit(ctx, g, body, deps, map[string]any{
 		"entity":  "node",
 		"node_id": hex.EncodeToString(nodeID),
@@ -1818,6 +1720,12 @@ func (a *App) cmdNodeRevoke(ctx context.Context, g *globalOpts, args []string) e
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1893,6 +1801,16 @@ func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if err := a.signAndSubmit(ctx, g, body, nil, map[string]any{
 		"entity":  "user",
 		"user_id": hex.EncodeToString(userID),
@@ -1915,7 +1833,7 @@ func (a *App) cmdDevice(ctx context.Context, g *globalOpts, args []string) error
 	case "add":
 		return a.cmdDeviceAdd(ctx, g, rest)
 	case "invite":
-		return a.cmdDeviceInvite(g, rest)
+		return a.cmdDeviceInvite(ctx, g, rest)
 	case "revoke":
 		return a.cmdDeviceRevoke(ctx, g, rest)
 	case "-h", "--help", "help":
@@ -1983,11 +1901,23 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return fmt.Errorf("slot: %w", err)
 		}
-	} else {
-		dir, err := g.resolvedStateDir()
-		if err != nil {
-			return err
-		}
+	}
+	deps, err := parseDeps(depsFlag)
+	if err != nil {
+		return err
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if *slotFlag == "" {
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1999,10 +1929,6 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 		slot = NextUserDeviceSlot(st, userID)
 	}
 
-	deps, err := parseDeps(depsFlag)
-	if err != nil {
-		return err
-	}
 	body, err := BuildDevicePutBody(DeviceSpec{
 		ID:        deviceID,
 		UserID:    userID,
@@ -2034,7 +1960,7 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 // cmdDeviceInvite prints the enrollment invite of a device
 // (spec/proto/authority/README.md §5.6): its bundle_token derived from
 // sub_secret[g] and the pinned authorities of the meshctl config.
-func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
+func (a *App) cmdDeviceInvite(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl device invite", flag.ContinueOnError)
 	g.register(fs)
 	devHex := fs.String("device", "", "device_id hex from 'meshctl device add' (required)")
@@ -2069,6 +1995,14 @@ func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -2173,6 +2107,12 @@ func (a *App) cmdDeviceRevoke(ctx context.Context, g *globalOpts, args []string)
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -2249,6 +2189,14 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -2370,6 +2318,14 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -2413,7 +2369,7 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	return err
 }
 
-func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string, unlock func()) error {
+func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl status", flag.ContinueOnError)
 	g.register(fs)
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
@@ -2428,6 +2384,14 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string, unloc
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -2462,9 +2426,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string, unloc
 			return err
 		}
 	}
-	if unlock != nil {
-		unlock()
-	}
+	unlock()
 
 	var statuses []AuthorityStatus
 	allHealthy := true

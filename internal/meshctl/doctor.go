@@ -2,6 +2,7 @@ package meshctl
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -27,7 +28,7 @@ type DoctorReport struct {
 	Checks []DoctorCheck `json:"checks"`
 }
 
-func (a *App) cmdDoctor(g *globalOpts, args []string) error {
+func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl doctor", flag.ContinueOnError)
 	g.register(fs)
 	fs.Usage = func() {
@@ -46,6 +47,12 @@ func (a *App) cmdDoctor(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err

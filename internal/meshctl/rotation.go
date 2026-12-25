@@ -1,12 +1,14 @@
 package meshctl
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"math"
 
+	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/extsub"
@@ -35,7 +37,7 @@ func (r SecretRotation) inGrace(now int64) bool {
 		(uint64(now) < r.GRotatedAt || uint64(now)-r.GRotatedAt < r.GGrace)
 }
 
-func (a *App) cmdRotateSecrets(g *globalOpts, args []string) error {
+func (a *App) cmdRotateSecrets(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl authority secrets rotate", flag.ContinueOnError)
 	g.register(fs)
 	grace := fs.Uint64("grace-sec", 0, "seconds to accept the previous generation (default immediate cutover; use 0 to remove a compromised or decommissioned device)")
@@ -51,6 +53,18 @@ func (a *App) cmdRotateSecrets(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	pass, err := g.resolvePassphrase()
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -76,11 +90,6 @@ func (a *App) cmdRotateSecrets(g *globalOpts, args []string) error {
 		}
 		next.SecretGen = *secretGen
 	}
-	pass, err := g.resolvePassphrase()
-	if err != nil {
-		return err
-	}
-	defer zeroBytes(pass)
 	admin, err := w.ResolveAdminKey(g.adminKey, pass, a.Stderr)
 	if err != nil {
 		return err
@@ -129,24 +138,82 @@ func (a *App) cmdRotateSecrets(g *globalOpts, args []string) error {
 // Source and profile ciphertext may still need the old key after grace.
 // meshd can read only the current and previous generations.
 func externalGenerations(st *oplog.State, gen uint64) (previous, stale bool) {
+	if st == nil {
+		return false, false
+	}
 	for k, fields := range st.Entities {
-		var field uint64
-		switch k.Type {
-		case oplog.EntityResource:
-			field = oplog.ResourceSecretGen
-		case oplog.EntitySeatLease:
-			field = oplog.SeatSecretGen
-		default:
+		if st.Revoked[k] {
 			continue
 		}
-		// An absent secret_gen counts as generation 0, as in res_cli.go.
-		g := fieldUintOr(fields, field, 0)
+		g, ok := sealedExtsubSecretGen(st, k.Type, fields)
+		if !ok {
+			continue
+		}
 		if g < gen {
 			previous = previous || gen-g == 1
 			stale = stale || gen-g > 1
 		}
 	}
 	return previous, stale
+}
+
+func sealedExtsubSecretGen(st *oplog.State, typ uint8, fields map[uint64]cbor.RawMessage) (uint64, bool) {
+	switch typ {
+	case oplog.EntityResource:
+		if kind, hasKind, err := fieldUintOptional(fields, oplog.ResourceKind); err != nil || (hasKind && kind != ResourceKindExtSub) {
+			return 0, false
+		}
+		if srcKind, hasSrcKind, err := fieldUintOptional(fields, oplog.ResourceSourceKind); err != nil ||
+			(hasSrcKind && srcKind != ResourceSourceHTTPURL && srcKind != ResourceSourceInline) {
+			return 0, false
+		}
+		if len(fieldBytesOr(fields, oplog.ResourceSourceSealed)) < extsub.MinWireSize {
+			return 0, false
+		}
+		g, _, err := fieldUintOptional(fields, oplog.ResourceSecretGen)
+		if err != nil {
+			return 0, false
+		}
+		return g, true
+	case oplog.EntitySeatLease:
+		state, hasState, err := fieldUintOptional(fields, oplog.SeatState)
+		if err != nil || !hasState || (state != uint64(oplog.SeatActive) && state != uint64(oplog.SeatDraining)) {
+			return 0, false
+		}
+		if len(fieldBytesOr(fields, oplog.SeatProfileSealed)) < extsub.MinWireSize {
+			return 0, false
+		}
+		if resID := fieldBytesOr(fields, oplog.SeatResource); len(resID) > 0 {
+			resKey := oplog.EntityKey{Type: oplog.EntityResource, ID: string(resID)}
+			if st.Revoked[resKey] {
+				return 0, false
+			}
+			if rf, ok := st.Entities[resKey]; ok {
+				if kind, hasKind, kErr := fieldUintOptional(rf, oplog.ResourceKind); kErr != nil || (hasKind && kind != ResourceKindExtSub) {
+					return 0, false
+				}
+			}
+		}
+		g, _, err := fieldUintOptional(fields, oplog.SeatSecretGen)
+		if err != nil {
+			return 0, false
+		}
+		return g, true
+	default:
+		return 0, false
+	}
+}
+
+func fieldUintOptional(fields map[uint64]cbor.RawMessage, id uint64) (uint64, bool, error) {
+	raw, ok := fields[id]
+	if !ok {
+		return 0, false, nil
+	}
+	var v uint64
+	if err := unmarshalCBOR(raw, &v); err != nil {
+		return 0, true, err
+	}
+	return v, true, nil
 }
 
 func (d *exportedAuthoritySecrets) addRotation(w *Workspace, master, networkID []byte) error {

@@ -3,6 +3,7 @@ package meshctl
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -158,12 +159,12 @@ func RestoreState(input, target string, passphrase []byte, warn io.Writer) error
 	return os.Rename(stage, target)
 }
 
-func (a *App) cmdBackup(g *globalOpts, args []string) error {
+func (a *App) cmdBackup(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl backup", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+	g.register(fs)
 	out := fs.String("out", "", "encrypted backup output file")
-	if err := fs.Parse(args); err != nil {
-		return &exitCodeError{code: 2, msg: err.Error()}
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
 	}
 	if *out == "" || fs.NArg() != 0 {
 		return &exitCodeError{code: 2, msg: "usage: meshctl backup --out FILE"}
@@ -172,6 +173,7 @@ func (a *App) cmdBackup(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
 	if len(pass) == 0 {
 		return fmt.Errorf("backup requires --passphrase-file or MESHCTL_PASSPHRASE")
 	}
@@ -179,6 +181,12 @@ func (a *App) cmdBackup(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if _, err := OpenWorkspace(dir, a.Now, a.Rand); err != nil {
 		return err
 	}
@@ -191,10 +199,10 @@ func (a *App) cmdBackup(g *globalOpts, args []string) error {
 
 func (a *App) cmdRestore(g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl restore", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+	g.register(fs)
 	in := fs.String("in", "", "encrypted backup input file")
-	if err := fs.Parse(args); err != nil {
-		return &exitCodeError{code: 2, msg: err.Error()}
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
 	}
 	if *in == "" || fs.NArg() != 0 {
 		return &exitCodeError{code: 2, msg: "usage: meshctl restore --in FILE --state-dir NEW_DIR"}
@@ -203,6 +211,7 @@ func (a *App) cmdRestore(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
 	if len(pass) == 0 {
 		return fmt.Errorf("restore requires --passphrase-file or MESHCTL_PASSPHRASE")
 	}

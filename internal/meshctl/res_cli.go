@@ -35,13 +35,13 @@ func (a *App) cmdRes(ctx context.Context, g *globalOpts, args []string) error {
 	case "import":
 		return a.cmdResImport(ctx, g, rest)
 	case "list":
-		return a.cmdResList(g, rest)
+		return a.cmdResList(ctx, g, rest)
 	case "assign":
 		return a.cmdResAssign(ctx, g, rest)
 	case "release":
 		return a.cmdResRelease(ctx, g, rest)
 	case "status":
-		return a.cmdResStatus(g, rest)
+		return a.cmdResStatus(ctx, g, rest)
 	case "-h", "--help", "help":
 		a.printResHelp()
 		return nil
@@ -151,6 +151,14 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -291,7 +299,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	return nil
 }
 
-func (a *App) cmdResList(g *globalOpts, args []string) error {
+func (a *App) cmdResList(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl res list", flag.ContinueOnError)
 	g.register(fs)
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
@@ -302,6 +310,12 @@ func (a *App) cmdResList(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -422,6 +436,14 @@ func (a *App) cmdResAssign(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -584,6 +606,12 @@ func (a *App) cmdResRelease(ctx context.Context, g *globalOpts, args []string) e
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -637,7 +665,7 @@ func (a *App) cmdResRelease(ctx context.Context, g *globalOpts, args []string) e
 	return nil
 }
 
-func (a *App) cmdResStatus(g *globalOpts, args []string) error {
+func (a *App) cmdResStatus(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl res status", flag.ContinueOnError)
 	g.register(fs)
 	resRef := fs.String("res", "", "optional resource_id (32 hex) or unique label to filter")
@@ -649,6 +677,12 @@ func (a *App) cmdResStatus(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err

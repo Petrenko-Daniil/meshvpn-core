@@ -14,12 +14,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/creds"
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/node"
 	"meshvpn.local/core/oplog"
@@ -744,5 +746,789 @@ func TestProbeSinkLoopbackAlsoOnOverlay(t *testing.T) {
 	}))
 	if !slices.Equal(y.ProbeSink.Addrs, []netip.Addr{lo}) {
 		t.Fatalf("probe sink without overlay = %+v, want addrs [%v]", y.ProbeSink, lo)
+	}
+}
+
+func TestRealityFingerprintAllowlist(t *testing.T) {
+	for _, fp := range []string{"", "chrome", "chrome_155", "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk", "firefox", "safari", "random", "randomized"} {
+		if !ValidRealityFingerprint(fp) {
+			t.Errorf("%q must be accepted with REALITY", fp)
+		}
+	}
+	for _, fp := range []string{"edge", "qq", "ios", "360", "android", "chrome_999", "mozilla", "Chrome", "nonexistent-fp"} {
+		if ValidRealityFingerprint(fp) {
+			t.Errorf("%q must be refused with REALITY", fp)
+		}
+	}
+}
+
+func TestDeviceBundleStoredRealityFingerprints(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		visionFP, xhttpFP bundle.Scalar
+		skip              bool
+	}{
+		{name: "unsupported", visionFP: bundle.Text("edge"), xhttpFP: bundle.Text("ios"), skip: true},
+		{name: "non-text", visionFP: bundle.Uint(1), xhttpFP: bundle.Bool(true), skip: true},
+		{name: "allowed", visionFP: bundle.Text("random"), xhttpFP: bundle.Text("randomized")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			base := f.state(t, f.ops)
+			vin := fixtureView() // The two-hop path still has Hysteria2 and AWG entries.
+			wantView, wantCreds, err := DeviceBundle(base, f.sec, devA, vin, tNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fps := map[string]bundle.Scalar{
+				"p-vision": tc.visionFP, "p-xhttp": tc.xhttpFP,
+				"p-hy2": bundle.Text("edge"), "p-awg": bundle.Text("edge"),
+			}
+			for _, p := range base.Profiles {
+				fp, ok := fps[string(p.ID)]
+				if !ok {
+					continue
+				}
+				params := maps.Clone(p.Params)
+				params[ParamFP] = fp
+				f.put(t, oplog.EntityTransportProfile, p.ID, tChange, map[uint64]any{oplog.ProfileParams: params})
+			}
+			if tc.skip {
+				wantView.Entries = slices.DeleteFunc(wantView.Entries, func(e bundle.EntryPoint) bool {
+					return e.Transport.Protocol == ProtoVLESS
+				})
+				wantCreds.Creds = slices.DeleteFunc(wantCreds.Creds, func(c bundle.NodeCred) bool {
+					return string(c.Target) == "e-vision" || string(c.Target) == "e-xhttp"
+				})
+			} else {
+				for _, e := range wantView.Entries {
+					switch string(e.Ref) {
+					case "e-vision":
+						e.Transport.Params[ParamFP] = tc.visionFP
+					case "e-xhttp":
+						e.Transport.Params[ParamFP] = tc.xhttpFP
+					}
+				}
+			}
+			st := f.state(t, f.ops)
+			gotView, gotCreds, err := DeviceBundle(st, f.sec, devA, vin, tNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotView, wantView) {
+				t.Error("device view differs from expected projection")
+			}
+			if !reflect.DeepEqual(gotCreds, wantCreds) {
+				t.Error("device credentials differ from expected projection")
+			}
+		})
+	}
+}
+
+func TestSubscribeSkipsUnverifiedRealityFingerprint(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	v, c := *out.views[string(devA)], out.creds[string(devA)]
+	v.Entries = slices.Clone(v.Entries)
+	rv := slices.IndexFunc(v.Entries, func(e bundle.EntryPoint) bool {
+		return e.Transport.Protocol == ProtoVLESS && text(e.Transport.Params, ParamNetwork) != "xhttp"
+	})
+	if rv < 0 {
+		t.Fatal("fixture has no reality-vision entry")
+	}
+	base := must(Subscribe(&v, c))
+	e := v.Entries[rv]
+	e.Transport.Params = maps.Clone(e.Transport.Params)
+	e.Transport.Params[ParamFP] = bundle.Text("edge")
+	v.Entries[rv] = e
+	sub := must(Subscribe(&v, c))
+	if len(sub.Skipped) != len(base.Skipped)+1 || len(sub.Links) != len(base.Links)-1 {
+		t.Fatalf("edge: skipped %q, %d links (baseline %d skipped, %d links)", sub.Skipped, len(sub.Links), len(base.Skipped), len(base.Links))
+	}
+	if !slices.ContainsFunc(sub.Skipped, func(m string) bool { return strings.Contains(m, `"edge" is not verified with REALITY`) }) {
+		t.Fatalf("skip messages %q do not name the fingerprint problem", sub.Skipped)
+	}
+	if strings.Contains(strings.Join(sub.Links, "\n"), "fp=edge") {
+		t.Fatal("unverified fingerprint reached a share link")
+	}
+	for format, config := range map[string][]byte{"sing-box": sub.SingBox, "Xray": sub.Xray, "Clash": sub.Clash} {
+		if bytes.Contains(config, []byte(`"edge"`)) {
+			t.Errorf("unverified fingerprint reached %s", format)
+		}
+	}
+	e.Transport.Params[ParamFP] = bundle.Text("chrome_155")
+	v.Entries[rv] = e
+	ok := must(Subscribe(&v, c))
+	if len(ok.Links) != len(base.Links) || len(ok.Skipped) != len(base.Skipped) {
+		t.Fatalf("chrome_155: skipped %q, %d links", ok.Skipped, len(ok.Links))
+	}
+}
+
+func TestDeviceBundleRealityFingerprintWhitelist(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		visionParams       map[string]bundle.Scalar
+		xhttpParams        map[string]bundle.Scalar
+		hy2Extra, awgExtra map[string]bundle.Scalar
+		wantVisionFP       string
+		wantXHTTPFP        string
+		skipVLESS          bool
+	}{
+		{
+			name:         "unknown_fingerprint_synonyms_stripped",
+			visionParams: map[string]bundle.Scalar{"fingerprint": bundle.Text("edge"), "utls_fp": bundle.Text("ios"), "tls_fp": bundle.Text("qq"), "client.fingerprint": bundle.Text("360"), "reality.fingerprint": bundle.Text("android")},
+			xhttpParams:  map[string]bundle.Scalar{"fingerprint": bundle.Text("ios"), "client-fingerprint": bundle.Text("qq"), "utls_fp": bundle.Text("edge"), "reality.fingerprint": bundle.Text("android"), ParamFlow: bundle.Text("xtls-rprx-vision")},
+			hy2Extra:     map[string]bundle.Scalar{"fingerprint": bundle.Text("edge"), "utls_fp": bundle.Text("ios"), "obfs_password": bundle.Text("leak"), "insecure": bundle.Bool(true)},
+			awgExtra:     map[string]bundle.Scalar{"fingerprint": bundle.Text("edge"), "tls_fp": bundle.Text("qq"), "jc": bundle.Uint(99)},
+		},
+		{
+			name:         "fp_valid_with_unlisted_synonym_keeps_canonical_fp_only",
+			visionParams: map[string]bundle.Scalar{ParamFP: bundle.Text("firefox"), ParamNetwork: bundle.Text("tcp"), "fingerprint": bundle.Text("edge"), "utls_fp": bundle.Text("ios"), "tls_fp": bundle.Text("qq"), "client.fingerprint": bundle.Text("360"), "reality.fingerprint": bundle.Text("android")},
+			xhttpParams:  map[string]bundle.Scalar{ParamFP: bundle.Text("safari"), "client-fingerprint": bundle.Text("qq"), "utls_fp": bundle.Text("edge"), "tls_fp": bundle.Text("ios")},
+			hy2Extra:     map[string]bundle.Scalar{"FP": bundle.Text("ios"), "client.fingerprint": bundle.Text("edge")},
+			awgExtra:     map[string]bundle.Scalar{"client-fingerprint": bundle.Text("360"), "reality.fingerprint": bundle.Text("android")},
+			wantVisionFP: "firefox",
+			wantXHTTPFP:  "safari",
+		},
+		{
+			name:         "bad_canonical_fp_skips",
+			visionParams: map[string]bundle.Scalar{ParamFP: bundle.Text("edge")},
+			xhttpParams:  map[string]bundle.Scalar{ParamFP: bundle.Text("android")},
+			skipVLESS:    true,
+		},
+		{
+			name:         "non_text_canonical_fp_skips",
+			visionParams: map[string]bundle.Scalar{ParamFP: bundle.Uint(1)},
+			xhttpParams:  map[string]bundle.Scalar{ParamFP: bundle.Bool(true)},
+			skipVLESS:    true,
+		},
+		{
+			name:         "empty_canonical_fp_omitted_defaults_to_chrome",
+			visionParams: map[string]bundle.Scalar{ParamFP: bundle.Text("")},
+			xhttpParams:  map[string]bundle.Scalar{ParamFP: bundle.Text("")},
+		},
+		{
+			name:         "allowed_fp_presets_kept",
+			visionParams: map[string]bundle.Scalar{ParamFP: bundle.Text("random")},
+			xhttpParams:  map[string]bundle.Scalar{ParamFP: bundle.Text("randomized")},
+			wantVisionFP: "random",
+			wantXHTTPFP:  "randomized",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			base := f.state(t, f.ops)
+			vin := fixtureView()
+			wantView, wantCreds, err := DeviceBundle(base, f.sec, devA, vin, tNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			extras := map[string]map[string]bundle.Scalar{
+				"p-vision": tc.visionParams,
+				"p-xhttp":  tc.xhttpParams,
+				"p-hy2":    tc.hy2Extra,
+				"p-awg":    tc.awgExtra,
+			}
+			for _, p := range base.Profiles {
+				ex := extras[string(p.ID)]
+				if len(ex) == 0 {
+					continue
+				}
+				params := maps.Clone(p.Params)
+				maps.Copy(params, ex)
+				f.put(t, oplog.EntityTransportProfile, p.ID, tChange, map[uint64]any{oplog.ProfileParams: params})
+			}
+			st := f.state(t, f.ops)
+			gotView, gotCreds, err := DeviceBundle(st, f.sec, devA, vin, tNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bc := must(NewBundleCompiler(st, f.sec, vin, tNow))
+			bcView, bcCreds, err := bc.Compile(devA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotView, bcView) || !reflect.DeepEqual(gotCreds, bcCreds) {
+				t.Fatal("BundleCompiler output differs from DeviceBundle")
+			}
+			if tc.skipVLESS {
+				wantView.Entries = slices.DeleteFunc(wantView.Entries, func(e bundle.EntryPoint) bool {
+					return e.Transport.Protocol == ProtoVLESS
+				})
+				wantCreds.Creds = slices.DeleteFunc(wantCreds.Creds, func(c bundle.NodeCred) bool {
+					return string(c.Target) == "e-vision" || string(c.Target) == "e-xhttp"
+				})
+			} else {
+				for _, e := range wantView.Entries {
+					switch string(e.Ref) {
+					case "e-vision":
+						if tc.wantVisionFP != "" {
+							e.Transport.Params[ParamFP] = bundle.Text(tc.wantVisionFP)
+						}
+					case "e-xhttp":
+						if tc.wantXHTTPFP != "" {
+							e.Transport.Params[ParamFP] = bundle.Text(tc.wantXHTTPFP)
+						}
+					}
+				}
+			}
+			if !reflect.DeepEqual(gotView, wantView) {
+				t.Errorf("device view differs from expected projection:\ngot:  %+v\nwant: %+v", gotView.Entries, wantView.Entries)
+			}
+			if !reflect.DeepEqual(gotCreds, wantCreds) {
+				t.Error("device credentials differ from expected projection")
+			}
+			for _, e := range gotView.Entries {
+				if fp, ok := e.Transport.Params[ParamFP]; ok {
+					s, isText := fp.Value().(string)
+					if !isText || s == "" || !ValidRealityFingerprint(s) {
+						t.Errorf("entry %s has invalid ParamFP=%v", e.Ref, fp)
+					}
+				}
+				for k, v := range e.Transport.Params {
+					if s, ok := v.Value().(string); ok && (s == "edge" || s == "ios" || s == "qq" || s == "360" || s == "android" || s == "leak") {
+						t.Errorf("entry %s leaked unlisted value %s=%q", e.Ref, k, s)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestClientParamsPreservesAllProfileKeysAndFiltersExtras(t *testing.T) {
+	n := &Node{
+		Reality:   &RealityPub{PublicKey: rep(0x11), ShortIDs: [][]byte{{0xab, 0xcd}}},
+		Hysteria2: &Hysteria2Pub{CertSHA256: rep(0x22), PublicKey: bytes.Repeat([]byte{0x30}, 44)},
+		AWG: &AWGPub{
+			PublicKey: rep(0x33),
+			Pool4:     pool4,
+			Pool6:     pool6,
+			Obfs: map[string]bundle.Scalar{
+				"jc": bundle.Uint(4), "jmin": bundle.Uint(40), "jmax": bundle.Uint(70),
+				"s1": bundle.Uint(15), "s2": bundle.Uint(30),
+				"h1": bundle.Uint(11), "h2": bundle.Uint(22), "h3": bundle.Uint(33), "h4": bundle.Uint(44),
+			},
+		},
+	}
+
+	// VLESS Reality-Vision: security, sni, flow, fp (+ pbk, sid from node); dest and synonyms dropped.
+	vis, err := clientParams(n, node.RealityVision, ProtoVLESS, map[string]bundle.Scalar{
+		ParamSecurity:         bundle.Text("reality"),
+		ParamSNI:              bundle.Text("vision.example.com"),
+		ParamFlow:             bundle.Text(DefaultFlow),
+		ParamFP:               bundle.Text("chrome_155"),
+		ParamDest:             bundle.Text("vision.example.com:443"),
+		ParamNetwork:          bundle.Text("tcp"),
+		"utls_fp":             bundle.Text("edge"),
+		"tls_fp":              bundle.Text("ios"),
+		"client.fingerprint":  bundle.Text("qq"),
+		"reality.fingerprint": bundle.Text("android"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantVis := map[string]bundle.Scalar{
+		ParamSecurity: bundle.Text("reality"),
+		ParamSNI:      bundle.Text("vision.example.com"),
+		ParamFlow:     bundle.Text(DefaultFlow),
+		ParamFP:       bundle.Text("chrome_155"),
+		ParamPBK:      bundle.Bytes(n.Reality.PublicKey),
+		ParamSID:      bundle.Bytes(n.Reality.ShortIDs[0]),
+	}
+	if !reflect.DeepEqual(vis.Params, wantVis) {
+		t.Fatalf("vision params = %+v, want %+v", vis.Params, wantVis)
+	}
+
+	// VLESS XHTTP (stream-up and packet-up): network, security, sni, path, mode, fp (+ pbk, sid); dest, flow, synonyms dropped.
+	for _, mode := range []string{"stream-up", "packet-up"} {
+		xh, err := clientParams(n, node.XHTTP, ProtoVLESS, map[string]bundle.Scalar{
+			ParamNetwork:          bundle.Text("xhttp"),
+			ParamSecurity:         bundle.Text("reality"),
+			ParamSNI:              bundle.Text("xhttp.example.com"),
+			ParamPath:             bundle.Text("/x7"),
+			ParamMode:             bundle.Text(mode),
+			ParamFP:               bundle.Text("firefox"),
+			ParamDest:             bundle.Text("xhttp.example.com:443"),
+			ParamFlow:             bundle.Text(DefaultFlow),
+			"utls_fp":             bundle.Text("edge"),
+			"reality.fingerprint": bundle.Text("360"),
+		})
+		if err != nil {
+			t.Fatalf("xhttp %s: %v", mode, err)
+		}
+		wantXH := map[string]bundle.Scalar{
+			ParamNetwork:  bundle.Text("xhttp"),
+			ParamSecurity: bundle.Text("reality"),
+			ParamSNI:      bundle.Text("xhttp.example.com"),
+			ParamPath:     bundle.Text("/x7"),
+			ParamMode:     bundle.Text(mode),
+			ParamFP:       bundle.Text("firefox"),
+			ParamPBK:      bundle.Bytes(n.Reality.PublicKey),
+			ParamSID:      bundle.Bytes(n.Reality.ShortIDs[0]),
+		}
+		if !reflect.DeepEqual(xh.Params, wantXH) {
+			t.Fatalf("xhttp %s params = %+v, want %+v", mode, xh.Params, wantXH)
+		}
+	}
+
+	// Hysteria2: sni, obfs (+ pin, spki); obfs_password, fp, synonyms, insecure dropped.
+	hy2, err := clientParams(n, node.Hysteria2, ProtoHysteria2, map[string]bundle.Scalar{
+		ParamSNI:        bundle.Text("hy2.example.org"),
+		ParamObfs:       bundle.Text("salamander"),
+		"obfs_password": bundle.Text("secret"),
+		ParamFP:         bundle.Text("edge"),
+		"utls_fp":       bundle.Text("edge"),
+		"insecure":      bundle.Bool(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHy2 := map[string]bundle.Scalar{
+		ParamSNI:  bundle.Text("hy2.example.org"),
+		ParamObfs: bundle.Text("salamander"),
+		ParamPin:  bundle.Bytes(n.Hysteria2.CertSHA256),
+		ParamSPKI: bundle.Bytes(n.Hysteria2.PublicKey),
+	}
+	if !reflect.DeepEqual(hy2.Params, wantHy2) {
+		t.Fatalf("hy2 params = %+v, want %+v", hy2.Params, wantHy2)
+	}
+
+	// AWG: mtu, dns (+ pbk and node obfs); profile obfs, fp, synonyms dropped.
+	awg, err := clientParams(n, node.AmneziaWG, ProtoAWG, map[string]bundle.Scalar{
+		ParamMTU: bundle.Uint(1360),
+		ParamDNS: bundle.Text("192.0.2.53"),
+		ParamFP:  bundle.Text("edge"),
+		"tls_fp": bundle.Text("ios"),
+		"jc":     bundle.Uint(99),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAWG := map[string]bundle.Scalar{
+		ParamMTU: bundle.Uint(1360),
+		ParamDNS: bundle.Text("192.0.2.53"),
+		ParamPBK: bundle.Bytes(n.AWG.PublicKey),
+		"jc":     bundle.Uint(4), "jmin": bundle.Uint(40), "jmax": bundle.Uint(70),
+		"s1": bundle.Uint(15), "s2": bundle.Uint(30),
+		"h1": bundle.Uint(11), "h2": bundle.Uint(22), "h3": bundle.Uint(33), "h4": bundle.Uint(44),
+	}
+	if !reflect.DeepEqual(awg.Params, wantAWG) {
+		t.Fatalf("awg params = %+v, want %+v", awg.Params, wantAWG)
+	}
+}
+
+func TestSubscribeIgnoresFingerprintSynonymsAndValidatesFP(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	baseView, creds := out.views[string(devA)], out.creds[string(devA)]
+	rv := slices.IndexFunc(baseView.Entries, func(e bundle.EntryPoint) bool {
+		return e.Transport.Protocol == ProtoVLESS && text(e.Transport.Params, ParamNetwork) != "xhttp"
+	})
+	if rv < 0 {
+		t.Fatal("fixture has no reality-vision entry")
+	}
+	base := must(Subscribe(baseView, creds))
+
+	// Unknown / synonym keys on a previously issued view are ignored by Subscribe
+	// and never leak into any output format; only canonical ParamFP is used.
+	for _, tc := range []struct {
+		name   string
+		params map[string]bundle.Scalar
+		forbid string
+	}{
+		{name: "fingerprint_only", params: map[string]bundle.Scalar{"fingerprint": bundle.Text("edge")}, forbid: "edge"},
+		{name: "utls_fp_with_valid_fp", params: map[string]bundle.Scalar{ParamFP: bundle.Text("chrome"), "utls_fp": bundle.Text("android")}, forbid: "android"},
+		{name: "tls_fp", params: map[string]bundle.Scalar{"tls_fp": bundle.Text("360")}, forbid: "360"},
+		{name: "client_fingerprint_dot", params: map[string]bundle.Scalar{"client.fingerprint": bundle.Text("qq")}, forbid: "qq"},
+		{name: "reality_fingerprint_dot", params: map[string]bundle.Scalar{"reality.fingerprint": bundle.Text("ios")}, forbid: "ios"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := *baseView
+			v.Entries = slices.Clone(baseView.Entries)
+			e := v.Entries[rv]
+			e.Transport.Params = maps.Clone(e.Transport.Params)
+			maps.Copy(e.Transport.Params, tc.params)
+			v.Entries[rv] = e
+			sub := must(Subscribe(&v, creds))
+			if len(sub.Links) != len(base.Links) || len(sub.Skipped) != len(base.Skipped) {
+				t.Fatalf("skipped %q, %d links", sub.Skipped, len(sub.Links))
+			}
+			for format, raw := range map[string][]byte{"links": []byte(strings.Join(sub.Links, "\n")), "sing-box": sub.SingBox, "Xray": sub.Xray, "Clash": sub.Clash} {
+				if bytes.Contains(raw, []byte(tc.forbid)) {
+					t.Errorf("unverified fingerprint %q reached %s", tc.forbid, format)
+				}
+			}
+		})
+	}
+
+	for _, allowed := range []string{"random", "randomized"} {
+		t.Run("allowed_"+allowed, func(t *testing.T) {
+			v := *baseView
+			v.Entries = slices.Clone(baseView.Entries)
+			e := v.Entries[rv]
+			e.Transport.Params = maps.Clone(e.Transport.Params)
+			e.Transport.Params[ParamFP] = bundle.Text(allowed)
+			v.Entries[rv] = e
+			sub := must(Subscribe(&v, creds))
+			if len(sub.Links) != len(base.Links) || len(sub.Skipped) != len(base.Skipped) {
+				t.Fatalf("%s: skipped %q, %d links", allowed, sub.Skipped, len(sub.Links))
+			}
+			for format, raw := range map[string][]byte{"links": []byte(strings.Join(sub.Links, "\n")), "sing-box": sub.SingBox, "Xray": sub.Xray, "Clash": sub.Clash} {
+				if !bytes.Contains(raw, []byte(allowed)) {
+					t.Errorf("allowed fingerprint %q missing from %s", allowed, format)
+				}
+			}
+		})
+	}
+}
+
+func TestDeviceBundleProbeSinkForeignWithFilteredEndpoint(t *testing.T) {
+	foreignIP := netip.MustParseAddr("198.51.100.30")
+	nodeB := idOf("node B")
+
+	buildState := func(t *testing.T, withOverlay bool, epBucket []byte, profileID string, profileParams map[string]bundle.Scalar) *State {
+		t.Helper()
+		f := newFixture(t)
+		f.put(t, oplog.EntityTransportProfile, []byte(profileID), tChange, map[uint64]any{
+			oplog.ProfileProtocol: ProtoVLESS,
+			oplog.ProfileParams:   profileParams,
+		})
+		fields := map[uint64]any{
+			1: rep(0x05), 2: rep(0x06), 3: []any{"entry"},
+			5: []any{endpoint("b-ep", foreignIP.String(), 443, profileID, epBucket)},
+			6: "US",
+			8: map[uint64]any{1: rep(0x55), 2: []any{[]byte{0x02}}},
+		}
+		if withOverlay {
+			fields[4] = netip.MustParseAddr("100.64.0.3").AsSlice()
+		}
+		f.put(t, oplog.EntityNode, nodeB, tChange, fields)
+		return f.state(t, f.ops)
+	}
+
+	cases := []struct {
+		name     string
+		setup    func(t *testing.T) (*State, IssuerSecrets, []byte)
+		sinkAddr []byte
+	}{
+		{
+			name: "other_bucket_bad_fp",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, []byte("other"), "p-bad-fp", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+				})
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "other_bucket_bad_xhttp_mode",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, []byte("other"), "p-bad-xhttp", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"),
+					ParamNetwork: bundle.Text("xhttp"), ParamMode: bundle.Text("stream-one"),
+				})
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "unbucketed_bad_fp",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, nil, "p-unb-bad", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+				})
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "other_bucket_unserved_trojan",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, []byte("other"), "p-trojan", nil)
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "other_bucket_no_overlay",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, false, []byte("other"), "p-bad-fp", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+				})
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "ipv4_mapped_v6_probe_sink",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, []byte("other"), "p-bad-fp", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+				})
+				mapped := netip.MustParseAddr("::ffff:" + foreignIP.String()).AsSlice()
+				return st, f.sec, mapped
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, sec, sinkAddr := tc.setup(t)
+			vin := fixtureView()
+			vin.ProbeSink = &bundle.ProbeSink{Address: sinkAddr, Port: 8080}
+			if _, err := bundle.Project(Model(st, vin), vin.Variant, devA, vin.Bucket); err == nil {
+				t.Fatalf("bundle.Project(Model(...)) leaked foreign endpoint address %x via ProbeSink", sinkAddr)
+			}
+			if _, _, err := DeviceBundle(st, sec, devA, vin, tNow); err == nil {
+				t.Fatalf("DeviceBundle leaked foreign endpoint address %x via ProbeSink", sinkAddr)
+			}
+			bc := must(NewBundleCompiler(st, sec, vin, tNow))
+			if _, _, err := bc.Compile([]byte("nope")); !errors.Is(err, ErrNoDevice) {
+				t.Fatalf("Compile(unknown): got %v, want ErrNoDevice", err)
+			}
+			if _, _, err := bc.Compile(devA); err == nil {
+				t.Fatalf("BundleCompiler.Compile leaked foreign endpoint address %x via ProbeSink", sinkAddr)
+			}
+		})
+	}
+
+	// Loopback ProbeSink still works when foreign endpoints have bad fp.
+	f := newFixture(t)
+	st := buildState(t, true, []byte("other"), "p-bad-fp", map[string]bundle.Scalar{
+		ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+	})
+	vin := fixtureView()
+	vin.ProbeSink = &bundle.ProbeSink{Address: []byte{127, 0, 0, 1}, Port: 8080}
+	if _, _, err := DeviceBundle(st, f.sec, devA, vin, tNow); err != nil {
+		t.Fatalf("loopback ProbeSink failed: %v", err)
+	}
+}
+
+func TestDeviceBundleEdgesAndPathsWithFilteredEndpoints(t *testing.T) {
+	// 1. Edges from another bucket's node must stay hidden even when its endpoints are filtered out.
+	f := newFixture(t)
+	nodeB := idOf("node B")
+	f.put(t, oplog.EntityTransportProfile, []byte("p-bad"), tChange, map[uint64]any{
+		oplog.ProfileProtocol: ProtoVLESS,
+		oplog.ProfileParams:   map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge")},
+	})
+	f.put(t, oplog.EntityNode, nodeB, tChange, map[uint64]any{
+		1: rep(0x05), 2: rep(0x06), 3: []any{"entry"}, 4: netip.MustParseAddr("100.64.0.3").AsSlice(),
+		5: []any{endpoint("b-bad", "198.51.100.30", 443, "p-bad", []byte("other"))},
+		8: map[uint64]any{1: rep(0x55), 2: []any{[]byte{0x02}}},
+	})
+	st := f.state(t, f.ops)
+	vin := fixtureView()
+	vin.Edges = []bundle.ModelEdge{
+		{From: nodeE, To: nodeX, Estimate: bundle.Estimate{RTTp50: 10, NotAfter: uint64(tLater) * 1000}},
+		{From: nodeB, To: nodeX, Estimate: bundle.Estimate{RTTp50: 10, NotAfter: uint64(tLater) * 1000}},
+	}
+	v, _, err := DeviceBundle(st, f.sec, devA, vin, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := must(bundle.Project(Model(st, vin), vin.Variant, devA, vin.Bucket))
+	if !reflect.DeepEqual(v, pm) {
+		t.Fatal("bundle.Project(Model(...)) view differs from DeviceBundle")
+	}
+	bc := must(NewBundleCompiler(st, f.sec, vin, tNow))
+	bv, _, err := bc.Compile(devA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(v, bv) {
+		t.Fatal("BundleCompiler view differs from DeviceBundle")
+	}
+	if len(v.Edges) != 1 || !bytes.Equal(v.Edges[0].From, nodeE) {
+		t.Fatalf("view.Edges = %+v, want only edge from nodeE (nodeB must be hidden)", v.Edges)
+	}
+
+	// 2. When all bucket-local endpoints on nodeE are filtered out (bad fp), paths, gateway exits, and cross-bucket edges stay consistent and pass CheckView.
+	f2 := newFixture(t)
+	badFP := map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("www.example.com"), ParamFP: bundle.Text("edge")}
+	f2.put(t, oplog.EntityTransportProfile, []byte("p-vision"), tChange, map[uint64]any{oplog.ProfileProtocol: ProtoVLESS, oplog.ProfileParams: badFP})
+	f2.put(t, oplog.EntityTransportProfile, []byte("p-xhttp"), tChange, map[uint64]any{
+		oplog.ProfileProtocol: ProtoVLESS,
+		oplog.ProfileParams:   map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("www.example.com"), ParamNetwork: bundle.Text("xhttp"), ParamMode: bundle.Text("packet-up"), ParamFP: bundle.Text("edge")},
+	})
+	f2.put(t, oplog.EntityNode, nodeE, tChange, map[uint64]any{
+		1: rep(0x01), 2: rep(0x02), 3: []any{"entry"}, 4: netip.MustParseAddr("100.64.0.1").AsSlice(),
+		5: []any{
+			endpoint("e-other", "198.51.100.99", 443, "p-bad-other", []byte("other")),
+			endpoint("e-vision", "192.0.2.10", 443, "p-vision", bucket),
+			endpoint("e-xhttp", "192.0.2.10", 2053, "p-xhttp", bucket),
+		},
+		8: map[uint64]any{1: rep(0x11), 2: []any{[]byte{0xab, 0xcd}}},
+	})
+	f2.put(t, oplog.EntityTransportProfile, []byte("p-bad-other"), tChange, map[uint64]any{
+		oplog.ProfileProtocol: ProtoVLESS,
+		oplog.ProfileParams:   map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("other.example.com"), ParamFP: bundle.Text("edge")},
+	})
+	st2 := f2.state(t, f2.ops)
+	pid := must(extsub.ProviderDomainID("prov", resA))
+	vin2 := fixtureView()
+	vin2.Edges = []bundle.ModelEdge{{From: nodeE, To: nodeX, Estimate: bundle.Estimate{RTTp50: 10, NotAfter: uint64(tLater) * 1000}}}
+	vin2.Gateway = []GatewaySeat{{
+		Resource: resA, Seat: 0, Epoch: 1, Gateway: nodeE, Beneficiary: userU1, Provider: pid,
+		Endpoints: []extsub.ExternalEndpoint{ssEndpoint(1)},
+	}}
+	for _, variant := range []bundle.Variant{bundle.VariantLogical, bundle.VariantPaths} {
+		vin2.Variant = variant
+		if variant == bundle.VariantPaths {
+			vin2.Paths = []bundle.ModelPath{{ID: []byte("path-ex"), Entry: nodeE, Exit: nodeX, Token: []byte("tok")}}
+		}
+		v2, c2, err := DeviceBundle(st2, f2.sec, devA, vin2, tNow)
+		if err != nil {
+			t.Fatalf("variant %d: %v", variant, err)
+		}
+		pm2, err := bundle.Project(Model(st2, vin2), vin2.Variant, devA, vin2.Bucket)
+		if err != nil {
+			t.Fatalf("variant %d Project(Model): %v", variant, err)
+		}
+		if !reflect.DeepEqual(v2, pm2) {
+			t.Fatalf("variant %d: bundle.Project(Model(...)) differs from DeviceBundle", variant)
+		}
+		if len(v2.Entries) != 0 || len(v2.Paths) != 0 || len(v2.Edges) != 0 || len(c2.Creds) != 0 {
+			t.Fatalf("variant %d: got entries=%d paths=%d edges=%d creds=%d, want all 0",
+				variant, len(v2.Entries), len(v2.Paths), len(v2.Edges), len(c2.Creds))
+		}
+		if slices.ContainsFunc(v2.Nodes, func(n bundle.LogicalNode) bool { return bytes.Equal(n.Ref, ExtExitRef(resA, 0)) }) {
+			t.Fatalf("variant %d: gateway exit leaked when entry had only filtered endpoints", variant)
+		}
+	}
+
+	// 3. A filtered IPv6 endpoint must not contribute CapIPv6 to its LogicalNode.
+	f3 := newFixture(t)
+	f3.put(t, oplog.EntityTransportProfile, []byte("p-v6-bad"), tChange, map[uint64]any{
+		oplog.ProfileProtocol: ProtoVLESS,
+		oplog.ProfileParams:   map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("v6.example.com"), ParamFP: bundle.Text("edge")},
+	})
+	f3.put(t, oplog.EntityNode, nodeE, tChange, map[uint64]any{
+		1: rep(0x01), 2: rep(0x02), 3: []any{"entry"}, 4: netip.MustParseAddr("100.64.0.1").AsSlice(),
+		5: []any{
+			endpoint("e-awg", "192.0.2.10", 51820, "p-awg", bucket),
+			endpoint("e-v6-bad", "2001:db8::1", 443, "p-v6-bad", bucket),
+		},
+		8:  map[uint64]any{1: rep(0x11), 2: []any{[]byte{0xab, 0xcd}}},
+		10: map[uint64]any{1: rep(0x33), 2: pool4.String(), 3: pool6.String()},
+	})
+	v3, _, err := DeviceBundle(f3.state(t, f3.ops), f3.sec, devA, fixtureView(), tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm3 := must(bundle.Project(Model(f3.state(t, f3.ops), fixtureView()), bundle.VariantLogical, devA, bucket))
+	if !reflect.DeepEqual(v3, pm3) {
+		t.Fatal("bundle.Project(Model(...)) view differs from DeviceBundle on CapIPv6 filtering")
+	}
+	for _, n := range v3.Nodes {
+		if bytes.Equal(n.Ref, nodeE) && n.Caps&CapIPv6 != 0 {
+			t.Fatalf("nodeE Caps = %#x unexpectedly includes CapIPv6 from filtered endpoint", n.Caps)
+		}
+	}
+}
+
+// TestModelFullBucketBoundariesAcrossBuckets verifies that a single Model(st, vin)
+// preserves full-model bucket boundaries when projected directly by callers outside
+// view.go across multiple buckets, even when endpoints fail client/server filtering.
+func TestModelFullBucketBoundariesAcrossBuckets(t *testing.T) {
+	f := newFixture(t)
+	nodeB := idOf("node B multi")
+	f.put(t, oplog.EntityTransportProfile, []byte("p-bad-b"), tChange, map[uint64]any{
+		oplog.ProfileProtocol: ProtoVLESS,
+		oplog.ProfileParams: map[string]bundle.Scalar{
+			ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+		},
+	})
+	f.put(t, oplog.EntityNode, nodeB, tChange, map[uint64]any{
+		1: rep(0x05), 2: rep(0x06), 3: []any{"entry"}, 4: netip.MustParseAddr("100.64.0.3").AsSlice(),
+		5: []any{endpoint("b-bad", "198.51.100.31", 443, "p-bad-b", []byte("bucket-b"))},
+		8: map[uint64]any{1: rep(0x55), 2: []any{[]byte{0x02}}},
+	})
+	st := f.state(t, f.ops)
+
+	// Build Model once with a neutral ViewInput (ProbeSink/Edges set on the model
+	// directly, simulating an external caller of compile.Model + bundle.Project).
+	vin := fixtureView()
+	vin.Bucket = nil
+	vin.ProbeSink = &bundle.ProbeSink{Address: []byte{198, 51, 100, 31}, Port: 8080}
+	vin.Edges = []bundle.ModelEdge{
+		{From: nodeE, To: nodeX, Estimate: bundle.Estimate{RTTp50: 10, NotAfter: uint64(tLater) * 1000}},
+		{From: nodeB, To: nodeX, Estimate: bundle.Estimate{RTTp50: 10, NotAfter: uint64(tLater) * 1000}},
+	}
+	m := Model(st, vin)
+
+	// Projecting for "default" must reject ProbeSink leaking bucket-b's filtered endpoint IP.
+	if _, err := bundle.Project(m, bundle.VariantLogical, devA, []byte("default")); err == nil {
+		t.Fatal("bundle.Project(Model(...)) leaked filtered bucket-b IP via ProbeSink to default bucket")
+	}
+
+	// Without the conflicting ProbeSink, projecting for "default" must still drop edges from nodeB,
+	// and projecting for "bucket-b" must omit b-bad from Entries and drop edges from nodeE.
+	m.ProbeSink = &bundle.ProbeSink{Address: []byte{127, 0, 0, 1}, Port: 8080}
+	vDef, err := bundle.Project(m, bundle.VariantLogical, devA, []byte("default"))
+	if err != nil {
+		t.Fatalf("project default: %v", err)
+	}
+	if len(vDef.Edges) != 1 || !bytes.Equal(vDef.Edges[0].From, nodeE) {
+		t.Fatalf("default edges = %+v, want only edge from nodeE", vDef.Edges)
+	}
+	vB, err := bundle.Project(m, bundle.VariantLogical, devA, []byte("bucket-b"))
+	if err != nil {
+		t.Fatalf("project bucket-b: %v", err)
+	}
+	if len(vB.Entries) != 0 {
+		t.Fatalf("bucket-b entries = %+v, want filtered endpoint b-bad omitted", vB.Entries)
+	}
+	// nodeE belongs to "default" so its edge is hidden from "bucket-b"; nodeB has
+	// no endpoint outside "bucket-b", so as a logical node its edge may remain.
+	if len(vB.Edges) != 1 || !bytes.Equal(vB.Edges[0].From, nodeB) {
+		t.Fatalf("bucket-b edges = %+v, want only edge from nodeB (nodeE must be hidden)", vB.Edges)
+	}
+
+	// If nodeB also owns a filtered endpoint in "bucket-c", projecting for
+	// "bucket-b" must now drop nodeB's edge as well.
+	f.put(t, oplog.EntityNode, nodeB, tChange+1, map[uint64]any{
+		1: rep(0x05), 2: rep(0x06), 3: []any{"entry"}, 4: netip.MustParseAddr("100.64.0.3").AsSlice(),
+		5: []any{
+			endpoint("b-bad", "198.51.100.31", 443, "p-bad-b", []byte("bucket-b")),
+			endpoint("b-bad-c", "198.51.100.32", 443, "p-bad-b", []byte("bucket-c")),
+		},
+		8: map[uint64]any{1: rep(0x55), 2: []any{[]byte{0x02}}},
+	})
+	m2 := Model(f.state(t, f.ops), vin)
+	m2.ProbeSink = &bundle.ProbeSink{Address: []byte{127, 0, 0, 1}, Port: 8080}
+	vB2, err := bundle.Project(m2, bundle.VariantLogical, devA, []byte("bucket-b"))
+	if err != nil {
+		t.Fatalf("project bucket-b with bucket-c endpoint: %v", err)
+	}
+	if len(vB2.Edges) != 0 {
+		t.Fatalf("bucket-b edges with bucket-c endpoint = %+v, want empty", vB2.Edges)
+	}
+}
+
+func TestSubscribeFingerprintDeterminism(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	baseView, creds := out.views[string(devA)], out.creds[string(devA)]
+	rv := slices.IndexFunc(baseView.Entries, func(e bundle.EntryPoint) bool {
+		return e.Transport.Protocol == ProtoVLESS && text(e.Transport.Params, ParamNetwork) != "xhttp"
+	})
+	v := *baseView
+	v.Entries = slices.Clone(baseView.Entries)
+	e := v.Entries[rv]
+	e.Transport.Params = maps.Clone(e.Transport.Params)
+	e.Transport.Params[ParamFP] = bundle.Text("edge")
+	e.Transport.Params["fingerprint"] = bundle.Text("ios")
+	e.Transport.Params["client-fingerprint"] = bundle.Text("qq")
+	v.Entries[rv] = e
+
+	want := must(Subscribe(&v, creds))
+	for range 20 {
+		got := must(Subscribe(&v, creds))
+		if !slices.Equal(got.Skipped, want.Skipped) {
+			t.Fatalf("non-deterministic Skipped: got %q, want %q", got.Skipped, want.Skipped)
+		}
 	}
 }

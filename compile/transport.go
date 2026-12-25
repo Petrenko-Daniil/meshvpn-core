@@ -26,7 +26,7 @@ const (
 	ParamNetwork  = "network"  // "xhttp" selects VLESS + XHTTP
 	ParamPath     = "path"     // XHTTP path
 	ParamMode     = "mode"     // XHTTP mode: "stream-up" or "packet-up"
-	ParamFP       = "fp"       // uTLS fingerprint for third-party clients, default "chrome"
+	ParamFP       = "fp"       // uTLS client fingerprint, default "chrome" for REALITY
 	ParamObfs     = "obfs"     // Hysteria2 obfuscation: "" or "salamander"
 	ParamMTU      = "mtu"      // AWG MTU, default DefaultMTU
 	ParamDNS      = "dns"      // AWG tunnel DNS resolver IP literal(s), comma-separated; optional
@@ -106,6 +106,73 @@ func classify(protocol string, params map[string]bundle.Scalar) (node.TransportK
 // kindOf classifies a projected bundle.Transport.
 func kindOf(t bundle.Transport) (node.TransportKind, creds.Protocol, error) {
 	return classify(t.Protocol, t.Params)
+}
+
+// realityFingerprints are the uTLS presets verified to complete a REALITY
+// handshake against the pinned Xray (engine/meshbox xray_utls_test.go, commit
+// b1c3264). edge, qq, ios, 360 and android fail there and are refused. Empty
+// means DefaultFP. random and randomized are accepted, but uTLS may pick any
+// preset, including the failing ones, so they are not guaranteed to work.
+var realityFingerprints = []string{
+	"chrome", "chrome_155", "chrome_psk", "chrome_psk_shuffle",
+	"chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk",
+	"firefox", "safari", "random", "randomized",
+}
+
+// ValidRealityFingerprint reports whether fp may be used with REALITY: one of
+// realityFingerprints, or empty (DefaultFP). Used by meshctl and when
+// compiling client configurations.
+func ValidRealityFingerprint(fp string) bool {
+	return fp == "" || slices.Contains(realityFingerprints, fp)
+}
+
+// realityFingerprintErr returns an errSkip-wrapped error for an invalid
+// ParamFP on a VLESS REALITY endpoint.
+func realityFingerprintErr(kind node.TransportKind, params map[string]bundle.Scalar) error {
+	if kind != node.RealityVision && kind != node.XHTTP {
+		return nil
+	}
+	v, present := params[ParamFP]
+	if !present {
+		return nil
+	}
+	fp, ok := v.Value().(string)
+	if !ok {
+		return fmt.Errorf("%w: reality fingerprint must be text", errSkip)
+	}
+	if !ValidRealityFingerprint(fp) {
+		return fmt.Errorf("%w: reality fingerprint %q is not verified with REALITY (use one of %s)",
+			errSkip, fp, strings.Join(realityFingerprints, ", "))
+	}
+	return nil
+}
+
+// Client-projected TransportProfile parameter whitelists (spec/bundle §4.2.2,
+// client/pathconf, compile/sub*.go). Unknown keys, fingerprint aliases, and
+// server-only parameters (such as Reality dest) are never emitted to ClientView.
+var (
+	realityVisionClientKeys = []string{ParamSecurity, ParamSNI, ParamFlow}
+	xhttpClientKeys         = []string{ParamNetwork, ParamSecurity, ParamSNI, ParamPath, ParamMode}
+	hysteria2ClientKeys     = []string{ParamSNI, ParamObfs}
+	awgClientKeys           = []string{ParamDNS}
+)
+
+func pickParams(src map[string]bundle.Scalar, keys ...string) map[string]bundle.Scalar {
+	dst := make(map[string]bundle.Scalar, len(keys)+2)
+	for _, k := range keys {
+		if v, ok := src[k]; ok {
+			dst[k] = v
+		}
+	}
+	return dst
+}
+
+func addRealityClientParams(dst map[string]bundle.Scalar, n *Node, src map[string]bundle.Scalar) {
+	if fp := text(src, ParamFP); fp != "" {
+		dst[ParamFP] = bundle.Text(fp)
+	}
+	dst[ParamPBK] = bundle.Bytes(n.Reality.PublicKey)
+	dst[ParamSID] = bundle.Bytes(n.Reality.ShortIDs[0])
 }
 
 // obfsNames maps lowercase obfs parameter names to AWGObfs fields.
@@ -258,41 +325,43 @@ func serverParams(n *Node, kind node.TransportKind, params map[string]bundle.Sca
 	return tp, nil
 }
 
-// clientParams builds the projected bundle.Transport of an endpoint: the
-// profile parameters without server-only ones, plus the node's public
-// parameters.
+// clientParams builds the projected bundle.Transport of an endpoint: only the
+// whitelisted client-facing profile parameters plus the node's public
+// parameters. Server-only parameters (such as Reality dest) and unknown keys
+// never reach the client output.
 func clientParams(n *Node, kind node.TransportKind, protocol string, params map[string]bundle.Scalar) (bundle.Transport, error) {
 	if _, err := serverParams(n, kind, params); err != nil {
 		return bundle.Transport{}, err
 	}
-	p := maps.Clone(params)
-	if p == nil {
-		p = map[string]bundle.Scalar{}
+	if err := realityFingerprintErr(kind, params); err != nil {
+		return bundle.Transport{}, err
 	}
-	delete(p, ParamDest)
+	var p map[string]bundle.Scalar
 	switch kind {
-	case node.RealityVision, node.XHTTP:
-		p[ParamPBK] = bundle.Bytes(n.Reality.PublicKey)
-		p[ParamSID] = bundle.Bytes(n.Reality.ShortIDs[0])
+	case node.RealityVision:
+		p = pickParams(params, realityVisionClientKeys...)
+		addRealityClientParams(p, n, params)
+	case node.XHTTP:
+		p = pickParams(params, xhttpClientKeys...)
+		addRealityClientParams(p, n, params)
 	case node.Hysteria2:
+		p = pickParams(params, hysteria2ClientKeys...)
 		p[ParamPin] = bundle.Bytes(n.Hysteria2.CertSHA256)
 		if len(n.Hysteria2.PublicKey) > 0 {
 			p[ParamSPKI] = bundle.Bytes(n.Hysteria2.PublicKey)
 		}
 	case node.AmneziaWG:
+		p = pickParams(params, awgClientKeys...)
 		p[ParamPBK] = bundle.Bytes(n.AWG.PublicKey)
 		mtu, _ := mtuOf(params)
 		p[ParamMTU] = bundle.Uint(uint64(mtu))
 		// The obfuscation parameters come from Node.awg.obfs only (the server
 		// side, serverParams, never reads them from the profile): a profile
 		// value must not reach clients.
-		for k := range p {
-			if slices.Contains(obfsNames, strings.ToLower(k)) {
-				delete(p, k)
-			}
-		}
 		obfs, _ := parseObfs(n.AWG.Obfs)
 		maps.Copy(p, obfsParams(obfs))
+	default:
+		p = map[string]bundle.Scalar{}
 	}
 	return bundle.Transport{Protocol: protocol, Params: p}, nil
 }

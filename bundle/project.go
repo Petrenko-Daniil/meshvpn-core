@@ -3,6 +3,7 @@ package bundle
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"slices"
 )
 
@@ -34,6 +35,12 @@ type ModelNode struct {
 	// reached (a gateway logical exit, README §4.2.3): the node is kept only
 	// in views where Via is an entry node.
 	Via []byte
+	// NoIdentity, when true, marks a node without a valid overlay address that
+	// stays in the model only so its public endpoints participate in
+	// bucket-boundary checks (ProbeSink foreign-address rejection and
+	// other-bucket edge isolation); it is never projected into LogicalNode or
+	// EntryPoint.
+	NoIdentity bool
 }
 
 // ModelEndpoint is a public endpoint; it is issued only to devices of its
@@ -44,6 +51,10 @@ type ModelEndpoint struct {
 	Address   []byte
 	Port      uint16
 	Transport Transport
+	// Filtered, when true, marks an endpoint excluded from client output (for
+	// example an unserved protocol or invalid client parameters) while keeping
+	// its address and bucket in the full model for bucket-boundary checks.
+	Filtered bool
 }
 
 // ModelEdge is a raw measured edge; Link is the node-only link transport and
@@ -82,7 +93,9 @@ func Project(m *Model, variant Variant, deviceID, bucket []byte) (*ClientView, e
 	if len(bucket) == 0 {
 		return nil, fmt.Errorf("bundle: empty bucket")
 	}
-	// 1-2. entries of this bucket and the entry nodes.
+	// 1-2. entries of this bucket and the entry nodes; bucket-boundary sets
+	// (foreign addresses and other-bucket entry nodes) include filtered
+	// endpoints and no-identity nodes from the full model.
 	entries := []EntryPoint{}
 	entryNodes := map[string]bool{}
 	otherEntries := map[string]bool{}
@@ -90,12 +103,14 @@ func Project(m *Model, variant Variant, deviceID, bucket []byte) (*ClientView, e
 	for _, n := range m.Nodes {
 		for _, p := range n.Public {
 			if len(p.Bucket) > 0 && bytes.Equal(p.Bucket, bucket) {
-				entries = append(entries, EntryPoint{
-					Ref: clone(p.Ref), Node: clone(n.Ref), Bucket: clone(p.Bucket),
-					Address: clone(p.Address), Port: p.Port, Transport: cloneTransport(p.Transport),
-				})
-				entryNodes[string(n.Ref)] = true
-			} else {
+				if !n.NoIdentity && !p.Filtered {
+					entries = append(entries, EntryPoint{
+						Ref: clone(p.Ref), Node: clone(n.Ref), Bucket: clone(p.Bucket),
+						Address: clone(p.Address), Port: p.Port, Transport: cloneTransport(p.Transport),
+					})
+					entryNodes[string(n.Ref)] = true
+				}
+			} else if len(p.Address) > 0 {
 				foreign = append(foreign, p.Address)
 			}
 		}
@@ -105,8 +120,9 @@ func Project(m *Model, variant Variant, deviceID, bucket []byte) (*ClientView, e
 			continue
 		}
 		for _, p := range n.Public {
-			if len(p.Bucket) > 0 {
+			if len(p.Bucket) > 0 && !bytes.Equal(p.Bucket, bucket) {
 				otherEntries[string(n.Ref)] = true
+				break
 			}
 		}
 	}
@@ -133,11 +149,16 @@ func Project(m *Model, variant Variant, deviceID, bucket []byte) (*ClientView, e
 	keep := map[string]bool{}
 	if variant == VariantLogical {
 		for _, n := range m.Nodes {
+			if n.NoIdentity {
+				continue
+			}
 			keep[string(n.Ref)] = n.Via == nil || entryNodes[string(n.Via)]
 		}
 	} else {
-		for k := range entryNodes {
-			keep[k] = true
+		for _, n := range m.Nodes {
+			if !n.NoIdentity && entryNodes[string(n.Ref)] {
+				keep[string(n.Ref)] = true
+			}
 		}
 		for _, p := range paths {
 			keep[string(p.Exit)] = true
@@ -145,7 +166,7 @@ func Project(m *Model, variant Variant, deviceID, bucket []byte) (*ClientView, e
 	}
 	nodes := []LogicalNode{}
 	for _, n := range m.Nodes {
-		if !keep[string(n.Ref)] {
+		if n.NoIdentity || !keep[string(n.Ref)] {
 			continue
 		}
 		ln := LogicalNode{Ref: clone(n.Ref), Overlay: clone(n.Overlay), Region: n.Region, Caps: n.Caps,
@@ -202,9 +223,11 @@ func Project(m *Model, variant Variant, deviceID, bucket []byte) (*ClientView, e
 		ps := *m.ProbeSink
 		ps.Address = clone(ps.Address)
 		ps.Paths = slices.Clone(ps.Paths)
-		for _, a := range foreign {
-			if len(ps.Address) > 0 && bytes.Equal(a, ps.Address) {
-				return nil, fmt.Errorf("bundle: probe sink address %x is a public address outside bucket %q", a, bucket)
+		if len(ps.Address) > 0 {
+			for _, a := range foreign {
+				if sameAddrBytes(a, ps.Address) {
+					return nil, fmt.Errorf("bundle: probe sink address %x is a public address outside bucket %q", a, bucket)
+				}
 			}
 		}
 		v.ProbeSink = &ps
@@ -217,6 +240,15 @@ func Project(m *Model, variant Variant, deviceID, bucket []byte) (*ClientView, e
 		return nil, fmt.Errorf("bundle: projected view: %w", err)
 	}
 	return v, nil
+}
+
+func sameAddrBytes(a, b []byte) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	aa, okA := netip.AddrFromSlice(a)
+	bb, okB := netip.AddrFromSlice(b)
+	return okA && okB && aa.Unmap() == bb.Unmap()
 }
 
 func clone(b []byte) []byte {

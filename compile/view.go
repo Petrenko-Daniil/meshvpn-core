@@ -40,10 +40,10 @@ type ViewInput struct {
 }
 
 // Model compiles the issuer's network model (bundle.Model, spec/bundle §9)
-// from st and in. Nodes without an overlay address have no logical identity
-// and are left out together with their endpoints; endpoints that DesiredNode
-// would skip are left out too, so a view never names an inbound that no
-// node serves.
+// from st and in. Nodes without an overlay address (NoIdentity) and endpoints
+// that DesiredNode would skip or that carry unusable client parameters
+// (Filtered) stay in the model so bundle.Project enforces bucket boundaries
+// over the full model before filtering them from the projected ClientView.
 func Model(st *State, in ViewInput) *bundle.Model {
 	return modelWithIndex(st, newIndex(st), in)
 }
@@ -56,6 +56,14 @@ func modelWithIndex(st *State, x *index, in ViewInput) *bundle.Model {
 	for i := range st.Nodes {
 		n := &st.Nodes[i]
 		if !n.Overlay.IsValid() {
+			if len(n.Endpoints) == 0 {
+				continue
+			}
+			mn := bundle.ModelNode{Ref: bytes.Clone(n.ID), NoIdentity: true}
+			for _, ep := range n.Endpoints {
+				mn.Public = append(mn.Public, filteredEndpoint(ep))
+			}
+			m.Nodes = append(m.Nodes, mn)
 			continue
 		}
 		mn := bundle.ModelNode{Ref: bytes.Clone(n.ID), Overlay: n.Overlay.AsSlice(), Region: n.Region, Tags: slices.Clone(n.Tags)}
@@ -65,6 +73,7 @@ func modelWithIndex(st *State, x *index, in ViewInput) *bundle.Model {
 		for _, ep := range n.Endpoints {
 			t, kind, ok := endpointTransport(x, n, ep)
 			if !ok {
+				mn.Public = append(mn.Public, filteredEndpoint(ep))
 				continue
 			}
 			if kind.Network() == node.NetworkUDP {
@@ -82,6 +91,17 @@ func modelWithIndex(st *State, x *index, in ViewInput) *bundle.Model {
 	}
 	gatewayModel(m, in.Gateway)
 	return m
+}
+
+func filteredEndpoint(ep Endpoint) bundle.ModelEndpoint {
+	var addr []byte
+	if ep.Address.IsValid() {
+		addr = ep.Address.AsSlice()
+	}
+	return bundle.ModelEndpoint{
+		Ref: bytes.Clone(ep.Ref), Bucket: bytes.Clone(ep.Bucket),
+		Address: addr, Port: ep.Port, Filtered: true,
+	}
 }
 
 func endpointTransport(x *index, n *Node, ep Endpoint) (bundle.Transport, node.TransportKind, bool) {

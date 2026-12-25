@@ -30,7 +30,7 @@ func TestBackupRestoreVerifiesAndRestoresWorkspace(t *testing.T) {
 	if err := RestoreState(backup, target, pass, nil); err == nil {
 		t.Fatal("existing target overwritten")
 	}
-	data, err := os.ReadFile(backup)
+	data, err := os.ReadFile(backup) //nolint:gosec // test temp dir
 	if err != nil {
 		t.Fatal(err)
 	}

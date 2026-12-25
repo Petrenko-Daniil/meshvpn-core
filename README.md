@@ -2,6 +2,10 @@
 
 Deterministic control plane of MeshVPN: authority chain, op log, credentials, sync, bundles, the path-selection kernel, the node contract, the deterministic simulator, meshctl and meshd.
 
+### Operator state backups
+
+Protect the meshctl state directory with an encrypted backup before key rotation or recovery: `meshctl --state-dir STATE --passphrase-file PASSPHRASE_FILE backup --out BACKUP`. Store the backup and passphrase separately. Restore into a new directory with `meshctl --state-dir NEW_STATE --passphrase-file PASSPHRASE_FILE restore --in BACKUP`; restore authenticates the archive and verifies the workspace and saved keys before installing it. A backup contains the local operator keys, configuration, and oplog. The restore destination must not already exist.
+
 This repository is a component of [MeshVPN](https://github.com/Petrenko-Daniil/meshvpn) and is
 checked out there as the `core/` submodule. It is built and tested from the umbrella
 repository (Go workspace, shared Makefile and CI):

@@ -88,7 +88,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	sourcePeriodSec := fs.Uint64("source-period-sec", 0, "source budget window in seconds (default: 2592000)")
 	exitTrust := fs.Int("exit-trust", -1, "exit trust level 0..100 (optional)")
 	allowInsecure := fs.Bool("allow-insecure-tls", false, "allow endpoints with TLS verification disabled")
-	secretGen := fs.Uint64("secret-gen", 0, "secret generation g of extsub_secret[g]")
+	secretGen := fs.Uint64("secret-gen", 0, "override the local secret generation for extsub_secret[g]")
 	var tagsFlag stringSliceFlag
 	fs.Var(&tagsFlag, "tag", "resource tag [a-z0-9._:-]{1,64} (repeatable or comma-separated)")
 	fs.Usage = func() {
@@ -156,6 +156,9 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 		return err
 	}
 
+	if !visited["secret-gen"] {
+		*secretGen = w.Config.Rotation.SecretGen
+	}
 	var forbidden []netip.Prefix
 	if w.Config.OverlayPrefix != "" {
 		if pfx, pErr := netip.ParsePrefix(w.Config.OverlayPrefix); pErr == nil {

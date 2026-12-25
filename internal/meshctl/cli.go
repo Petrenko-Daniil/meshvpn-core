@@ -268,7 +268,7 @@ Commands:
   backup            Create an encrypted backup of the operator state directory
   restore           Verify and restore an encrypted operator state backup
   key               Manage trust-chain and local signing keys (list, add, revoke, grant-res)
-  authority         Manage configured authority endpoints, list, and secrets (list, add, remove, publish, secrets)
+  authority         Manage endpoints, publish the list, or export and rotate authority secrets
   profile           Manage transport profiles (add)
   node              Manage network nodes (add)
   user              Manage users (add)
@@ -1157,13 +1157,18 @@ func (a *App) cmdAuthorityPublish(ctx context.Context, g *globalOpts, args []str
 }
 
 type exportedAuthoritySecrets struct {
-	Version         uint8  `json:"version"`
-	NetworkID       string `json:"network_id"`
-	SecretGen       uint64 `json:"secret_gen"`
-	CredSecretHex   string `json:"cred_secret_hex"`
-	PseudoSecretHex string `json:"pseudo_secret_hex"`
-	SubSecretHex    string `json:"sub_secret_hex"`
-	ExtsubSecretHex string `json:"extsub_secret_hex"`
+	GRotatedAt          uint64 `json:"g_rotated_at_unix,omitempty"`
+	GGrace              uint64 `json:"g_grace_sec,omitempty"`
+	PrevCredSecretHex   string `json:"prev_cred_secret_hex,omitempty"`
+	PrevSubSecretHex    string `json:"prev_sub_secret_hex,omitempty"`
+	PrevExtsubSecretHex string `json:"prev_extsub_secret_hex,omitempty"`
+	Version             uint8  `json:"version"`
+	NetworkID           string `json:"network_id"`
+	SecretGen           uint64 `json:"secret_gen"`
+	CredSecretHex       string `json:"cred_secret_hex"`
+	PseudoSecretHex     string `json:"pseudo_secret_hex"`
+	SubSecretHex        string `json:"sub_secret_hex"`
+	ExtsubSecretHex     string `json:"extsub_secret_hex"`
 }
 
 // String redacts all secret fields.
@@ -1175,17 +1180,21 @@ func (s exportedAuthoritySecrets) String() string {
 func (s exportedAuthoritySecrets) GoString() string { return s.String() }
 
 func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
+	if len(args) > 0 && args[0] == "rotate" {
+		return a.cmdRotateSecrets(g, args[1:])
+	}
+	const usage = "meshctl authority secrets export --out FILE [--secret-gen G]\n       meshctl authority secrets rotate [--grace-sec SECONDS]"
 	if len(args) == 0 || args[0] != "export" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl authority secrets export --out FILE [--secret-gen 0]")
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: "+usage)
 			return nil
 		}
-		return &exitCodeError{code: 2, msg: "usage: meshctl authority secrets export --out FILE [--secret-gen 0]"}
+		return &exitCodeError{code: 2, msg: "usage: " + usage}
 	}
 	fs := flag.NewFlagSet("meshctl authority secrets export", flag.ContinueOnError)
 	g.register(fs)
 	outPath := fs.String("out", "", "output file path (required; written with mode 0600)")
-	secretGen := fs.Uint64("secret-gen", 0, "secret generation g to derive")
+	secretGen := fs.Uint64("secret-gen", 0, "override the local secret generation for this file")
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
 	}
@@ -1219,9 +1228,14 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer zeroBytes(owner.MasterSecret)
-	defer zeroBytes(owner.RootSeed)
+	defer zeroOwnerSecrets(owner)
+	if owner.NetworkID != hex.EncodeToString(netID[:]) {
+		return errors.New("owner key belongs to a different network")
+	}
 
+	if !visitedFlags(fs)["secret-gen"] {
+		*secretGen = w.Config.Rotation.SecretGen
+	}
 	credSec, err := creds.CredSecret(owner.MasterSecret, netID[:], *secretGen)
 	if err != nil {
 		return fmt.Errorf("derive cred_secret: %w", err)
@@ -1254,6 +1268,9 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 		PseudoSecretHex: hex.EncodeToString(pseudoSec),
 		SubSecretHex:    hex.EncodeToString(subSec),
 		ExtsubSecretHex: hex.EncodeToString(extsubSec),
+	}
+	if err := doc.addRotation(w, owner.MasterSecret, netID[:]); err != nil {
+		return err
 	}
 	payload, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -1820,10 +1837,10 @@ func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 	g.register(fs)
 	devHex := fs.String("device", "", "device_id hex from 'meshctl device add' (required)")
 	outPath := fs.String("out", "", "also write the invite JSON to this file (mode 0600)")
-	secretGen := fs.Uint64("secret-gen", 0, "secret generation g of the bundle_token (the one exported to authorities)")
+	secretGen := fs.Uint64("secret-gen", 0, "override the local secret generation for this invite")
 	webPKI := fs.Bool("webpki", false, "mark authorities without a pinned key as CA-verified (webpki) instead of failing")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl device invite --device <hex> [--out FILE] [--secret-gen 0] [--webpki]")
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl device invite --device <hex> [--out FILE] [--secret-gen G] [--webpki]")
 		_, _ = fmt.Fprintln(a.Stderr, "Prints the meshvpn-invite: URI for 'meshvpn enroll'. The invite carries the device's bundle_token: treat it as a secret.")
 		fs.PrintDefaults()
 	}
@@ -1882,8 +1899,10 @@ func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer zeroBytes(owner.MasterSecret)
-	defer zeroBytes(owner.RootSeed)
+	defer zeroOwnerSecrets(owner)
+	if !visitedFlags(fs)["secret-gen"] {
+		*secretGen = w.Config.Rotation.SecretGen
+	}
 	subSec, err := creds.SubSecret(owner.MasterSecret, netID[:], *secretGen)
 	if err != nil {
 		return fmt.Errorf("derive sub_secret: %w", err)
@@ -2070,6 +2089,7 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	}
 
 	raw, err := a.Exporter.ExportBundle(ctx, BundleExportRequest{
+		Rotation:    w.Config.Rotation,
 		NetworkID:   netID,
 		Audience:    bundle.Audience{Kind: audKind, ID: audID},
 		ChainAUMs:   aums,
@@ -2171,6 +2191,7 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 		nowSec = uint64(now / 1000)
 	}
 	raw, err := a.Exporter.ExportSubscription(ctx, SubExportRequest{
+		SecretGen:  w.Config.Rotation.SecretGen,
 		NetworkID:  netID,
 		UserID:     userID,
 		DeviceID:   deviceID,
@@ -2265,6 +2286,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 		"network_id":   hex.EncodeToString(netID[:]),
 		"network_name": w.Config.NetworkName,
 		"local_head":   hex.EncodeToString(head[:]),
+		"rotation":     w.Config.Rotation,
 		"local_ops":    hex.EncodeToString(opsDig[:]),
 		"op_count":     opCount,
 		"active_admin": w.Config.ActiveAdmin,
@@ -2278,6 +2300,8 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 	} else {
 		_, _ = fmt.Fprintf(a.Stdout, "Network: %s (%x)\n", w.Config.NetworkName, netID[:])
 		_, _ = fmt.Fprintf(a.Stdout, "Local:   chain_head=%x ops_digest=%x ops=%d\n", head[:], opsDig[:], opCount)
+		r := w.Config.Rotation
+		_, _ = fmt.Fprintf(a.Stdout, "Local secret generation %d (rotated at %d, grace %d seconds)\n", r.SecretGen, r.GRotatedAt, r.GGrace)
 		if len(statuses) > 0 {
 			_, _ = fmt.Fprintln(a.Stdout, "Authorities:")
 			for _, st := range statuses {

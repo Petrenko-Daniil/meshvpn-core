@@ -16,6 +16,9 @@ type (
 	// CompileExporter implements Exporter using core/compile and core/bundle.
 	CompileExporter = internal.CompileExporter
 
+	// SecretRotation is the local issuer generation and grace window.
+	SecretRotation = internal.SecretRotation
+
 	// BundleExportRequest carries the inputs needed to build and sign a NetworkBundle.
 	BundleExportRequest = internal.BundleExportRequest
 

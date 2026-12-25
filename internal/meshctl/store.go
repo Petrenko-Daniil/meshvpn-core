@@ -49,6 +49,7 @@ type AuthorState struct {
 
 // Config is persisted at <stateDir>/config.json (mode 0600).
 type Config struct {
+	Rotation      SecretRotation         `json:"rotation,omitzero"`
 	Version       uint8                  `json:"version"`
 	NetworkID     string                 `json:"network_id"`
 	NetworkName   string                 `json:"network_name"`
@@ -106,6 +107,9 @@ func OpenWorkspace(dir string, nowFn func() int64, rnd io.Reader) (*Workspace, e
 	}
 	if cfg.Version != 1 {
 		return nil, fmt.Errorf("unsupported config version %d", cfg.Version)
+	}
+	if err := cfg.Rotation.validate(); err != nil {
+		return nil, err
 	}
 	if cfg.Authors == nil {
 		cfg.Authors = map[string]AuthorState{}

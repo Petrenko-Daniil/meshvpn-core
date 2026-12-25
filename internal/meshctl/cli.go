@@ -215,6 +215,16 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 
 	cmd, rest := rem[0], rem[1:]
 	switch cmd {
+	case "version", "help", "backup", "restore":
+		// No state is modified here, or restore creates its own target directory.
+	default:
+		unlock, err := lockStateForCommand(&g, cmd)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	switch cmd {
 	case "version":
 		_, _ = fmt.Fprintln(a.Stdout, version.String("meshctl"))
 		return nil
@@ -255,6 +265,23 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 		a.printRootHelp()
 		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown command %q", cmd)}
 	}
+}
+
+// lockStateForCommand holds the state-directory lock for the whole command.
+// Each mutating command loads config.json and oplog state, then saves them, so
+// a concurrent meshctl run could otherwise overwrite the other's update.
+func lockStateForCommand(g *globalOpts, cmd string) (func(), error) {
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return nil, err
+	}
+	// Without a directory there is nothing to lock: init creates it itself, and
+	// other commands report the missing workspace. Two fresh inits racing for a
+	// new directory are not serialized by this lock.
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return func() {}, nil
+	}
+	return lockStateDir(dir)
 }
 
 func (a *App) printRootHelp() {

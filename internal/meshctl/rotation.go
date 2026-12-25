@@ -38,12 +38,14 @@ func (r SecretRotation) inGrace(now int64) bool {
 func (a *App) cmdRotateSecrets(g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl authority secrets rotate", flag.ContinueOnError)
 	g.register(fs)
-	grace := fs.Uint64("grace-sec", 0, "seconds to accept the previous generation (default immediate cutover)")
+	grace := fs.Uint64("grace-sec", 0, "seconds to accept the previous generation (default immediate cutover; use 0 to remove a compromised or decommissioned device)")
+	secretGen := fs.Uint64("secret-gen", 0, "target generation, greater than the current one (default current+1)")
+	force := fs.Bool("force", false, "rotate while the previous generation is still in its grace window (it is then not exported)")
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
 		return err
 	}
-	if fs.NArg() != 0 || *grace > math.MaxInt64 {
-		return &exitCodeError{code: 2, msg: "usage: meshctl authority secrets rotate [--grace-sec 0..9223372036854775807]"}
+	if fs.NArg() != 0 || *grace > math.MaxInt64 || *secretGen > math.MaxInt64 {
+		return &exitCodeError{code: 2, msg: "usage: meshctl authority secrets rotate [--grace-sec 0..9223372036854775807] [--secret-gen N] [--force]"}
 	}
 	dir, err := g.resolvedStateDir()
 	if err != nil {
@@ -57,8 +59,13 @@ func (a *App) cmdRotateSecrets(g *globalOpts, args []string) error {
 	if now < 0 || now > hlc.MaxPhysical || uint64(now/1000) < w.Config.Rotation.GRotatedAt {
 		return errors.New("invalid clock or time before last rotation")
 	}
-	if w.Config.Rotation.SecretGen == math.MaxInt64 {
+	cur := w.Config.Rotation
+	if cur.SecretGen == math.MaxInt64 {
 		return errors.New("secret generation exhausted")
+	}
+	if cur.inGrace(now/1000) && !*force {
+		return fmt.Errorf("generation %d is still in its grace window (until unix time %d); rotating now would drop it before it is exported. Export and install the current generation first, or pass --force",
+			cur.SecretGen, cur.GRotatedAt+cur.GGrace)
 	}
 	pass, err := g.resolvePassphrase()
 	if err != nil {
@@ -95,7 +102,15 @@ func (a *App) cmdRotateSecrets(g *globalOpts, args []string) error {
 		return errors.New("owner, config and chain network IDs must match")
 	}
 
-	next := SecretRotation{SecretGen: w.Config.Rotation.SecretGen + 1, GRotatedAt: uint64(now / 1000), GGrace: *grace}
+	next := SecretRotation{SecretGen: cur.SecretGen + 1, GRotatedAt: uint64(now / 1000), GGrace: *grace}
+	if visitedFlags(fs)["secret-gen"] {
+		// After restoring an old backup, or when a generation was exported by other means,
+		// the local counter can lag behind what was deployed. Reusing a generation reuses keys.
+		if *secretGen <= cur.SecretGen {
+			return fmt.Errorf("--secret-gen %d must be greater than the current generation %d", *secretGen, cur.SecretGen)
+		}
+		next.SecretGen = *secretGen
+	}
 	_, stale := externalGenerations(st, next.SecretGen)
 	w.Config.Rotation = next
 	if err := w.SaveConfig(); err != nil {
@@ -124,9 +139,7 @@ func externalGenerations(st *oplog.State, gen uint64) (previous, stale bool) {
 		default:
 			continue
 		}
-		if _, ok := fields[field]; !ok {
-			continue
-		}
+		// An absent secret_gen counts as generation 0, as in res_cli.go.
 		g := fieldUintOr(fields, field, 0)
 		if g < gen {
 			previous = previous || gen-g == 1

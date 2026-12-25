@@ -28,6 +28,9 @@ func BackupState(dir, output string, rnd io.Reader, passphrase []byte) error {
 		if path == dir {
 			return nil
 		}
+		if filepath.Dir(path) == dir && filepath.Base(path) == stateLockName {
+			return nil // runtime lock file, not state
+		}
 		info, err := entry.Info()
 		if err != nil {
 			return err

@@ -25,10 +25,28 @@ allows one hour. Omitting `--grace-sec` cuts over immediately. Only the precedin
 generation can overlap. AWG switches immediately even during grace. Devices that miss
 the refresh window need a new device bundle. Refresh third-party subscription URLs too.
 
+To remove a compromised or decommissioned device, rotate with `--grace-sec 0`. During a
+grace window the previous generation is still accepted, so the removed device would keep
+working until the window ends. For
+Shadowsocks-2022 (SS-2022) inbounds, grace does not give an overlap: an inbound holds one
+identity PSK (`iPSK`, ADR-0019) derived from the current generation only, so clients
+with subscriptions from the previous generation fail until they refresh them, even
+during `--grace-sec`. Plan the refresh of SS-2022 subscriptions before you rotate.
+
+Rotation refuses to run while the previous generation is still in its grace window,
+so a retry after a failed export cannot drop a generation that was never exported.
+Pass `--force` only if you accept that. Then export the current generation first.
+
 The v0 oplog has no `RotateSecret` operation. Securely install the exported 0600 file
 on each remaining authority and restart it. For a compromised authority, revoke its
 issuer and node separately and exclude it from distribution. Retry `export` with a
 fresh filename if needed. Repeating `rotate` advances the generation again.
+
+Use `--secret-gen N` to set the target generation explicitly; N must be greater than the
+current one. After restoring an old backup, or if a generation was exported earlier by
+other means, pass `--secret-gen` higher than any generation ever deployed. Reusing a
+generation reuses its keys. Grace then covers generation N−1 only, which may never have
+been deployed.
 
 Back up the updated workspace. After grace, export and install again to remove previous
 credential and subscription secrets from disk. The previous external subscription key

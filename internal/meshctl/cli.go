@@ -591,7 +591,10 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	authIssuer := fs.Bool("authority-issuer", false, "shortcut for authority issuer key (role=service, weight=0, scopes=awg:lease,bundle:issue)")
 	rootShortcut := fs.Bool("root", false, "shortcut for a new root key (role=root, weight=100, scopes=bundle:issue,chain:*); "+
 		"rotate the root key by adding one of these and then running 'meshctl key revoke' on the old root once the new one is distributed "+
-		"(CONTROL_PLANE.md §3: public keys rotate via AddKey + RemoveKey, never UpdateKey)")
+		"(CONTROL_PLANE.md §3: public keys rotate via AddKey + RemoveKey, never UpdateKey). "+
+		"WARNING: chain-mutating commands (key add/revoke, grant-res) always sign with this workspace's owner.key; "+
+		"once the old root is revoked there is no CLI path yet to sign with the new root's own saved key material instead, "+
+		"so this workspace cannot make any further chain mutation until that tooling exists (CONTROL_PLANE.md §7)")
 	setActive := fs.Bool("set-active", false, "set newly generated admin key as active_admin")
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
 		return err
@@ -637,6 +640,13 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 				}
 			}
 		}
+		if role == chain.RoleRoot && !*rootShortcut && !slices.Contains(scopes, "chain:*") {
+			return &exitCodeError{code: 2, msg: "key add: --role root without the chain:* scope cannot act as root " +
+				"(pass --scopes including chain:*, or use --root for the standard root shortcut)"}
+		}
+	}
+	if role == chain.RoleRoot && *setActive {
+		return &exitCodeError{code: 2, msg: "key add: --set-active cannot be used with a root key (active_admin selects the op-level admin signer, not root)"}
 	}
 
 	dir, err := g.resolvedStateDir()

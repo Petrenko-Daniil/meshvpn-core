@@ -62,7 +62,11 @@ func TestKeyAddRejectsBadInput(t *testing.T) {
 		"public key not hex":  {"key", "add", "--public-key", strings.Repeat("z", 64)},
 		"public key short":    {"key", "add", "--public-key", "abcd"},
 		"public key zero":     {"key", "add", "--public-key", zeroPub},
-		"set-active external": {"key", "add", "--public-key", zeroPub, "--set-active"},
+		"set-active external":        {"key", "add", "--public-key", zeroPub, "--set-active"},
+		"root authority-issuer excl": {"key", "add", "--root", "--authority-issuer"},
+		"bare role root no scope":    {"key", "add", "--role", "root"},
+		"bare role root set-active":  {"key", "add", "--role", "root", "--scopes", "chain:*", "--set-active"},
+		"root shortcut set-active":   {"key", "add", "--root", "--set-active"},
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -143,6 +147,52 @@ func TestKeyAddServiceAndIssuerAndActive(t *testing.T) {
 	}
 	if !strings.EqualFold(w.Config.ActiveAdmin, active.KeyID) {
 		t.Fatalf("active_admin = %s, want %s", w.Config.ActiveAdmin, active.KeyID)
+	}
+}
+
+func TestKeyAddRootVariants(t *testing.T) {
+	stateDir, _ := initKeysTestState(t)
+	nowMs := int64(1_700_000_002_000)
+
+	// --root shortcut produces a usable root key: weight 100, chain:* scope.
+	out, errOut, err := runCLI(t, nowMs, nil, "--state-dir", stateDir, "--json", "key", "add", "--root", "--label", "root-2")
+	if err != nil {
+		t.Fatalf("root shortcut key add: %v\n%s", err, errOut)
+	}
+	var rootShortcut struct {
+		KeyID string `json:"key_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &rootShortcut); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := LoadAdminKey(stateDir, rootShortcut.KeyID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Weight != 100 || !strings.Contains(strings.Join(rec.Scopes, ","), "chain:*") {
+		t.Fatalf("root shortcut weight=%d scopes=%v", rec.Weight, rec.Scopes)
+	}
+	nowMs += 1000
+
+	// --role root (no --root shortcut) with an explicit chain:* scope is
+	// also accepted, and stores the scope the caller asked for.
+	out, errOut, err = runCLI(t, nowMs, nil, "--state-dir", stateDir, "--json",
+		"key", "add", "--role", "root", "--scopes", "chain:*", "--weight", "50", "--label", "root-3")
+	if err != nil {
+		t.Fatalf("bare role root key add: %v\n%s", err, errOut)
+	}
+	var bareRoot struct {
+		KeyID string `json:"key_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &bareRoot); err != nil {
+		t.Fatal(err)
+	}
+	rec2, err := LoadAdminKey(stateDir, bareRoot.KeyID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec2.Weight != 50 || strings.Join(rec2.Scopes, ",") != "chain:*" {
+		t.Fatalf("bare role root weight=%d scopes=%v", rec2.Weight, rec2.Scopes)
 	}
 }
 

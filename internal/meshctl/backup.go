@@ -28,7 +28,11 @@ func BackupState(dir, output string, rnd io.Reader, passphrase []byte) error {
 		if path == dir {
 			return nil
 		}
-		if filepath.Dir(path) == dir && filepath.Base(path) == stateLockName {
+		rel, relErr := filepath.Rel(dir, path)
+		if relErr != nil {
+			return relErr
+		}
+		if rel == stateLockName {
 			return nil // runtime lock file, not state
 		}
 		info, err := entry.Info()
@@ -43,10 +47,6 @@ func BackupState(dir, output string, rnd io.Reader, passphrase []byte) error {
 		}
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("state contains non-regular file %s", path)
-		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil {
-			return err
 		}
 		f, err := os.Open(path) //nolint:gosec // path comes from walking the operator's own state directory
 		if err != nil {

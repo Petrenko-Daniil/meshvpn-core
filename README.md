@@ -53,6 +53,17 @@ credential and subscription secrets from disk. The previous external subscriptio
 is included while local sources or seat profiles still reference it. Replace affected
 sources and profiles before the next rotation. Authorities can read only two generations.
 
+Post-rotation runbook: deliver the exported `0600` `secrets_file` to every remaining
+authority and restart `meshd` (`SIGHUP` does not reload secrets); in `meshd`'s config,
+remove `authority.secret_gen` (so it reads the generation from `secrets_file`) or update it
+to match, otherwise `meshd` refuses to start with a conflict error. Keep clocks synchronized
+across the admin machine, authorities, and nodes so grace deadlines match and ops pass
+skew checks. `meshctl` currently has no command to re-encrypt an existing external
+subscription resource in place (`meshctl res` supports only `import`, `list`, `assign`,
+`release`, and `status`), so import a replacement with `meshctl res import` under the
+current generation (while new `meshctl res assign` leases already seal `profile_sealed`
+under the current generation).
+
 This repository is a component of [MeshVPN](https://github.com/Petrenko-Daniil/meshvpn) and is
 checked out there as the `core/` submodule. It is built and tested from the umbrella
 repository (Go workspace, shared Makefile and CI):

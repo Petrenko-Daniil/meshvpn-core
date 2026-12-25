@@ -67,6 +67,15 @@ func (a *App) cmdRotateSecrets(g *globalOpts, args []string) error {
 		return fmt.Errorf("generation %d is still in its grace window (until unix time %d); rotating now would drop it before it is exported. Export and install the current generation first, or pass --force",
 			cur.SecretGen, cur.GRotatedAt+cur.GGrace)
 	}
+	next := SecretRotation{SecretGen: cur.SecretGen + 1, GRotatedAt: uint64(now / 1000), GGrace: *grace}
+	if visitedFlags(fs)["secret-gen"] {
+		// After restoring an old backup, or when a generation was exported by other means,
+		// the local counter can lag behind what was deployed. Reusing a generation reuses keys.
+		if *secretGen <= cur.SecretGen {
+			return fmt.Errorf("--secret-gen %d must be greater than the current generation %d", *secretGen, cur.SecretGen)
+		}
+		next.SecretGen = *secretGen
+	}
 	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
@@ -102,15 +111,6 @@ func (a *App) cmdRotateSecrets(g *globalOpts, args []string) error {
 		return errors.New("owner, config and chain network IDs must match")
 	}
 
-	next := SecretRotation{SecretGen: cur.SecretGen + 1, GRotatedAt: uint64(now / 1000), GGrace: *grace}
-	if visitedFlags(fs)["secret-gen"] {
-		// After restoring an old backup, or when a generation was exported by other means,
-		// the local counter can lag behind what was deployed. Reusing a generation reuses keys.
-		if *secretGen <= cur.SecretGen {
-			return fmt.Errorf("--secret-gen %d must be greater than the current generation %d", *secretGen, cur.SecretGen)
-		}
-		next.SecretGen = *secretGen
-	}
 	_, stale := externalGenerations(st, next.SecretGen)
 	w.Config.Rotation = next
 	if err := w.SaveConfig(); err != nil {

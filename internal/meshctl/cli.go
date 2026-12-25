@@ -214,16 +214,11 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 	}
 
 	cmd, rest := rem[0], rem[1:]
-	switch cmd {
-	case "version", "help", "backup", "restore":
-		// No state is modified here, or restore creates its own target directory.
-	default:
-		unlock, err := lockStateForCommand(&g, cmd)
-		if err != nil {
-			return err
-		}
-		defer unlock()
+	unlock, err := lockStateForCommand(ctx, &g, cmd, rest)
+	if err != nil {
+		return err
 	}
+	defer unlock()
 	switch cmd {
 	case "version":
 		_, _ = fmt.Fprintln(a.Stdout, version.String("meshctl"))
@@ -256,9 +251,9 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 	case "sub":
 		return a.cmdSub(ctx, &g, rest)
 	case "sync":
-		return a.cmdSync(ctx, &g, rest)
+		return a.cmdSync(ctx, &g, rest, unlock)
 	case "status":
-		return a.cmdStatus(ctx, &g, rest)
+		return a.cmdStatus(ctx, &g, rest, unlock)
 	case "doctor":
 		return a.cmdDoctor(&g, rest)
 	default:
@@ -267,21 +262,180 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 	}
 }
 
-// lockStateForCommand holds the state-directory lock for the whole command.
-// Each mutating command loads config.json and oplog state, then saves them, so
-// a concurrent meshctl run could otherwise overwrite the other's update.
-func lockStateForCommand(g *globalOpts, cmd string) (func(), error) {
-	dir, err := g.resolvedStateDir()
+type stateLockMode uint8
+
+const (
+	lockNone stateLockMode = iota
+	lockShared
+	lockExclusive
+)
+
+// lockStateForCommand acquires an exclusive lock for mutating commands or a
+// shared lock for local read/backup commands. Commands that handle their own
+// directory creation (init) or target a new directory (restore) are excluded,
+// and status/sync release the shared lock before network I/O.
+func lockStateForCommand(ctx context.Context, g *globalOpts, cmd string, rest []string) (func(), error) {
+	mode := stateLockModeForCommand(cmd, rest)
+	if mode == lockNone {
+		return func() {}, nil
+	}
+	dir, err := resolvedStateDirForArgs(g, rest)
 	if err != nil {
 		return nil, err
 	}
-	// Without a directory there is nothing to lock: init creates it itself, and
-	// other commands report the missing workspace. Two fresh inits racing for a
-	// new directory are not serialized by this lock.
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		return func() {}, nil
 	}
-	return lockStateDir(dir)
+	return lockStateDirContext(ctx, dir, mode == lockExclusive)
+}
+
+func stateLockModeForCommand(cmd string, rest []string) stateLockMode {
+	if hasHelpArg(rest) {
+		return lockNone
+	}
+	switch cmd {
+	case "version", "help", "restore", "init":
+		return lockNone
+	case "backup", "doctor", "status":
+		return lockShared
+	case "sync":
+		if len(rest) > 0 && rest[0] == "push" {
+			return lockShared
+		}
+		return lockNone
+	case "sub":
+		if len(rest) > 0 && rest[0] == "export" {
+			return lockShared
+		}
+		return lockNone
+	case "bundle":
+		if len(rest) > 0 && rest[0] == "export" {
+			return lockExclusive
+		}
+		return lockNone
+	case "profile", "user":
+		if len(rest) > 0 && rest[0] == "add" {
+			return lockExclusive
+		}
+		return lockNone
+	case "node":
+		if len(rest) > 0 && (rest[0] == "add" || rest[0] == "revoke") {
+			return lockExclusive
+		}
+		return lockNone
+	case "key":
+		if len(rest) == 0 {
+			return lockNone
+		}
+		switch rest[0] {
+		case "list":
+			return lockShared
+		case "add", "revoke", "grant-res":
+			return lockExclusive
+		default:
+			return lockNone
+		}
+	case "device":
+		if len(rest) == 0 {
+			return lockNone
+		}
+		switch rest[0] {
+		case "invite":
+			return lockShared
+		case "add", "revoke":
+			return lockExclusive
+		default:
+			return lockNone
+		}
+	case "res":
+		if len(rest) == 0 {
+			return lockNone
+		}
+		switch rest[0] {
+		case "list", "status":
+			return lockShared
+		case "import", "assign", "release":
+			return lockExclusive
+		default:
+			return lockNone
+		}
+	case "authority":
+		if len(rest) == 0 {
+			return lockNone
+		}
+		switch rest[0] {
+		case "list":
+			return lockShared
+		case "add", "remove", "publish":
+			return lockExclusive
+		case "secrets":
+			if len(rest) > 1 {
+				switch rest[1] {
+				case "rotate":
+					return lockExclusive
+				case "export":
+					return lockShared
+				}
+			}
+			return lockNone
+		default:
+			return lockNone
+		}
+	default:
+		return lockNone
+	}
+}
+
+func hasHelpArg(args []string) bool {
+	if len(args) > 0 && args[0] == "help" {
+		return true
+	}
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-h" || a == "--help" || a == "-help" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolvedStateDirForArgs(g *globalOpts, rest []string) (string, error) {
+	if dir, ok := scanStateDirFlag(rest); ok && dir != "" {
+		return dir, nil
+	}
+	return g.resolvedStateDir()
+}
+
+func scanStateDirFlag(args []string) (string, bool) {
+	var val string
+	var found bool
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--state-dir" || a == "-state-dir" {
+			if i+1 < len(args) {
+				val = args[i+1]
+				found = true
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--state-dir=") {
+			val = strings.TrimPrefix(a, "--state-dir=")
+			found = true
+			continue
+		}
+		if strings.HasPrefix(a, "-state-dir=") {
+			val = strings.TrimPrefix(a, "-state-dir=")
+			found = true
+			continue
+		}
+	}
+	return val, found
 }
 
 func (a *App) printRootHelp() {
@@ -374,14 +528,28 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		warnUnpinnedAuthority(a.Stderr, ep)
 	}
 
+	_, dirStatErr := os.Stat(dir)
+	dirExisted := dirStatErr == nil
+	if !dirExisted {
+		if err := os.MkdirAll(dir, dirMode); err != nil {
+			return fmt.Errorf("create state dir: %w", err)
+		}
+	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		if !dirExisted {
+			_ = os.Remove(dir)
+		}
+		return err
+	}
+	defer unlock()
+
 	ownerCheckPath := filepath.Join(dir, "owner.key")
 	if _, err := os.Lstat(ownerCheckPath); err == nil {
 		return fmt.Errorf("refusing to overwrite existing owner key %s: %w", ownerCheckPath, os.ErrExist)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("check owner key: %w", err)
 	}
-	_, dirStatErr := os.Stat(dir)
-	dirExisted := dirStatErr == nil
 	_, storeStatErr := os.Stat(filepath.Join(dir, "store"))
 	storeExisted := storeStatErr == nil
 
@@ -410,7 +578,11 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 			_ = os.Remove(filepath.Join(dir, "config.json"))
 		}
 		if !dirExisted {
-			_ = os.Remove(dir)
+			unlock()
+			if entries, err := os.ReadDir(dir); err == nil && (len(entries) == 0 || (len(entries) == 1 && entries[0].Name() == stateLockName)) {
+				_ = os.Remove(filepath.Join(dir, stateLockName))
+				_ = os.Remove(dir)
+			}
 		}
 	}()
 
@@ -1210,7 +1382,7 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	if len(args) > 0 && args[0] == "rotate" {
 		return a.cmdRotateSecrets(g, args[1:])
 	}
-	const usage = "meshctl authority secrets export --out FILE [--secret-gen G]\n       meshctl authority secrets rotate [--grace-sec SECONDS]"
+	const usage = "meshctl authority secrets export --out FILE [--secret-gen G]\n       meshctl authority secrets rotate [--grace-sec SECONDS] [--secret-gen N] [--force]"
 	if len(args) == 0 || args[0] != "export" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 			_, _ = fmt.Fprintln(a.Stderr, "Usage: "+usage)
@@ -1320,7 +1492,7 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string) error {
+func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string, unlock func()) error {
 	if len(args) == 0 || args[0] != "push" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl sync push [flags]")
@@ -1373,8 +1545,11 @@ func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string) error {
 		return err
 	}
 
-	results, pushErr := client.PushToAuthorities(ctx, w, auths)
 	netID, _ := w.NetworkID()
+	if unlock != nil {
+		unlock()
+	}
+	results, pushErr := client.PushToAuthorities(ctx, w, auths)
 	if g.jsonOut {
 		if err := a.writeJSON(map[string]any{
 			"network_id":  hex.EncodeToString(netID[:]),
@@ -2238,7 +2413,7 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	return err
 }
 
-func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error {
+func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string, unlock func()) error {
 	fs := flag.NewFlagSet("meshctl status", flag.ContinueOnError)
 	g.register(fs)
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
@@ -2270,9 +2445,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 		return err
 	}
 
-	var statuses []AuthorityStatus
-	allHealthy := true
-	diverged := false
+	var client *AuthorityClient
 	if !g.offline && len(auths) > 0 {
 		var clientKey *crypto.PrivateKey
 		if rec, rErr := w.ResolveAdminKey(g.adminKey, pass, a.Stderr); rErr == nil {
@@ -2280,7 +2453,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 				clientKey = &pk
 			}
 		}
-		client, err := NewAuthorityClient(ClientConfig{
+		client, err = NewAuthorityClient(ClientConfig{
 			ClientKey:          clientKey,
 			KnownAuthorityKeys: w.KnownAuthoritySignKeys(),
 			RootCAs:            a.RootCAs,
@@ -2288,6 +2461,15 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 		if err != nil {
 			return err
 		}
+	}
+	if unlock != nil {
+		unlock()
+	}
+
+	var statuses []AuthorityStatus
+	allHealthy := true
+	diverged := false
+	if client != nil {
 		statuses = client.QueryHealthAll(ctx, auths, a.Now())
 		var firstHead, firstOps string
 		hasDigest := false

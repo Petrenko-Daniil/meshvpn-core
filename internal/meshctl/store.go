@@ -178,7 +178,7 @@ func CreateWorkspace(dir string, cfg *Config, nowFn func() int64, rnd io.Reader)
 		Now:    nowFn,
 		Rand:   rnd,
 	}
-	if err := w.SaveConfig(); err != nil {
+	if err := w.saveConfigExclusive(); err != nil {
 		return nil, err
 	}
 	return w, nil
@@ -191,6 +191,14 @@ func (w *Workspace) SaveConfig() error {
 		return err
 	}
 	return writeFile0600(filepath.Join(w.Dir, "config.json"), b)
+}
+
+func (w *Workspace) saveConfigExclusive() error {
+	b, err := json.MarshalIndent(w.Config, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFile0600Exclusive(filepath.Join(w.Dir, "config.json"), b)
 }
 
 // NetworkID returns the 32-byte network ID.

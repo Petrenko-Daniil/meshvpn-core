@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -16,8 +17,10 @@ import (
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/compile"
 	"meshvpn.local/core/creds"
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/node"
+	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
 
@@ -319,5 +322,120 @@ func TestSecretRotationExternalSources(t *testing.T) {
 	}
 	if export().PrevExtsubSecretHex != second.ExtsubSecretHex {
 		t.Fatal("new source did not use the rotated generation")
+	}
+}
+
+func TestResAssignSealsProfileWithCurrentSecretGen(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	now := int64(1_700_000_000_000)
+	_, _, userHex, _, _ := setupExportTestNetwork(t, state, now)
+	now += 10_000
+
+	run := func(args ...string) string {
+		t.Helper()
+		now += 1000
+		out, errOut, err := runCLI(t, now, nil, append([]string{"--state-dir", state, "--offline"}, args...)...)
+		if err != nil {
+			t.Fatalf("%v failed: %v\nstderr: %s", args, err, errOut)
+		}
+		return out
+	}
+
+	subFile := writeTempSubFile(t, sampleFakeSubContent())
+	impOut := run("--json", "res", "import", "--label", "old-res", "--file", subFile, "--capacity", "2")
+	var imp struct {
+		ResourceID string `json:"resource_id"`
+	}
+	if err := json.Unmarshal([]byte(impOut), &imp); err != nil {
+		t.Fatal(err)
+	}
+	resID, err := hex.DecodeString(imp.ResourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rotate twice so generation 0 is compromised/obsolete while the Resource remains at secret_gen=0.
+	run("authority", "secrets", "rotate")
+	run("authority", "secrets", "rotate")
+
+	assignOut := run("--json", "res", "assign", "--res", imp.ResourceID, "--seat", "0", "--user", userHex)
+	var asg struct {
+		LeaseID    string `json:"lease_id"`
+		LeaseEpoch uint64 `json:"lease_epoch"`
+	}
+	if err := json.Unmarshal([]byte(assignOut), &asg); err != nil {
+		t.Fatal(err)
+	}
+	leaseID, err := hex.DecodeString(asg.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := OpenWorkspace(state, func() int64 { return now }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Config.Rotation.SecretGen != 2 {
+		t.Fatalf("workspace secret_gen = %d, want 2", w.Config.Rotation.SecretGen)
+	}
+	_, _, _, st, err := w.EvalAtNow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf := st.Entities[oplog.EntityKey{Type: oplog.EntitySeatLease, ID: string(leaseID)}]
+	if gotGen := fieldUintOr(lf, oplog.SeatSecretGen, 0); gotGen != 2 {
+		t.Fatalf("SeatLease.secret_gen = %d, want 2 (current rotation gen)", gotGen)
+	}
+	sealedProf := fieldBytesOr(lf, oplog.SeatProfileSealed)
+	if len(sealedProf) < extsub.MinWireSize {
+		t.Fatalf("missing or short SeatLease.profile_sealed (%d bytes)", len(sealedProf))
+	}
+
+	netID, err := w.NetworkID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := LoadOwnerSecrets(state, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroOwnerSecrets(owner)
+
+	oldSec, err := extsub.Secret(owner.MasterSecret, netID[:], 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroBytes(oldSec)
+	curSec, err := extsub.Secret(owner.MasterSecret, netID[:], 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroBytes(curSec)
+
+	var prof extsub.DeviceProfile
+	if err := extsub.OpenItem(extsub.ItemContext{
+		Secret:     oldSec,
+		NetworkID:  netID[:],
+		ResourceID: resID,
+		Gen:        0,
+		Kind:       extsub.KindProfile,
+	}, sealedProf, &prof); !errors.Is(err, extsub.ErrAuthFailed) {
+		t.Fatalf("OpenItem with compromised gen 0 succeeded or gave unexpected err: %v", err)
+	}
+	if err := extsub.OpenItem(extsub.ItemContext{
+		Secret:     curSec,
+		NetworkID:  netID[:],
+		ResourceID: resID,
+		Gen:        2,
+		Kind:       extsub.KindProfile,
+	}, sealedProf, &prof); err != nil {
+		t.Fatalf("OpenItem with current gen 2: %v", err)
+	}
+	wantHWID, err := extsub.DefaultHWID(curSec, resID, 0, 0, asg.LeaseEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prof.HWID != wantHWID || prof.DeviceOS != "Linux" || prof.DeviceModel != "server-gw" {
+		t.Fatalf("unexpected decrypted profile: %+v (want HWID %s)", prof, wantHWID)
 	}
 }

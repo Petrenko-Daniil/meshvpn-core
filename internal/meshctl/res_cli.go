@@ -493,10 +493,11 @@ func (a *App) cmdResAssign(ctx context.Context, g *globalOpts, args []string) er
 	}
 
 	// Best-effort sealing of a synthetic DeviceProfile when owner secrets are present locally.
+	// Seal under the workspace's current secret generation (never an older Resource.secret_gen).
 	if owner, oErr := LoadOwnerSecrets(dir, pass, nil); oErr == nil {
 		defer zeroOwnerSecrets(owner)
-		if netID, nErr := w.NetworkID(); nErr == nil {
-			secGen := fieldUintOr(resFields, oplog.ResourceSecretGen, 0)
+		if netID, nErr := w.NetworkID(); nErr == nil && owner.NetworkID == hex.EncodeToString(netID[:]) {
+			secGen := w.Config.Rotation.SecretGen
 			if extSec, sErr := extsub.Secret(owner.MasterSecret, netID[:], secGen); sErr == nil {
 				defer zeroBytes(extSec)
 				if hwid, hErr := extsub.DefaultHWID(extSec, resID, sourceGen, *seatIdx, plan.Epoch); hErr == nil {

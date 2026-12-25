@@ -74,9 +74,9 @@ const (
 // cannot use are listed in Skipped:
 //   - VLESS + XHTTP in sing-box (upstream sing-box has no xhttp transport;
 //     the vless:// link is still emitted);
-//   - VLESS REALITY with a uTLS fingerprint not verified with REALITY (see
-//     ValidRealityFingerprint); the entry is left out of every format, so a
-//     stored bad value cannot reach a client config;
+//   - VLESS REALITY with an invalid uTLS fingerprint (see
+//     ValidRealityFingerprint) in a previously issued view; the entry is
+//     left out of every format;
 //   - Hysteria2 with salamander obfuscation (the obfs password is node-local,
 //     never in the log or the view);
 //   - Hysteria2 in sing-box without the SPKI pin (Node.hysteria2.public_key):

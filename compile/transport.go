@@ -26,7 +26,7 @@ const (
 	ParamNetwork  = "network"  // "xhttp" selects VLESS + XHTTP
 	ParamPath     = "path"     // XHTTP path
 	ParamMode     = "mode"     // XHTTP mode: "stream-up" or "packet-up"
-	ParamFP       = "fp"       // uTLS fingerprint for third-party clients, default "chrome"
+	ParamFP       = "fp"       // uTLS client fingerprint, default "chrome" for REALITY
 	ParamObfs     = "obfs"     // Hysteria2 obfuscation: "" or "salamander"
 	ParamMTU      = "mtu"      // AWG MTU, default DefaultMTU
 	ParamDNS      = "dns"      // AWG tunnel DNS resolver IP literal(s), comma-separated; optional
@@ -120,20 +120,27 @@ var realityFingerprints = []string{
 }
 
 // ValidRealityFingerprint reports whether fp may be used with REALITY: one of
-// realityFingerprints, or empty (DefaultFP). Used by meshctl when a profile is
-// added and by Subscribe for stored profiles.
+// realityFingerprints, or empty (DefaultFP). Used by meshctl and when
+// compiling client configurations.
 func ValidRealityFingerprint(fp string) bool {
 	return fp == "" || slices.Contains(realityFingerprints, fp)
 }
 
-// realityFingerprintErr returns an errSkip-wrapped error when a VLESS REALITY
-// endpoint carries a fingerprint that is not verified with REALITY. Other
-// protocols and transports carry no REALITY fingerprint.
+// realityFingerprintErr returns an errSkip-wrapped error for an invalid
+// fingerprint on a VLESS REALITY endpoint.
 func realityFingerprintErr(kind node.TransportKind, params map[string]bundle.Scalar) error {
 	if kind != node.RealityVision && kind != node.XHTTP {
 		return nil
 	}
-	if fp := text(params, ParamFP); !ValidRealityFingerprint(fp) {
+	v, present := params[ParamFP]
+	if !present {
+		return nil
+	}
+	fp, ok := v.Value().(string)
+	if !ok {
+		return fmt.Errorf("%w: reality fingerprint must be text", errSkip)
+	}
+	if !ValidRealityFingerprint(fp) {
 		return fmt.Errorf("%w: reality fingerprint %q is not verified with REALITY (use one of %s)",
 			errSkip, fp, strings.Join(realityFingerprints, ", "))
 	}
@@ -297,6 +304,9 @@ func clientParams(n *Node, kind node.TransportKind, protocol string, params map[
 	if _, err := serverParams(n, kind, params); err != nil {
 		return bundle.Transport{}, err
 	}
+	if err := realityFingerprintErr(kind, params); err != nil {
+		return bundle.Transport{}, err
+	}
 	p := maps.Clone(params)
 	if p == nil {
 		p = map[string]bundle.Scalar{}
@@ -307,11 +317,13 @@ func clientParams(n *Node, kind node.TransportKind, protocol string, params map[
 		p[ParamPBK] = bundle.Bytes(n.Reality.PublicKey)
 		p[ParamSID] = bundle.Bytes(n.Reality.ShortIDs[0])
 	case node.Hysteria2:
+		delete(p, ParamFP)
 		p[ParamPin] = bundle.Bytes(n.Hysteria2.CertSHA256)
 		if len(n.Hysteria2.PublicKey) > 0 {
 			p[ParamSPKI] = bundle.Bytes(n.Hysteria2.PublicKey)
 		}
 	case node.AmneziaWG:
+		delete(p, ParamFP)
 		p[ParamPBK] = bundle.Bytes(n.AWG.PublicKey)
 		mtu, _ := mtuOf(params)
 		p[ParamMTU] = bundle.Uint(uint64(mtu))

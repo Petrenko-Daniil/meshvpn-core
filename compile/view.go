@@ -41,9 +41,8 @@ type ViewInput struct {
 
 // Model compiles the issuer's network model (bundle.Model, spec/bundle §9)
 // from st and in. Nodes without an overlay address have no logical identity
-// and are left out together with their endpoints; endpoints that DesiredNode
-// would skip are left out too, so a view never names an inbound that no
-// node serves.
+// and are left out together with their endpoints. Endpoints that DesiredNode
+// would skip and endpoints with unusable client parameters are left out too.
 func Model(st *State, in ViewInput) *bundle.Model {
 	return modelWithIndex(st, newIndex(st), in)
 }

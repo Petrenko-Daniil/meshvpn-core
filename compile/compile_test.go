@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -760,6 +761,69 @@ func TestRealityFingerprintAllowlist(t *testing.T) {
 	}
 }
 
+func TestDeviceBundleStoredRealityFingerprints(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		visionFP, xhttpFP bundle.Scalar
+		skip              bool
+	}{
+		{name: "unsupported", visionFP: bundle.Text("edge"), xhttpFP: bundle.Text("ios"), skip: true},
+		{name: "non-text", visionFP: bundle.Uint(1), xhttpFP: bundle.Bool(true), skip: true},
+		{name: "allowed", visionFP: bundle.Text("random"), xhttpFP: bundle.Text("randomized")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			base := f.state(t, f.ops)
+			vin := fixtureView() // The two-hop path still has Hysteria2 and AWG entries.
+			wantView, wantCreds, err := DeviceBundle(base, f.sec, devA, vin, tNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fps := map[string]bundle.Scalar{
+				"p-vision": tc.visionFP, "p-xhttp": tc.xhttpFP,
+				"p-hy2": bundle.Text("edge"), "p-awg": bundle.Text("edge"),
+			}
+			for _, p := range base.Profiles {
+				fp, ok := fps[string(p.ID)]
+				if !ok {
+					continue
+				}
+				params := maps.Clone(p.Params)
+				params[ParamFP] = fp
+				f.put(t, oplog.EntityTransportProfile, p.ID, tChange, map[uint64]any{oplog.ProfileParams: params})
+			}
+			if tc.skip {
+				wantView.Entries = slices.DeleteFunc(wantView.Entries, func(e bundle.EntryPoint) bool {
+					return e.Transport.Protocol == ProtoVLESS
+				})
+				wantCreds.Creds = slices.DeleteFunc(wantCreds.Creds, func(c bundle.NodeCred) bool {
+					return string(c.Target) == "e-vision" || string(c.Target) == "e-xhttp"
+				})
+			} else {
+				for _, e := range wantView.Entries {
+					switch string(e.Ref) {
+					case "e-vision":
+						e.Transport.Params[ParamFP] = tc.visionFP
+					case "e-xhttp":
+						e.Transport.Params[ParamFP] = tc.xhttpFP
+					}
+				}
+			}
+			st := f.state(t, f.ops)
+			gotView, gotCreds, err := DeviceBundle(st, f.sec, devA, vin, tNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotView, wantView) {
+				t.Error("device view differs from expected projection")
+			}
+			if !reflect.DeepEqual(gotCreds, wantCreds) {
+				t.Error("device credentials differ from expected projection")
+			}
+		})
+	}
+}
+
 func TestSubscribeSkipsUnverifiedRealityFingerprint(t *testing.T) {
 	f := newFixture(t)
 	out := compileAll(t, f, f.state(t, f.ops), tNow)
@@ -785,6 +849,11 @@ func TestSubscribeSkipsUnverifiedRealityFingerprint(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(sub.Links, "\n"), "fp=edge") {
 		t.Fatal("unverified fingerprint reached a share link")
+	}
+	for format, config := range map[string][]byte{"sing-box": sub.SingBox, "Xray": sub.Xray, "Clash": sub.Clash} {
+		if bytes.Contains(config, []byte(`"edge"`)) {
+			t.Errorf("unverified fingerprint reached %s", format)
+		}
 	}
 	e.Transport.Params[ParamFP] = bundle.Text("chrome_155")
 	v.Entries[rv] = e

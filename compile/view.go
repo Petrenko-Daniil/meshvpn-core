@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/netip"
 	"slices"
 	"strings"
 
@@ -41,9 +40,10 @@ type ViewInput struct {
 }
 
 // Model compiles the issuer's network model (bundle.Model, spec/bundle §9)
-// from st and in. Nodes without an overlay address have no logical identity
-// and are left out together with their endpoints. Endpoints that DesiredNode
-// would skip and endpoints with unusable client parameters are left out too.
+// from st and in. Nodes without an overlay address (NoIdentity) and endpoints
+// that DesiredNode would skip or that carry unusable client parameters
+// (Filtered) stay in the model so bundle.Project enforces bucket boundaries
+// over the full model before filtering them from the projected ClientView.
 func Model(st *State, in ViewInput) *bundle.Model {
 	return modelWithIndex(st, newIndex(st), in)
 }
@@ -56,6 +56,14 @@ func modelWithIndex(st *State, x *index, in ViewInput) *bundle.Model {
 	for i := range st.Nodes {
 		n := &st.Nodes[i]
 		if !n.Overlay.IsValid() {
+			if len(n.Endpoints) == 0 {
+				continue
+			}
+			mn := bundle.ModelNode{Ref: bytes.Clone(n.ID), NoIdentity: true}
+			for _, ep := range n.Endpoints {
+				mn.Public = append(mn.Public, filteredEndpoint(ep))
+			}
+			m.Nodes = append(m.Nodes, mn)
 			continue
 		}
 		mn := bundle.ModelNode{Ref: bytes.Clone(n.ID), Overlay: n.Overlay.AsSlice(), Region: n.Region, Tags: slices.Clone(n.Tags)}
@@ -65,6 +73,7 @@ func modelWithIndex(st *State, x *index, in ViewInput) *bundle.Model {
 		for _, ep := range n.Endpoints {
 			t, kind, ok := endpointTransport(x, n, ep)
 			if !ok {
+				mn.Public = append(mn.Public, filteredEndpoint(ep))
 				continue
 			}
 			if kind.Network() == node.NetworkUDP {
@@ -82,6 +91,17 @@ func modelWithIndex(st *State, x *index, in ViewInput) *bundle.Model {
 	}
 	gatewayModel(m, in.Gateway)
 	return m
+}
+
+func filteredEndpoint(ep Endpoint) bundle.ModelEndpoint {
+	var addr []byte
+	if ep.Address.IsValid() {
+		addr = ep.Address.AsSlice()
+	}
+	return bundle.ModelEndpoint{
+		Ref: bytes.Clone(ep.Ref), Bucket: bytes.Clone(ep.Bucket),
+		Address: addr, Port: ep.Port, Filtered: true,
+	}
 }
 
 func endpointTransport(x *index, n *Node, ep Endpoint) (bundle.Transport, node.TransportKind, bool) {
@@ -131,19 +151,17 @@ func deviceSlot(st *State, x *index, deviceID []byte) (slotRec, bool) {
 // device produces output byte-identical to DeviceBundle without rebuilding
 // indexes, active slots, AWG lease resolution or node keys per device.
 type BundleCompiler struct {
-	st           *State
-	sec          IssuerSecrets
-	credSecret   []byte
-	in           ViewInput
-	now          int64
-	x            *index
-	slots        map[string]slotRec
-	baseModel    *bundle.Model
-	seatsByUsr   map[string][]GatewaySeat
-	nodeKeys     map[string][]byte
-	awgBooks     map[string]*awgAddrs
-	probeSinkErr error
-	otherEntries map[string]bool
+	st         *State
+	sec        IssuerSecrets
+	credSecret []byte
+	in         ViewInput
+	now        int64
+	x          *index
+	slots      map[string]slotRec
+	baseModel  *bundle.Model
+	seatsByUsr map[string][]GatewaySeat
+	nodeKeys   map[string][]byte
+	awgBooks   map[string]*awgAddrs
 }
 
 // NewBundleCompiler prepares a BundleCompiler for compiling bundles across
@@ -170,18 +188,16 @@ func NewBundleCompiler(st *State, sec IssuerSecrets, in ViewInput, now int64) (*
 		}
 	}
 	bc := &BundleCompiler{
-		st:           st,
-		sec:          sec,
-		credSecret:   credSecret,
-		in:           in,
-		now:          now,
-		x:            x,
-		slots:        slots,
-		seatsByUsr:   seatsByUsr,
-		nodeKeys:     make(map[string][]byte),
-		awgBooks:     make(map[string]*awgAddrs),
-		probeSinkErr: checkProbeSinkForeign(st, in.Bucket, in.ProbeSink),
-		otherEntries: otherBucketEntryNodes(st, in.Bucket),
+		st:         st,
+		sec:        sec,
+		credSecret: credSecret,
+		in:         in,
+		now:        now,
+		x:          x,
+		slots:      slots,
+		seatsByUsr: seatsByUsr,
+		nodeKeys:   make(map[string][]byte),
+		awgBooks:   make(map[string]*awgAddrs),
 	}
 	if len(in.Gateway) == 0 {
 		bc.baseModel = modelWithIndex(st, x, in)
@@ -209,21 +225,6 @@ func (bc *BundleCompiler) compileSlot(deviceID []byte, slot slotRec, m *bundle.M
 	view, err := bundle.Project(m, vin.Variant, deviceID, vin.Bucket)
 	if err != nil {
 		return nil, nil, fmt.Errorf("compile: %w", err)
-	}
-	if bc.probeSinkErr != nil {
-		return nil, nil, bc.probeSinkErr
-	}
-	if vin.Variant == bundle.VariantLogical && len(view.Edges) > 0 && len(bc.otherEntries) > 0 {
-		hasEntry := make(map[string]bool, len(view.Entries))
-		for _, e := range view.Entries {
-			hasEntry[string(e.Node)] = true
-		}
-		view.Edges = slices.DeleteFunc(view.Edges, func(e bundle.EdgeEstimate) bool {
-			return !hasEntry[string(e.From)] && bc.otherEntries[string(e.From)]
-		})
-		if len(view.Edges) == 0 {
-			view.Edges = nil
-		}
 	}
 	markReserve(view, vin.Gateway, slot.user.ID)
 	view.AuthorityList = bytes.Clone(vin.AuthorityList)
@@ -324,63 +325,14 @@ func DeviceBundle(st *State, sec IssuerSecrets, deviceID []byte, in ViewInput, n
 		return nil, nil, fmt.Errorf("compile: no cred_secret for generation %d", sec.SecretGen)
 	}
 	bc := &BundleCompiler{
-		st:           st,
-		sec:          sec,
-		credSecret:   credSecret,
-		in:           in,
-		now:          now,
-		x:            x,
-		nodeKeys:     make(map[string][]byte),
-		awgBooks:     make(map[string]*awgAddrs),
-		probeSinkErr: checkProbeSinkForeign(st, vin.Bucket, vin.ProbeSink),
-		otherEntries: otherBucketEntryNodes(st, vin.Bucket),
+		st:         st,
+		sec:        sec,
+		credSecret: credSecret,
+		in:         in,
+		now:        now,
+		x:          x,
+		nodeKeys:   make(map[string][]byte),
+		awgBooks:   make(map[string]*awgAddrs),
 	}
 	return bc.compileSlot(deviceID, slot, modelWithIndex(st, x, vin), vin)
-}
-
-// checkProbeSinkForeign checks ProbeSink.Address against all endpoints in st,
-// including endpoints filtered out of Model (such as bad REALITY fingerprints,
-// unserved protocols, or nodes without an overlay), so endpoint filtering
-// cannot mask a foreign or unbucketed public address leak.
-func checkProbeSinkForeign(st *State, bucket []byte, ps *bundle.ProbeSink) error {
-	if ps == nil || len(ps.Address) == 0 {
-		return nil
-	}
-	psAddr, psOK := netip.AddrFromSlice(ps.Address)
-	for i := range st.Nodes {
-		n := &st.Nodes[i]
-		for _, ep := range n.Endpoints {
-			if !ep.Address.IsValid() {
-				continue
-			}
-			if len(ep.Bucket) > 0 && bytes.Equal(ep.Bucket, bucket) {
-				continue
-			}
-			if bytes.Equal(ep.Address.AsSlice(), ps.Address) ||
-				(psOK && ep.Address.Unmap() == psAddr.Unmap()) {
-				return fmt.Errorf("compile: bundle: probe sink address %x is a public address outside bucket %q",
-					ps.Address, bucket)
-			}
-		}
-	}
-	return nil
-}
-
-// otherBucketEntryNodes returns the set of nodes in st that own at least one
-// bucketed endpoint outside bucket, including endpoints filtered out of Model.
-func otherBucketEntryNodes(st *State, bucket []byte) map[string]bool {
-	var out map[string]bool
-	for i := range st.Nodes {
-		n := &st.Nodes[i]
-		for _, ep := range n.Endpoints {
-			if len(ep.Bucket) > 0 && !bytes.Equal(ep.Bucket, bucket) {
-				if out == nil {
-					out = map[string]bool{}
-				}
-				out[string(n.ID)] = true
-				break
-			}
-		}
-	}
-	return out
 }

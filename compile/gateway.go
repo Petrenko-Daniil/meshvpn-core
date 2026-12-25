@@ -234,6 +234,9 @@ func ExtOutbounds(seats []GatewaySeat, st *State, sec IssuerSecrets, nodeID []by
 func gatewayModel(m *bundle.Model, seats []GatewaySeat) {
 	have := map[string]bool{}
 	for _, n := range m.Nodes {
+		if n.NoIdentity {
+			continue
+		}
 		have[string(n.Ref)] = true
 	}
 	for _, g := range seats {

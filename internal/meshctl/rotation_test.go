@@ -129,7 +129,7 @@ func TestSecretRotationDrill(t *testing.T) {
 	}
 	invitePath := filepath.Join(dir, "invite.json")
 	run("--authority", "https://auth.example.net", "device", "invite", "--device", deviceHex, "--webpki", "--out", invitePath)
-	inviteRaw, err := os.ReadFile(invitePath)
+	inviteRaw, err := os.ReadFile(invitePath) //nolint:gosec // test-owned path
 	var inv Invite
 	if err != nil || json.Unmarshal(inviteRaw, &inv) != nil || inv.BundleToken != encoded {
 		t.Fatal("invite does not match the current device capability")
@@ -239,14 +239,14 @@ func TestSecretRotationRejectsInvalidRequests(t *testing.T) {
 	reject := func(id string, args ...string) {
 		t.Helper()
 		path := filepath.Join(dir, "config.json")
-		before, err := os.ReadFile(path)
+		before, err := os.ReadFile(path) //nolint:gosec // test-owned path
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := runCLI(t, now, nil, append([]string{"--state-dir", dir, "--admin-key", id, "authority", "secrets", "rotate"}, args...)...); err == nil {
 			t.Fatal("unexpected rotation success")
 		}
-		after, err := os.ReadFile(path)
+		after, err := os.ReadFile(path) //nolint:gosec // test-owned path
 		if err != nil || !bytes.Equal(before, after) {
 			t.Fatal("failed rotation changed config")
 		}

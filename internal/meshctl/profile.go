@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+
+	"meshvpn.local/core/compile"
 )
 
 // Profile parameter validation for `meshctl profile add`.
@@ -91,7 +93,7 @@ func profileParamTable(protocol string, params map[string]any) (map[string]profi
 				"sni":      {kind: kindText, required: true, check: checkHostname},
 				"path":     {kind: kindText, check: checkHTTPPath},
 				"mode":     {kind: kindText, required: true, oneOf: []string{"stream-up", "packet-up"}},
-				"fp":       {kind: kindText},
+				"fp":       {kind: kindText, check: checkRealityFP},
 				"dest":     {kind: kindText, check: checkHostPort},
 			}, nil
 		}
@@ -100,7 +102,7 @@ func profileParamTable(protocol string, params map[string]any) (map[string]profi
 			"security": {kind: kindText, required: true, oneOf: []string{"reality"}},
 			"sni":      {kind: kindText, required: true, check: checkHostname},
 			"flow":     {kind: kindText, oneOf: []string{"xtls-rprx-vision"}},
-			"fp":       {kind: kindText},
+			"fp":       {kind: kindText, check: checkRealityFP},
 			"dest":     {kind: kindText, check: checkHostPort},
 		}, nil
 	case "hysteria2":
@@ -244,6 +246,15 @@ func checkHostname(v any) error {
 	s := v.(string)
 	if s == "" || len(s) > 253 || strings.ContainsAny(s, " /:\t") {
 		return fmt.Errorf("%q is not a DNS hostname", s)
+	}
+	return nil
+}
+
+// checkRealityFP accepts only uTLS fingerprints verified with REALITY against
+// the pinned Xray (compile.ValidRealityFingerprint).
+func checkRealityFP(v any) error {
+	if s := v.(string); !compile.ValidRealityFingerprint(s) {
+		return fmt.Errorf("%q is not verified with REALITY; use one of chrome, chrome_155, chrome_psk, chrome_psk_shuffle, chrome_padding_psk_shuffle, chrome_pq, chrome_pq_psk, firefox, safari, random, randomized, or leave it empty", s)
 	}
 	return nil
 }

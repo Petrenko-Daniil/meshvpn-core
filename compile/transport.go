@@ -108,6 +108,38 @@ func kindOf(t bundle.Transport) (node.TransportKind, creds.Protocol, error) {
 	return classify(t.Protocol, t.Params)
 }
 
+// realityFingerprints are the uTLS presets verified to complete a REALITY
+// handshake against the pinned Xray (engine/meshbox xray_utls_test.go, commit
+// b1c3264). edge, qq, ios, 360 and android fail there and are refused. Empty
+// means DefaultFP. random and randomized are accepted, but uTLS may pick any
+// preset, including the failing ones, so they are not guaranteed to work.
+var realityFingerprints = []string{
+	"chrome", "chrome_155", "chrome_psk", "chrome_psk_shuffle",
+	"chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk",
+	"firefox", "safari", "random", "randomized",
+}
+
+// ValidRealityFingerprint reports whether fp may be used with REALITY: one of
+// realityFingerprints, or empty (DefaultFP). Used by meshctl when a profile is
+// added and by Subscribe for stored profiles.
+func ValidRealityFingerprint(fp string) bool {
+	return fp == "" || slices.Contains(realityFingerprints, fp)
+}
+
+// realityFingerprintErr returns an errSkip-wrapped error when a VLESS REALITY
+// endpoint carries a fingerprint that is not verified with REALITY. Other
+// protocols and transports carry no REALITY fingerprint.
+func realityFingerprintErr(kind node.TransportKind, params map[string]bundle.Scalar) error {
+	if kind != node.RealityVision && kind != node.XHTTP {
+		return nil
+	}
+	if fp := text(params, ParamFP); !ValidRealityFingerprint(fp) {
+		return fmt.Errorf("%w: reality fingerprint %q is not verified with REALITY (use one of %s)",
+			errSkip, fp, strings.Join(realityFingerprints, ", "))
+	}
+	return nil
+}
+
 // obfsNames maps lowercase obfs parameter names to AWGObfs fields.
 var obfsNames = []string{"jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"}
 

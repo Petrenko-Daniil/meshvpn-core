@@ -746,3 +746,50 @@ func TestProbeSinkLoopbackAlsoOnOverlay(t *testing.T) {
 		t.Fatalf("probe sink without overlay = %+v, want addrs [%v]", y.ProbeSink, lo)
 	}
 }
+
+func TestRealityFingerprintAllowlist(t *testing.T) {
+	for _, fp := range []string{"", "chrome", "chrome_155", "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk", "firefox", "safari", "random", "randomized"} {
+		if !ValidRealityFingerprint(fp) {
+			t.Errorf("%q must be accepted with REALITY", fp)
+		}
+	}
+	for _, fp := range []string{"edge", "qq", "ios", "360", "android", "chrome_999", "mozilla", "Chrome", "nonexistent-fp"} {
+		if ValidRealityFingerprint(fp) {
+			t.Errorf("%q must be refused with REALITY", fp)
+		}
+	}
+}
+
+func TestSubscribeSkipsUnverifiedRealityFingerprint(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	v, c := *out.views[string(devA)], out.creds[string(devA)]
+	v.Entries = slices.Clone(v.Entries)
+	rv := slices.IndexFunc(v.Entries, func(e bundle.EntryPoint) bool {
+		return e.Transport.Protocol == ProtoVLESS && text(e.Transport.Params, ParamNetwork) != "xhttp"
+	})
+	if rv < 0 {
+		t.Fatal("fixture has no reality-vision entry")
+	}
+	base := must(Subscribe(&v, c))
+	e := v.Entries[rv]
+	e.Transport.Params = maps.Clone(e.Transport.Params)
+	e.Transport.Params[ParamFP] = bundle.Text("edge")
+	v.Entries[rv] = e
+	sub := must(Subscribe(&v, c))
+	if len(sub.Skipped) != len(base.Skipped)+1 || len(sub.Links) != len(base.Links)-1 {
+		t.Fatalf("edge: skipped %q, %d links (baseline %d skipped, %d links)", sub.Skipped, len(sub.Links), len(base.Skipped), len(base.Links))
+	}
+	if !slices.ContainsFunc(sub.Skipped, func(m string) bool { return strings.Contains(m, `"edge" is not verified with REALITY`) }) {
+		t.Fatalf("skip messages %q do not name the fingerprint problem", sub.Skipped)
+	}
+	if strings.Contains(strings.Join(sub.Links, "\n"), "fp=edge") {
+		t.Fatal("unverified fingerprint reached a share link")
+	}
+	e.Transport.Params[ParamFP] = bundle.Text("chrome_155")
+	v.Entries[rv] = e
+	ok := must(Subscribe(&v, c))
+	if len(ok.Links) != len(base.Links) || len(ok.Skipped) != len(base.Skipped) {
+		t.Fatalf("chrome_155: skipped %q, %d links", ok.Skipped, len(ok.Links))
+	}
+}

@@ -74,6 +74,9 @@ const (
 // cannot use are listed in Skipped:
 //   - VLESS + XHTTP in sing-box (upstream sing-box has no xhttp transport;
 //     the vless:// link is still emitted);
+//   - VLESS REALITY with a uTLS fingerprint not verified with REALITY (see
+//     ValidRealityFingerprint); the entry is left out of every format, so a
+//     stored bad value cannot reach a client config;
 //   - Hysteria2 with salamander obfuscation (the obfs password is node-local,
 //     never in the log or the view);
 //   - Hysteria2 in sing-box without the SPKI pin (Node.hysteria2.public_key):
@@ -107,6 +110,9 @@ func Subscribe(v *bundle.ClientView, c *bundle.DeviceCreds) (*Subscription, erro
 			continue
 		}
 		kind, _, err := kindOf(e.Transport)
+		if err == nil {
+			err = realityFingerprintErr(kind, e.Transport.Params)
+		}
 		if err != nil {
 			msg := fmt.Sprintf("%x: %v", e.Ref, err)
 			sub.Skipped = append(sub.Skipped, msg)

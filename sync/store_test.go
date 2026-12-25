@@ -1383,3 +1383,277 @@ func TestMemStoreOplogStateSnapshotConcurrent(t *testing.T) {
 		t.Fatalf("final StateDigest = (%x, %v), want %x", gotDig, err, wantDig)
 	}
 }
+
+func TestMemStoreDigestsConcurrent(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	// Empty store with genesis head: digests should succeed and be deterministic.
+	initOpsDig, err := st.OpsDigest()
+	if err != nil {
+		t.Fatalf("initial OpsDigest: %v", err)
+	}
+	wantInitOps, err := OpsDigest(nil)
+	if err != nil {
+		t.Fatalf("OpsDigest(nil): %v", err)
+	}
+	if initOpsDig != wantInitOps {
+		t.Fatalf("initial OpsDigest = %x, want %x", initOpsDig, wantInitOps)
+	}
+
+	const baseline = 16
+	var prev []byte
+	var seq uint64
+	for i := range baseline {
+		seq++
+		raw, h := f.makeOp(t, f.admin, 1, seq, prev, 10_000+int64(i*100), fmt.Sprintf("base-%d", i), fmt.Sprintf("v-%d", i))
+		if _, _, err := st.PutOp(raw); err != nil {
+			t.Fatal(err)
+		}
+		prev = h[:]
+	}
+
+	// Prepare additional ops, including one whose physical time creates a future-op
+	// boundary so concurrent StateDigest callers observe distinct *oplog.State values.
+	const extra = 32
+	extraOps := make([][]byte, extra)
+	for i := range extra {
+		seq++
+		ts := int64(12_000 + i*100)
+		if i == extra/2 {
+			ts = 20_000 + oplog.MaxFutureMs + 50_000
+		}
+		raw, h := f.makeOp(t, f.admin, 1, seq, prev, ts, fmt.Sprintf("u-%d", i%10), fmt.Sprintf("val-%d", i))
+		extraOps[i] = raw
+		prev = h[:]
+	}
+
+	// Warm caches before launching concurrent readers and writer.
+	warmNow := hlc.New(20_000, 0)
+	if _, err := st.OpsDigest(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StateDigest(warmNow); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg gosync.WaitGroup
+	errCh := make(chan error, 16)
+	done := make(chan struct{})
+
+	// Writer continuously invalidates both caches with new ops and duplicates.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		for i, raw := range extraOps {
+			if i%2 == 0 {
+				if _, _, err := st.PutOp(raw); err != nil {
+					errCh <- fmt.Errorf("PutOp[%d]: %w", i, err)
+					return
+				}
+			} else {
+				if _, err := st.IngestOp(f.netID, raw); err != nil {
+					errCh <- fmt.Errorf("IngestOp[%d]: %w", i, err)
+					return
+				}
+			}
+			// Re-ingest duplicate to exercise no-op path.
+			if i%4 == 0 {
+				if _, _, err := st.PutOp(raw); err != nil {
+					errCh <- fmt.Errorf("PutOp dup[%d]: %w", i, err)
+					return
+				}
+			}
+		}
+	}()
+
+	// Readers call OpsDigest and StateDigest across both sides of the future-op window.
+	futureNow := hlc.New(20_000+oplog.MaxFutureMs+60_000, 0)
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if _, err := st.OpsDigest(); err != nil {
+					errCh <- fmt.Errorf("reader %d OpsDigest: %w", id, err)
+					return
+				}
+				now := warmNow
+				if (id+i)%3 == 0 {
+					now = futureNow
+				}
+				if _, err := st.StateDigest(now); err != nil {
+					errCh <- fmt.Errorf("reader %d StateDigest: %w", id, err)
+					return
+				}
+				if _, err := st.OplogStateSnapshot(now); err != nil {
+					errCh <- fmt.Errorf("reader %d OplogStateSnapshot: %w", id, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Verify steady-state parallel reads all return the exact expected digests.
+	entries, err := st.OpDigestEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOpsDig, err := OpsDigest(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wantWarmStateDig := uncachedEval(t, st, warmNow)
+	_, wantFutureStateDig := uncachedEval(t, st, futureNow)
+
+	errCh = make(chan error, 8)
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				gotOps, err := st.OpsDigest()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if gotOps != wantOpsDig {
+					errCh <- fmt.Errorf("OpsDigest = %x, want %x", gotOps, wantOpsDig)
+					return
+				}
+				now := warmNow
+				want := wantWarmStateDig
+				if (id+i)%2 == 1 {
+					now = futureNow
+					want = wantFutureStateDig
+				}
+				gotState, err := st.StateDigest(now)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if gotState != want {
+					errCh <- fmt.Errorf("StateDigest(%d) = %x, want %x", now, gotState, want)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkMemStoreOpsDigestParallel(b *testing.B) {
+	st, _ := populateBenchmarkStore(b, 1000, 1000)
+	want, err := st.OpsDigest()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			got, err := st.OpsDigest()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if got != want {
+				b.Fatalf("OpsDigest = %x, want %x", got, want)
+			}
+		}
+	})
+}
+
+func BenchmarkMemStoreStateDigestParallel(b *testing.B) {
+	st, now := populateBenchmarkStore(b, 1000, 1000)
+	want, err := st.StateDigest(now)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			got, err := st.StateDigest(now)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if got != want {
+				b.Fatalf("StateDigest = %x, want %x", got, want)
+			}
+		}
+	})
+}
+
+// BenchmarkMemStoreStateDigestContention measures parallel read throughput
+// (OpsDigest + OpCount) while StateDigest repeatedly recomputes the digest of a
+// 1,000-entity materialized state.
+func BenchmarkMemStoreStateDigestContention(b *testing.B) {
+	st, now := populateBenchmarkStore(b, 1000, 1000)
+	wantOps, err := st.OpsDigest()
+	if err != nil {
+		b.Fatal(err)
+	}
+	wantState, err := st.StateDigest(now)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	var wg gosync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			st.mu.Lock()
+			st.cachedStateDigestOK = false
+			st.mu.Unlock()
+			got, err := st.StateDigest(now)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			if got != wantState {
+				b.Errorf("StateDigest = %x, want %x", got, wantState)
+				return
+			}
+		}
+	}()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			got, err := st.OpsDigest()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if got != wantOps {
+				b.Fatalf("OpsDigest = %x, want %x", got, wantOps)
+			}
+			_ = st.OpCount()
+		}
+	})
+	b.StopTimer()
+	close(done)
+	wg.Wait()
+}

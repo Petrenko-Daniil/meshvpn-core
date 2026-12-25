@@ -153,6 +153,27 @@ func BenchmarkDeviceBundleOne10k(b *testing.B) {
 	}
 }
 
+// BenchmarkBundleCompilerAWG1k measures warm BundleCompiler.Compile latency on
+// a 1,000-device state with an AmneziaWG endpoint and lease.
+func BenchmarkBundleCompilerAWG1k(b *testing.B) {
+	st, sec, vin, devIDs := benchScaleState(b, 1_000)
+	bc, err := NewBundleCompiler(st, sec, vin, tNow)
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Warm nodeKeys and awgBooks caches before timing.
+	if _, _, err := bc.Compile(devIDs[0]); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, _, err := bc.Compile(devIDs[0]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkDeviceBundlesAll10k compiles bundles for all 10k devices via
 // BundleCompiler.
 func BenchmarkDeviceBundlesAll10k(b *testing.B) {

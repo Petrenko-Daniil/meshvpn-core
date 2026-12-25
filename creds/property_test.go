@@ -382,6 +382,10 @@ func TestPropNodeAndDeriveFormats(t *testing.T) {
 				if err != nil || len(pub) != 32 {
 					rt.Fatalf("invalid AWG public key: len=%d err=%v", len(pub), err)
 				}
+				privOnly := ok(AWGPrivateKey(cr))
+				if !bytes.Equal(privOnly, priv) {
+					rt.Fatalf("AWGPrivateKey mismatch: got %x, want %x", privOnly, priv)
+				}
 			}
 		}
 

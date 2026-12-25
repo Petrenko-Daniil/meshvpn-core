@@ -127,17 +127,33 @@ func uuidV4(b16 []byte) string {
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
-// AWGKeyPair clamps a 32-byte value into an X25519 private key (RFC 7748)
-// and returns it with its public key. raw must be 32 bytes.
-func AWGKeyPair(raw []byte) (priv, pub []byte) {
+// AWGPrivateKey derives and returns the clamped 32-byte X25519 private key
+// for cred_N without computing the public key. It equals the decoded
+// PrivateKey returned by Derive(cred, AWG, "").
+func AWGPrivateKey(cred []byte) ([]byte, error) {
+	k, err := ProtoKey(cred, AWG, "")
+	if err != nil {
+		return nil, err
+	}
+	return clampAWGPrivate(k), nil
+}
+
+func clampAWGPrivate(raw []byte) []byte {
 	if len(raw) != 32 {
 		panic("creds: AWGKeyPair needs 32 bytes")
 	}
-	priv = make([]byte, 32)
+	priv := make([]byte, 32)
 	copy(priv, raw)
 	priv[0] &= 248
 	priv[31] &= 127
 	priv[31] |= 64
+	return priv
+}
+
+// AWGKeyPair clamps a 32-byte value into an X25519 private key (RFC 7748)
+// and returns it with its public key. raw must be 32 bytes.
+func AWGKeyPair(raw []byte) (priv, pub []byte) {
+	priv = clampAWGPrivate(raw)
 	k, err := ecdh.X25519().NewPrivateKey(priv)
 	if err != nil { // only on a wrong length
 		panic("creds: x25519: " + err.Error())

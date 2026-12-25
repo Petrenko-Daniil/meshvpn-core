@@ -876,6 +876,14 @@ func (s *MemStore) OpCount() uint64 {
 
 // OpsDigest returns ops_digest over all stored (op_hash, copies_hash) entries.
 func (s *MemStore) OpsDigest() (crypto.Hash, error) {
+	s.mu.RLock()
+	if !s.dirtyOps {
+		dig := s.cachedOpsDig
+		s.mu.RUnlock()
+		return dig, nil
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.refreshOpsCacheLocked(); err != nil {
@@ -1411,31 +1419,57 @@ func (s *MemStore) OplogStateSnapshot(now hlc.Timestamp) (*oplog.State, error) {
 }
 
 // StateDigest computes the materialized oplog State digest at now, reusing the
-// cached state and digest when valid.
+// cached state and digest when valid. When the digest must be recomputed, the
+// CBOR encoding and hashing run outside s.mu on the immutable *oplog.State so
+// concurrent readers are not blocked.
 func (s *MemStore) StateDigest(now hlc.Timestamp) (crypto.Hash, error) {
+	var st *oplog.State
 	s.mu.RLock()
-	if s.stateCacheHitLocked(now) && s.cachedStateDigestOK {
-		dig := s.cachedStateDigest
+	if s.stateCacheHitLocked(now) {
+		if s.cachedStateDigestOK {
+			dig := s.cachedStateDigest
+			s.mu.RUnlock()
+			return dig, nil
+		}
+		st = s.cachedState
 		s.mu.RUnlock()
-		return dig, nil
+	} else {
+		_, hasHead := s.chain.Head()
+		s.mu.RUnlock()
+		if !hasHead {
+			return crypto.Hash{}, nil
+		}
 	}
-	s.mu.RUnlock()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.chain.Head(); !ok {
-		return crypto.Hash{}, nil
-	}
-	if err := s.ensureOplogStateLocked(now); err != nil {
-		return crypto.Hash{}, err
-	}
-	if !s.cachedStateDigestOK {
-		dig, err := s.cachedState.Digest()
-		if err != nil {
+	if st == nil {
+		s.mu.Lock()
+		if _, ok := s.chain.Head(); !ok {
+			s.mu.Unlock()
+			return crypto.Hash{}, nil
+		}
+		if err := s.ensureOplogStateLocked(now); err != nil {
+			s.mu.Unlock()
 			return crypto.Hash{}, err
 		}
+		if s.cachedStateDigestOK {
+			dig := s.cachedStateDigest
+			s.mu.Unlock()
+			return dig, nil
+		}
+		st = s.cachedState
+		s.mu.Unlock()
+	}
+
+	dig, err := st.Digest()
+	if err != nil {
+		return crypto.Hash{}, err
+	}
+
+	s.mu.Lock()
+	if s.cachedStateOK && s.cachedState == st && !s.cachedStateDigestOK {
 		s.cachedStateDigest = dig
 		s.cachedStateDigestOK = true
 	}
-	return s.cachedStateDigest, nil
+	s.mu.Unlock()
+	return dig, nil
 }

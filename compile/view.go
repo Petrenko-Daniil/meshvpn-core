@@ -2,7 +2,6 @@ package compile
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -239,19 +238,10 @@ func (bc *BundleCompiler) compileSlot(deviceID []byte, slot slotRec, m *bundle.M
 		if err != nil {
 			return nil, nil, fmt.Errorf("compile: cred: %w", err)
 		}
-		c, err := creds.Derive(raw, proto, "")
-		if err != nil {
-			return nil, nil, fmt.Errorf("compile: cred: %w", err)
-		}
 		var u16 [16]byte
 		copy(u16[:], uid)
 		nc := bundle.NodeCred{Target: bytes.Clone(e.Ref), User: node.FormatUserKey(u16, slot.dev.Slot)}
-		switch proto {
-		case creds.VLESS:
-			nc.Secret, _ = hex.DecodeString(strings.ReplaceAll(c.UUID, "-", ""))
-		case creds.Hysteria2:
-			nc.Secret = []byte(c.Password)
-		case creds.AWG:
+		if proto == creds.AWG {
 			book, seen := bc.awgBooks[nodeKeyStr]
 			if !seen {
 				if book, err = resolveAWG(bc.x.nodes[nodeKeyStr], bc.st.Leases); err != nil {
@@ -269,7 +259,22 @@ func (bc *BundleCompiler) compileSlot(deviceID []byte, slot slotRec, m *bundle.M
 			if v6.IsValid() {
 				nc.Addr6 = v6.AsSlice()
 			}
-			nc.Secret, _ = base64.StdEncoding.DecodeString(c.PrivateKey)
+			nc.Secret, err = creds.AWGPrivateKey(raw)
+			if err != nil {
+				return nil, nil, fmt.Errorf("compile: cred: %w", err)
+			}
+			dc.Creds = append(dc.Creds, nc)
+			continue
+		}
+		c, err := creds.Derive(raw, proto, "")
+		if err != nil {
+			return nil, nil, fmt.Errorf("compile: cred: %w", err)
+		}
+		switch proto {
+		case creds.VLESS:
+			nc.Secret, _ = hex.DecodeString(strings.ReplaceAll(c.UUID, "-", ""))
+		case creds.Hysteria2:
+			nc.Secret = []byte(c.Password)
 		}
 		dc.Creds = append(dc.Creds, nc)
 	}

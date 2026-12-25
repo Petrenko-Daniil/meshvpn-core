@@ -147,17 +147,11 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	pass, err := g.resolvePassphrase()
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer zeroBytes(pass)
-
-	unlock, err := lockStateDirContext(ctx, dir, true)
-	if err != nil {
-		return err
-	}
-	defer unlock()
+	defer release()
 
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
@@ -288,7 +282,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 		"skipped_invalid": len(parsed.Errors),
 		"truncated":       parsed.Truncated,
 	}
-	if err := a.signAndSubmit(ctx, g, body, nil, details); err != nil {
+	if err := a.signAndSubmit(ctx, g, pass, body, nil, details); err != nil {
 		return err
 	}
 	if !g.jsonOut {
@@ -432,17 +426,11 @@ func (a *App) cmdResAssign(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	pass, err := g.resolvePassphrase()
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer zeroBytes(pass)
-
-	unlock, err := lockStateDirContext(ctx, dir, true)
-	if err != nil {
-		return err
-	}
-	defer unlock()
+	defer release()
 
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
@@ -570,7 +558,7 @@ func (a *App) cmdResAssign(ctx context.Context, g *globalOpts, args []string) er
 	check := func(ch *chain.Chain, opSet *oplog.Set, rawOp []byte, opHash oplog.Hash, ts hlc.Timestamp) error {
 		return VerifySeatAssignment(ch, opSet, rawOp, opHash, resID, *seatIdx, plan.Epoch, ts)
 	}
-	if err := a.signAndSubmitChecked(ctx, g, body, plan.Deps, details, check); err != nil {
+	if err := a.signAndSubmitChecked(ctx, g, pass, body, plan.Deps, details, check); err != nil {
 		return err
 	}
 	if !g.jsonOut {
@@ -606,11 +594,11 @@ func (a *App) cmdResRelease(ctx context.Context, g *globalOpts, args []string) e
 	if err != nil {
 		return err
 	}
-	unlock, err := lockStateDirContext(ctx, dir, true)
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer release()
 
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
@@ -650,7 +638,7 @@ func (a *App) cmdResRelease(ctx context.Context, g *globalOpts, args []string) e
 	if plan.CooldownUntil > 0 {
 		details["cooldown_until"] = plan.CooldownUntil
 	}
-	if err := a.signAndSubmit(ctx, g, body, plan.Deps, details); err != nil {
+	if err := a.signAndSubmit(ctx, g, pass, body, plan.Deps, details); err != nil {
 		return err
 	}
 	if !g.jsonOut {

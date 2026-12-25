@@ -27,7 +27,7 @@ const (
 	errIOPending        = syscall.Errno(997)
 )
 
-func openStateLock(ctx context.Context, path string, initDir bool) (*os.File, error) {
+func openStateLock(ctx context.Context, path string, initDir, create bool) (*os.File, error) {
 	name, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -38,7 +38,10 @@ func openStateLock(ctx context.Context, path string, initDir bool) (*os.File, er
 		// waiters at CreateFile so their handles cannot delay the deletion.
 		share = syscall.FILE_SHARE_DELETE
 	}
-	disposition := uint32(syscall.OPEN_ALWAYS)
+	disposition := uint32(syscall.OPEN_EXISTING)
+	if create {
+		disposition = syscall.OPEN_ALWAYS
+	}
 	for {
 		h, err := syscall.CreateFile(name, syscall.GENERIC_READ|syscall.GENERIC_WRITE, share,
 			nil, disposition, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)

@@ -67,6 +67,9 @@ func TestSecretRotationDrill(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if slices.Contains(flags, "--drop-prev-extsub") && !strings.Contains(stderr, "WARNING: --drop-prev-extsub") {
+			t.Fatal("missing external key removal warning")
+		}
 		assertMode0600(t, path)
 		raw, err := os.ReadFile(path) //nolint:gosec // test-owned path
 		if err != nil {
@@ -114,6 +117,20 @@ func TestSecretRotationDrill(t *testing.T) {
 		current.CredSecretHex == old.CredSecretHex || current.SubSecretHex == old.SubSecretHex ||
 		current.ExtsubSecretHex == old.ExtsubSecretHex || current.PseudoSecretHex != old.PseudoSecretHex {
 		t.Fatal("incorrect authority transition")
+	}
+	// The local journal has no external sources. Another admin's source
+	// at the authority still needs generation zero, even after grace.
+	if old.PrevExtsubSecretHex != "" || current.PrevExtsubSecretHex != old.ExtsubSecretHex {
+		t.Fatal("incorrect previous external key with no local sources")
+	}
+	wantDropped := current
+	wantDropped.PrevExtsubSecretHex = ""
+	if export("dropped.json", "--drop-prev-extsub") != wantDropped {
+		t.Fatal("opt-out must remove only the previous external key")
+	}
+	override := export("future.json", "--secret-gen", "2")
+	if override.PrevExtsubSecretHex != current.ExtsubSecretHex || override.PrevCredSecretHex != "" || override.PrevSubSecretHex != "" {
+		t.Fatal("override must include only the preceding external key")
 	}
 	if export("override.json", "--secret-gen", "0") != old {
 		t.Fatal("explicit export override inherited the current window")
@@ -182,6 +199,9 @@ func TestSecretRotationDrill(t *testing.T) {
 	now += 1000
 	check(false)
 	expired := export("expired.json")
+	if expired.PrevExtsubSecretHex != old.ExtsubSecretHex {
+		t.Fatal("credential grace expiry dropped the previous external key")
+	}
 	if expired.PrevCredSecretHex != "" || expired.PrevSubSecretHex != "" || expired.SubSecretHex != current.SubSecretHex {
 		t.Fatal("authority grace did not end at the deadline")
 	}
@@ -191,6 +211,9 @@ func TestSecretRotationDrill(t *testing.T) {
 	}
 	run("authority", "secrets", "rotate")
 	immediate := export("immediate.json")
+	if immediate.PrevExtsubSecretHex != current.ExtsubSecretHex {
+		t.Fatal("immediate cutover must keep exactly the preceding external key")
+	}
 	if immediate.SecretGen != 2 || immediate.PrevCredSecretHex != "" || immediate.PrevSubSecretHex != "" || len(server().NodeKeys) != 1 {
 		t.Fatal("zero grace should cut over immediately")
 	}

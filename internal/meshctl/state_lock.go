@@ -63,7 +63,15 @@ func lockDirContext(ctx context.Context, dir string, exclusive, createDir bool) 
 			}
 		}
 
-		f, err := openStateLock(ctx, lockPath, createDir)
+		// During rollback the config disappears before the lock. A command
+		// arriving after the lock is deleted must leave the empty directory
+		// removable. Restored and older workspaces may have only the config.
+		f, err := openStateLock(ctx, lockPath, createDir, createDir)
+		if !createDir && errors.Is(err, os.ErrNotExist) {
+			if _, err = os.Stat(filepath.Join(cleanDir, "config.json")); err == nil {
+				f, err = openStateLock(ctx, lockPath, false, true)
+			}
+		}
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				if info, e := os.Lstat(cleanDir); e == nil && info.Mode()&os.ModeSymlink != 0 {

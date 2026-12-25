@@ -49,9 +49,23 @@ generation reuses its keys. Grace then covers generation N−1 only, which may n
 been deployed.
 
 Back up the updated workspace. After grace, export and install again to remove previous
-credential and subscription secrets from disk. The previous external subscription key
-is included while local sources or seat profiles still reference it. Replace affected
-sources and profiles before the next rotation. Authorities can read only two generations.
+credential and subscription secrets from disk.
+
+For any exported generation `g > 0`, including an explicit `--secret-gen` override,
+`export` keeps exactly the preceding external subscription key (`g-1`) in
+`prev_extsub_secret_hex`. Another admin may have added a sealed source or seat profile
+that only an authority has seen. Retaining this key does not extend device credential
+or subscription URL grace.
+
+Before the next rotation, sync with all authorities and replace any sources or seat
+profiles that still need `g-1`. Authorities cannot read older generations. To omit the
+previous external key from a fresh export, use the following command only after syncing
+and verifying that no such references remain. It prints a warning and affects only
+this file.
+
+```sh
+meshctl --state-dir STATE --passphrase-file PASSPHRASE_FILE authority secrets export --out NEW_FILE --drop-prev-extsub
+```
 
 Post-rotation runbook: deliver the exported `0600` `secrets_file` to every remaining
 authority and restart `meshd` (`SIGHUP` does not reload secrets); in `meshd`'s config,

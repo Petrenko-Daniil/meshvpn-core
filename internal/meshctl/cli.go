@@ -1186,11 +1186,11 @@ func (a *App) cmdAuthorityPublish(ctx context.Context, g *globalOpts, args []str
 	if err != nil {
 		return err
 	}
-	unlock, err := lockStateDirContext(ctx, dir, true)
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer release()
 
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
@@ -1218,7 +1218,7 @@ func (a *App) cmdAuthorityPublish(ctx context.Context, g *globalOpts, args []str
 	}
 	warnAuthorityURLPaths(a.Stderr, entries)
 
-	if err := a.signAndSubmit(ctx, g, body, nil, map[string]any{
+	if err := a.signAndSubmit(ctx, g, pass, body, nil, map[string]any{
 		"entity":  "authority_list",
 		"entries": redactedEntrySummaries(entries),
 	}); err != nil {
@@ -1257,7 +1257,7 @@ func (a *App) cmdAuthoritySecrets(ctx context.Context, g *globalOpts, args []str
 	if len(args) > 0 && args[0] == "rotate" {
 		return a.cmdRotateSecrets(ctx, g, args[1:])
 	}
-	const usage = "meshctl authority secrets export --out FILE [--secret-gen G]\n       meshctl authority secrets rotate [--grace-sec SECONDS] [--secret-gen N] [--force]"
+	const usage = "meshctl authority secrets export --out FILE [--secret-gen G] [--drop-prev-extsub]\n       meshctl authority secrets rotate [--grace-sec SECONDS] [--secret-gen N] [--force]"
 	if len(args) == 0 || args[0] != "export" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 			_, _ = fmt.Fprintln(a.Stderr, "Usage: "+usage)
@@ -1269,6 +1269,7 @@ func (a *App) cmdAuthoritySecrets(ctx context.Context, g *globalOpts, args []str
 	g.register(fs)
 	outPath := fs.String("out", "", "output file path (required; written with mode 0600)")
 	secretGen := fs.Uint64("secret-gen", 0, "override the local secret generation for this file")
+	dropPrevExtsub := fs.Bool("drop-prev-extsub", false, "omit the previous external subscription key only after sync confirms no sources or seat profiles need it")
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
 	}
@@ -1351,7 +1352,7 @@ func (a *App) cmdAuthoritySecrets(ctx context.Context, g *globalOpts, args []str
 		SubSecretHex:    hex.EncodeToString(subSec),
 		ExtsubSecretHex: hex.EncodeToString(extsubSec),
 	}
-	if err := doc.addRotation(w, owner.MasterSecret, netID[:]); err != nil {
+	if err := doc.addRotation(w, owner.MasterSecret, netID[:], *dropPrevExtsub); err != nil {
 		return err
 	}
 	payload, err := json.MarshalIndent(doc, "", "  ")
@@ -1364,6 +1365,9 @@ func (a *App) cmdAuthoritySecrets(ctx context.Context, g *globalOpts, args []str
 		return err
 	}
 
+	if *dropPrevExtsub && doc.SecretGen > 0 {
+		_, _ = fmt.Fprintf(a.Stderr, "WARNING: --drop-prev-extsub omitted the generation %d external subscription key. Sync and verify no sources or seat profiles still need it before installing this file.\n", doc.SecretGen-1)
+	}
 	if g.jsonOut {
 		return a.writeJSON(map[string]any{
 			"network_id": doc.NetworkID,
@@ -1517,13 +1521,13 @@ func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) erro
 	if err != nil {
 		return err
 	}
-	unlock, err := lockStateDirContext(ctx, dir, true)
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer release()
 
-	return a.signAndSubmit(ctx, g, body, nil, map[string]any{
+	return a.signAndSubmit(ctx, g, pass, body, nil, map[string]any{
 		"entity":     "profile",
 		"profile_id": *idStr,
 		"protocol":   *proto,
@@ -1680,13 +1684,13 @@ func (a *App) cmdNodeAdd(ctx context.Context, g *globalOpts, args []string) erro
 	if err != nil {
 		return err
 	}
-	unlock, err := lockStateDirContext(ctx, dir, true)
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer release()
 
-	if err := a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	if err := a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":  "node",
 		"node_id": hex.EncodeToString(nodeID),
 	}); err != nil {
@@ -1727,11 +1731,11 @@ func (a *App) cmdNodeRevoke(ctx context.Context, g *globalOpts, args []string) e
 	if err != nil {
 		return err
 	}
-	unlock, err := lockStateDirContext(ctx, dir, true)
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer release()
 
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
@@ -1752,7 +1756,7 @@ func (a *App) cmdNodeRevoke(ctx context.Context, g *globalOpts, args []string) e
 	if err != nil {
 		return err
 	}
-	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	return a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":  "node",
 		"action":  "revoke",
 		"node_id": hex.EncodeToString(nodeID),
@@ -1812,13 +1816,13 @@ func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	unlock, err := lockStateDirContext(ctx, dir, true)
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer release()
 
-	if err := a.signAndSubmit(ctx, g, body, nil, map[string]any{
+	if err := a.signAndSubmit(ctx, g, pass, body, nil, map[string]any{
 		"entity":  "user",
 		"user_id": hex.EncodeToString(userID),
 		"name":    *name,
@@ -1918,11 +1922,11 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	unlock, err := lockStateDirContext(ctx, dir, true)
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer release()
 
 	if *slotFlag == "" {
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
@@ -1950,7 +1954,7 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	if err := a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	if err := a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":    "device",
 		"device_id": hex.EncodeToString(deviceID),
 		"user_id":   hex.EncodeToString(userID),
@@ -2114,11 +2118,11 @@ func (a *App) cmdDeviceRevoke(ctx context.Context, g *globalOpts, args []string)
 	if err != nil {
 		return err
 	}
-	unlock, err := lockStateDirContext(ctx, dir, true)
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer release()
 
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
@@ -2139,7 +2143,7 @@ func (a *App) cmdDeviceRevoke(ctx context.Context, g *globalOpts, args []string)
 	if err != nil {
 		return err
 	}
-	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	return a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":    "device",
 		"action":    "revoke",
 		"device_id": hex.EncodeToString(deviceID),
@@ -2501,23 +2505,38 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 	return nil
 }
 
-func (a *App) signAndSubmit(ctx context.Context, g *globalOpts, body oplog.OpBody, deps [][]byte, details map[string]any) error {
-	return a.signAndSubmitChecked(ctx, g, body, deps, details, nil)
+// lockForSigning reads the passphrase once, before taking the workspace lock.
+// A passphrase file may be a FIFO with a single writer.
+func (g *globalOpts) lockForSigning(ctx context.Context, dir string) ([]byte, func(), error) {
+	pass, err := g.resolvePassphrase()
+	if err != nil {
+		return nil, nil, err
+	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		zeroBytes(pass)
+		return nil, nil, err
+	}
+	return pass, func() {
+		unlock()
+		zeroBytes(pass)
+	}, nil
+}
+
+func (a *App) signAndSubmit(ctx context.Context, g *globalOpts, pass []byte, body oplog.OpBody, deps [][]byte, details map[string]any) error {
+	return a.signAndSubmitChecked(ctx, g, pass, body, deps, details, nil)
 }
 
 func (a *App) signAndSubmitChecked(
 	ctx context.Context,
 	g *globalOpts,
+	pass []byte,
 	body oplog.OpBody,
 	deps [][]byte,
 	details map[string]any,
 	extraCheck func(ch *chain.Chain, set *oplog.Set, rawOp []byte, opHash oplog.Hash, ts hlc.Timestamp) error,
 ) error {
 	dir, err := g.resolvedStateDir()
-	if err != nil {
-		return err
-	}
-	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}

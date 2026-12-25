@@ -10,9 +10,13 @@ import (
 	"syscall"
 )
 
-func openStateLock(_ context.Context, path string, _ bool) (*os.File, error) {
+func openStateLock(_ context.Context, path string, _ bool, create bool) (*os.File, error) {
 	// Never create a symlink target or block on a FIFO before checking the type.
-	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600) //nolint:gosec // lock file inside the operator-chosen state dir, O_NOFOLLOW
+	flags := os.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	if create {
+		flags |= os.O_CREATE
+	}
+	return os.OpenFile(path, flags, 0o600) //nolint:gosec // lock file inside the operator-chosen state dir, O_NOFOLLOW
 }
 
 func lockFlags(exclusive bool) int {

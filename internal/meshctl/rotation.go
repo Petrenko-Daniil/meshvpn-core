@@ -173,13 +173,27 @@ func externalGenerations(st *oplog.State, projection *oplog.SeatProjection, gen 
 	return previous, stale
 }
 
-func (d *exportedAuthoritySecrets) addRotation(w *Workspace, master, networkID []byte) error {
+func (d *exportedAuthoritySecrets) addRotation(w *Workspace, master, networkID []byte, dropPrevExtsub bool) error {
+	if d.SecretGen == 0 {
+		return nil
+	}
+	prev := d.SecretGen - 1
+	// Another admin may have sealed sources or profiles that only the
+	// authority has seen. Local state cannot prove the previous key is unused.
+	if !dropPrevExtsub {
+		ext, err := extsub.Secret(master, networkID, prev)
+		if err != nil {
+			return err
+		}
+		defer zeroBytes(ext)
+		d.PrevExtsubSecretHex = hex.EncodeToString(ext)
+	}
+
 	r := w.Config.Rotation
-	if d.SecretGen == 0 || d.SecretGen != r.SecretGen {
+	if d.SecretGen != r.SecretGen {
 		return nil
 	}
 	d.GRotatedAt, d.GGrace = r.GRotatedAt, r.GGrace
-	prev := r.SecretGen - 1
 	now := w.Now()
 	if now < 0 || now > hlc.MaxPhysical {
 		return errors.New("invalid clock for secret export")
@@ -197,19 +211,6 @@ func (d *exportedAuthoritySecrets) addRotation(w *Workspace, master, networkID [
 		defer zeroBytes(sub)
 		d.PrevCredSecretHex = hex.EncodeToString(cred)
 		d.PrevSubSecretHex = hex.EncodeToString(sub)
-	}
-	_, _, ev, st, err := w.evalAt(hlc.New(now, 0))
-	if err != nil {
-		return err
-	}
-	needed, _ := externalGenerations(st, ev.Seats(), r.SecretGen)
-	if needed {
-		ext, err := extsub.Secret(master, networkID, prev)
-		if err != nil {
-			return err
-		}
-		defer zeroBytes(ext)
-		d.PrevExtsubSecretHex = hex.EncodeToString(ext)
 	}
 	return nil
 }

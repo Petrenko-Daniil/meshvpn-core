@@ -84,3 +84,82 @@ func TestStateLockRejectsFIFO(t *testing.T) {
 		t.Fatal("accepted a FIFO as the workspace lock")
 	}
 }
+
+func TestSigningReadsPassphraseOnceBeforeLock(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	const now = 1_700_000_000_000
+	_, _, user, _, _ := setupExportTestNetwork(t, dir, now)
+	w, err := OpenWorkspace(dir, func() int64 { return now }, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := w.ResolveAdminKey("", nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass := []byte("fifo-test-passphrase")
+	if _, err := saveAdminKeyOverwrite(dir, rand.Reader, admin, pass); err != nil {
+		t.Fatal(err)
+	}
+	for i, args := range [][]string{
+		{"res", "import", "--label", "fifo", "--file", writeTempSubFile(t, sampleFakeSubContent())},
+		{"res", "assign", "--res", "fifo", "--seat", "0", "--user", user},
+		{"res", "release", "--res", "fifo", "--seat", "0"},
+		{"user", "add", "--name", "fifo-user"},
+	} {
+		t.Run(strings.Join(args[:2], "-"), func(t *testing.T) {
+			fifo := filepath.Join(t.TempDir(), "pass")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			app := &App{Stdout: io.Discard, Stderr: io.Discard, Rand: rand.Reader,
+				Now: func() int64 { return now + 10_000 + int64(i)*1000 }}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				result <- app.Execute(ctx, append([]string{"--state-dir", dir, "--offline", "--passphrase-file", fifo}, args...))
+			}()
+
+			// Wait for the reader, then unlink before sending EOF. Any second
+			// open fails immediately instead of hanging the test.
+			var writer *os.File
+			for {
+				writer, err = os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // test FIFO
+				if !errors.Is(err, syscall.ENXIO) {
+					break
+				}
+				select {
+				case err := <-result:
+					t.Fatalf("command returned before reading passphrase: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = writer.Close() }()
+			if err := os.Remove(fifo); err != nil {
+				t.Fatal(err)
+			}
+			lockCtx, stop := context.WithTimeout(ctx, time.Second)
+			defer stop()
+			unlock, err := lockStateDirContext(lockCtx, dir, true)
+			if err != nil {
+				t.Fatalf("workspace locked while waiting for passphrase: %v", err)
+			}
+			unlock()
+			if _, err := writer.Write(pass); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

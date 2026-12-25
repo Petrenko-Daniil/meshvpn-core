@@ -226,7 +226,7 @@ func TestRotationSecretGenFlag(t *testing.T) {
 }
 
 func TestStateLockExcludesOtherHolders(t *testing.T) {
-	dir := t.TempDir()
+	dir, _ := initKeysTestState(t)
 	unlock, err := lockStateDirContext(context.Background(), dir, true)
 	if err != nil {
 		t.Fatal(err)
@@ -253,7 +253,7 @@ func TestStateLockExcludesOtherHolders(t *testing.T) {
 }
 
 func TestStateLockContextAndSharedAccess(t *testing.T) {
-	dir := t.TempDir()
+	dir, _ := initKeysTestState(t)
 	u1, err := lockStateDirContext(context.Background(), dir, false)
 	if err != nil {
 		t.Fatal(err)
@@ -842,7 +842,7 @@ func countUsers(st *oplog.State) int {
 	return n
 }
 
-func TestSecretRotationReleasedSeatAndRevokedResourceDoNotExportPrevExtsubSecret(t *testing.T) {
+func TestSecretRotationKeepsPrevExtsubAfterLocalRevocationAndRelease(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state")
 	now := int64(1_700_000_000_000)
 	_, _, userHex, _, _ := setupExportTestNetwork(t, state, now)
@@ -995,19 +995,19 @@ func TestSecretRotationReleasedSeatAndRevokedResourceDoNotExportPrevExtsubSecret
 	}
 	signAndPut(unsealedSeatBody, [][]byte{unsealedResHash[:]})
 
-	// Rotate to generation 1 (compromise recovery): none of the revoked/released/unsealed
-	// gen-0 records still need decryption, so PrevExtsubSecretHex must be empty.
+	// Local revocations do not rule out generation-zero sources on the authority.
+	doc0 := export("gen0.json")
 	run("authority", "secrets", "rotate")
 	doc1 := export("gen1.json")
 	if doc1.SecretGen != 1 {
 		t.Fatalf("SecretGen = %d, want 1", doc1.SecretGen)
 	}
-	if doc1.PrevExtsubSecretHex != "" {
-		t.Fatalf("exported compromised gen-0 PrevExtsubSecretHex for revoked/released/unsealed records: %s", doc1.PrevExtsubSecretHex)
+	if doc1.PrevExtsubSecretHex != doc0.ExtsubSecretHex {
+		t.Fatal("lost the generation-zero external key after local revocation")
 	}
 
 	// Now assign seat 1 on unsealedRes at gen 1 (creating active profile_sealed at gen 1),
-	// then rotate to gen 2: gen 1 MUST be exported while active, and MUST disappear after release.
+	// then rotate to gen 2: gen 1 must remain available even after release.
 	now += 1000
 	run("res", "assign", "--res", hex.EncodeToString(unsealedResID), "--seat", "1", "--user", userHex)
 	run("authority", "secrets", "rotate")
@@ -1017,12 +1017,12 @@ func TestSecretRotationReleasedSeatAndRevokedResourceDoNotExportPrevExtsubSecret
 	}
 	run("res", "release", "--res", hex.EncodeToString(unsealedResID), "--seat", "1")
 	doc2Released := export("gen2-released.json")
-	if doc2Released.PrevExtsubSecretHex != "" {
-		t.Fatalf("released gen-1 seat still exported PrevExtsubSecretHex: %s", doc2Released.PrevExtsubSecretHex)
+	if doc2Released.PrevExtsubSecretHex != doc1.ExtsubSecretHex {
+		t.Fatal("lost the generation-one external key after local release")
 	}
 }
 
-func TestRotationOnlyExportsCompiledSeatProfiles(t *testing.T) {
+func TestRotationKeepsPreviousKeyForInactiveSeatProfiles(t *testing.T) {
 	for _, reason := range []string{"expiry", "revoked holder", "over capacity"} {
 		t.Run(reason, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1038,7 +1038,7 @@ func TestRotationOnlyExportsCompiledSeatProfiles(t *testing.T) {
 				}
 				return stderr
 			}
-			check := func(want bool) {
+			check := func() {
 				t.Helper()
 				file := filepath.Join(t.TempDir(), "export.json")
 				run("authority", "secrets", "export", "--out", file)
@@ -1050,8 +1050,8 @@ func TestRotationOnlyExportsCompiledSeatProfiles(t *testing.T) {
 				if err := json.Unmarshal(raw, &fields); err != nil {
 					t.Fatal(err)
 				}
-				if _, got := fields["prev_extsub_secret_hex"]; got != want {
-					t.Errorf("previous external key present = %v, want %v", got, want)
+				if _, got := fields["prev_extsub_secret_hex"]; !got {
+					t.Error("missing previous external key")
 				}
 			}
 
@@ -1065,18 +1065,46 @@ func TestRotationOnlyExportsCompiledSeatProfiles(t *testing.T) {
 			run("res", "assign", "--res", "test", "--seat", seat, "--user", user, "--not-after", "1700000020")
 			run("authority", "secrets", "rotate")
 			now = 1_700_000_019_999
-			check(reason != "over capacity")
+			check()
 			switch reason {
 			case "expiry":
 				now++
 			case "revoked holder":
 				run("node", "revoke", "--id", node)
 			}
-			check(false)
+			check()
 			if strings.Contains(run("authority", "secrets", "rotate"), "predates") {
 				t.Error("inactive profile caused stale-generation warning")
 			}
 		})
+	}
+}
+
+func TestLateCommandCannotRecreateLockDuringInitRollback(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	unlock, _, err := lockInitDirContext(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.Remove(filepath.Join(dir, stateLockName))
+	unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a fresh command between CloseHandle and RemoveDirectory.
+	for _, exclusive := range []bool{false, true} {
+		u, err := lockStateDirContext(t.Context(), dir, exclusive)
+		if err == nil {
+			u()
+			t.Fatal("late command recreated the lock during rollback")
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatalf("rollback left a directory blocking restore: %v", err)
 	}
 }
 

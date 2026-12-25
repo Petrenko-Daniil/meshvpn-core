@@ -2,6 +2,8 @@ package meshctl
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -41,5 +43,108 @@ func TestBackupRestoreVerifiesAndRestoresWorkspace(t *testing.T) {
 	}
 	if err := RestoreState(corrupt, filepath.Join(t.TempDir(), "bad"), pass, nil); err == nil {
 		t.Fatal("tampered backup accepted")
+	}
+}
+
+// initEncryptedBackupState creates a state directory whose owner.key and admin
+// key are encrypted with passA, and returns the state dir and its admin key id.
+func initEncryptedBackupState(t *testing.T, passA []byte) (stateDir, adminKeyID string) {
+	t.Helper()
+	stateDir = filepath.Join(t.TempDir(), "state")
+	passFile := filepath.Join(t.TempDir(), "pass")
+	if err := os.WriteFile(passFile, append(bytes.Clone(passA), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, err := runCLI(t, 1_700_000_000_000, nil, "--state-dir", stateDir, "--json", "--passphrase-file", passFile, "init", "--name", "backup-enc")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, errOut)
+	}
+	var info struct {
+		AdminKeyID string `json:"admin_key_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &info); err != nil {
+		t.Fatal(err)
+	}
+	return stateDir, info.AdminKeyID
+}
+
+func assertNoBackupFile(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("backup file must not be written on failure, stat err=%v", err)
+	}
+}
+
+func TestBackupRefusesWrongPassphrase(t *testing.T) {
+	passA := []byte("state passphrase A")
+	stateDir, _ := initEncryptedBackupState(t, passA)
+	out := filepath.Join(t.TempDir(), "wrong.meshbackup")
+	err := BackupState(stateDir, out, bytes.NewReader(bytes.Repeat([]byte{7}, 64)), []byte("another passphrase"))
+	if err == nil {
+		t.Fatal("backup with a passphrase that does not open owner.key succeeded")
+	}
+	assertNoBackupFile(t, out)
+}
+
+func TestBackupRefusesAdminKeyWithOtherPassphrase(t *testing.T) {
+	passA := []byte("state passphrase A")
+	passB := []byte("other passphrase B")
+	stateDir, adminID := initEncryptedBackupState(t, passA)
+	rec, err := LoadAdminKey(stateDir, adminID, passA, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Re-seal this one admin key under passB; owner.key stays under passA.
+	if _, err := saveAdminKeyOverwrite(stateDir, bytes.NewReader(bytes.Repeat([]byte{9}, 64)), rec, passB); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "mixed.meshbackup")
+	err = BackupState(stateDir, out, bytes.NewReader(bytes.Repeat([]byte{7}, 64)), passA)
+	if err == nil {
+		t.Fatal("backup with an admin key under another passphrase succeeded")
+	}
+	assertNoBackupFile(t, out)
+}
+
+func TestBackupRefusesMissingOwnerKey(t *testing.T) {
+	passA := []byte("state passphrase A")
+	stateDir, _ := initEncryptedBackupState(t, passA)
+	if err := os.Remove(filepath.Join(stateDir, "owner.key")); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "noowner.meshbackup")
+	if err := BackupState(stateDir, out, bytes.NewReader(bytes.Repeat([]byte{7}, 64)), passA); err == nil {
+		t.Fatal("backup without owner.key succeeded")
+	}
+	assertNoBackupFile(t, out)
+}
+
+func TestBackupEncryptedSuccessRoundTripsThroughRestore(t *testing.T) {
+	passA := []byte("state passphrase A")
+	stateDir, adminID := initEncryptedBackupState(t, passA)
+	out := filepath.Join(t.TempDir(), "good.meshbackup")
+	if err := BackupState(stateDir, out, bytes.NewReader(bytes.Repeat([]byte{7}, 64)), passA); err != nil {
+		t.Fatal(err)
+	}
+	assertMode0600(t, out)
+	target := filepath.Join(t.TempDir(), "restored")
+	if err := RestoreState(out, target, passA, io.Discard); err != nil {
+		t.Fatalf("restore of verified backup: %v", err)
+	}
+	if _, err := LoadOwnerSecrets(target, passA, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAdminKey(target, adminID, passA, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	// The verified backup must not leave staging directories behind.
+	entries, err := os.ReadDir(filepath.Dir(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != filepath.Base(out) {
+			t.Fatalf("unexpected leftover %s", e.Name())
+		}
 	}
 }

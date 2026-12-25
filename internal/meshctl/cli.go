@@ -1976,6 +1976,7 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	if len(args) == 0 || args[0] != "export" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl bundle export --audience <device|node> --id <hex> [--bucket default] [--ttl 24h] [--out <file>]")
+			_, _ = fmt.Fprintln(a.Stderr, "Exports an offline NetworkBundle from the local workspace. AWG IPv4 entries require an authority-allocated AwgLease op (ADR-0018, ADR-0030) and are omitted when absent locally.")
 			return nil
 		}
 		return &exitCodeError{code: 2, msg: "usage: meshctl bundle export [flags]"}
@@ -1987,6 +1988,11 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	bucketStr := fs.String("bucket", "default", "device entry bucket")
 	ttl := fs.Duration("ttl", 24*time.Hour, "bundle NotAfter validity window")
 	outPath := fs.String("out", "", "output file path (default stdout)")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl bundle export --audience <device|node> --id <hex> [--bucket default] [--ttl 24h] [--out <file>]")
+		_, _ = fmt.Fprintln(a.Stderr, "Exports an offline NetworkBundle from the local workspace. AWG IPv4 entries require an authority-allocated AwgLease op (ADR-0018, ADR-0030) and are omitted when absent locally; enroll online or run 'meshvpn bundle update' for AWG.")
+		fs.PrintDefaults()
+	}
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
 	}
@@ -2070,6 +2076,7 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 		CreatedHLC:  created,
 		NotAfterHLC: notAfter,
 		Bucket:      []byte(*bucketStr),
+		Warn:        a.Stderr,
 	})
 	if err != nil {
 		return err

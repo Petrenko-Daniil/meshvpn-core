@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -45,6 +46,9 @@ type BundleExportRequest struct {
 	CreatedHLC  uint64
 	NotAfterHLC uint64
 	Bucket      []byte
+	// Warn, if non-nil, receives human-readable warnings produced during
+	// export (for example, AWG entries omitted for lack of a local AwgLease).
+	Warn io.Writer
 }
 
 // SubExportRequest carries the inputs needed by core/compile to render a
@@ -205,6 +209,7 @@ func exportDeviceBundle(
 	if err != nil {
 		return nil, fmt.Errorf("bundle export: %w", err)
 	}
+	warnOmittedAWG(req.Warn, view, dc)
 	if len(userID) == creds.UserIDSize {
 		tokRaw, _, err := sync.BundleToken(subSec, userID, devID)
 		if err != nil {
@@ -477,6 +482,57 @@ func hlcPhysicalSec(t uint64) int64 {
 		return 0
 	}
 	return p / 1000
+}
+
+// warnOmittedAWG reports AWG entries present in view whose credentials were
+// omitted from dc. Per ADR-0018 and ADR-0030, AWG IPv4 tunnel addresses are
+// pinned by authority-allocated AwgLease ops and nodes never install unleased
+// peers, so offline export intentionally omits AWG credentials when the local
+// workspace has no active AwgLease for the device.
+func warnOmittedAWG(w io.Writer, view *bundle.ClientView, dc *bundle.DeviceCreds) {
+	if w == nil || view == nil || dc == nil {
+		return
+	}
+	hasCred := make(map[string]struct{}, len(dc.Creds))
+	for _, c := range dc.Creds {
+		hasCred[string(c.Target)] = struct{}{}
+	}
+	var omitted []string
+	for _, e := range view.Entries {
+		if e.Transport.Protocol != compile.ProtoAWG {
+			continue
+		}
+		if _, ok := hasCred[string(e.Ref)]; ok {
+			continue
+		}
+		omitted = append(omitted, formatEntryRef(e.Ref))
+	}
+	if len(omitted) == 0 {
+		return
+	}
+	noun := "entry"
+	if len(omitted) != 1 {
+		noun = "entries"
+	}
+	_, _ = fmt.Fprintf(
+		w,
+		"WARNING: omitted %d AWG %s (%s) from offline device bundle: "+
+			"AWG IPv4 addresses require an AwgLease op allocated by an authority (ADR-0018, ADR-0030), "+
+			"which is not present in the local meshctl workspace; "+
+			"enroll online or run 'meshvpn bundle update' against an authority to receive AWG credentials\n",
+		len(omitted), noun, strings.Join(omitted, ", "),
+	)
+}
+
+func formatEntryRef(b []byte) string {
+	for _, c := range b {
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' || c == '/' || c == ':'
+		if !ok {
+			return hex.EncodeToString(b)
+		}
+	}
+	return string(b)
 }
 
 func defaultTactics() bundle.Tactics {

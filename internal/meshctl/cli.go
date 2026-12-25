@@ -223,6 +223,10 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 		return nil
 	case "init":
 		return a.cmdInit(ctx, &g, rest)
+	case "backup":
+		return a.cmdBackup(&g, rest)
+	case "restore":
+		return a.cmdRestore(&g, rest)
 	case "key":
 		return a.cmdKey(&g, rest)
 	case "authority":
@@ -261,6 +265,8 @@ Usage:
 
 Commands:
   init              Initialize a new network root, keys, and chain
+  backup            Create an encrypted backup of the operator state directory
+  restore           Verify and restore an encrypted operator state backup
   key               Manage trust-chain and local signing keys (list, add, revoke, grant-res)
   authority         Manage configured authority endpoints, list, and secrets (list, add, remove, publish, secrets)
   profile           Manage transport profiles (add)

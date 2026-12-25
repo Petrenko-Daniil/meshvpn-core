@@ -1,0 +1,215 @@
+package meshctl
+
+import (
+	"archive/tar"
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const maxBackupSize = 256 << 20
+
+// BackupState writes a passphrase-encrypted snapshot of a meshctl state directory.
+func BackupState(dir, output string, rnd io.Reader, passphrase []byte) error {
+	if len(passphrase) == 0 {
+		return fmt.Errorf("backup requires a non-empty passphrase")
+	}
+	var payload bytes.Buffer
+	tw := tar.NewWriter(&payload)
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == dir {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("state contains symlink %s", path)
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("state contains non-regular file %s", path)
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(path) //nolint:gosec // path comes from walking the operator's own state directory
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		h := &tar.Header{Name: filepath.ToSlash(rel), Mode: 0600, Size: info.Size(), Typeflag: tar.TypeReg}
+		if err := tw.WriteHeader(h); err != nil {
+			return err
+		}
+		_, err = io.Copy(tw, io.LimitReader(f, maxBackupSize+1))
+		return err
+	})
+	if err != nil {
+		_ = tw.Close()
+		return fmt.Errorf("read state: %w", err)
+	}
+	if payload.Len() > maxBackupSize {
+		return fmt.Errorf("state exceeds backup size limit")
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	sealed, err := sealEnvelope(rnd, payload.Bytes(), passphrase)
+	if err != nil {
+		return err
+	}
+	return writeFile0600Exclusive(output, sealed)
+}
+
+// RestoreState authenticates, extracts, and verifies a backup before installing it.
+// The target must not already exist.
+func RestoreState(input, target string, passphrase []byte, warn io.Writer) error {
+	if len(passphrase) == 0 {
+		return fmt.Errorf("restore requires a non-empty passphrase")
+	}
+	raw, err := os.ReadFile(input) //nolint:gosec // the operator names the backup file to restore
+	if err != nil {
+		return err
+	}
+	plain, encrypted, err := openEnvelope(raw, passphrase)
+	if err != nil {
+		return err
+	}
+	if !encrypted {
+		return fmt.Errorf("backup is not encrypted")
+	}
+	if len(plain) > maxBackupSize {
+		return fmt.Errorf("backup exceeds size limit")
+	}
+	parent := filepath.Dir(target)
+	stage, err := os.MkdirTemp(parent, ".meshctl-restore-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(stage) }()
+	tr := tar.NewReader(bytes.NewReader(plain))
+	seen := map[string]bool{}
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(filepath.Clean(filepath.FromSlash(h.Name)))
+		if name == "." || strings.HasPrefix(name, "../") || filepath.IsAbs(name) || name != h.Name || seen[name] || h.Typeflag != tar.TypeReg || h.Size < 0 || h.Size > maxBackupSize {
+			return fmt.Errorf("invalid backup entry %q", h.Name)
+		}
+		seen[name] = true
+		p := filepath.Join(stage, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), dirMode); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, keyFileMode) //nolint:gosec // p is validated above to stay inside the staging directory
+		if err != nil {
+			return err
+		}
+		_, cpErr := io.CopyN(f, tr, h.Size)
+		closeErr := f.Close()
+		if cpErr != nil {
+			return cpErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	if _, err := OpenWorkspace(stage, nil, nil); err != nil {
+		return fmt.Errorf("backup verification failed: %w", err)
+	}
+	if _, err := LoadOwnerSecrets(stage, passphrase, warn); err != nil {
+		return fmt.Errorf("backup verification failed: %w", err)
+	}
+	ids, err := ListAdminKeys(stage)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := LoadAdminKey(stage, id, passphrase, warn); err != nil {
+			return fmt.Errorf("backup verification failed: %w", err)
+		}
+	}
+	if _, err := os.Lstat(target); err == nil {
+		return fmt.Errorf("restore target already exists: %s", target)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return os.Rename(stage, target)
+}
+
+func (a *App) cmdBackup(g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl backup", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	out := fs.String("out", "", "encrypted backup output file")
+	if err := fs.Parse(args); err != nil {
+		return &exitCodeError{code: 2, msg: err.Error()}
+	}
+	if *out == "" || fs.NArg() != 0 {
+		return &exitCodeError{code: 2, msg: "usage: meshctl backup --out FILE"}
+	}
+	pass, err := g.resolvePassphrase()
+	if err != nil {
+		return err
+	}
+	if len(pass) == 0 {
+		return fmt.Errorf("backup requires --passphrase-file or MESHCTL_PASSPHRASE")
+	}
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	if _, err := OpenWorkspace(dir, a.Now, a.Rand); err != nil {
+		return err
+	}
+	if err := BackupState(dir, *out, a.Rand, pass); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(a.Stdout, "Encrypted state backup written to %s\n", *out)
+	return nil
+}
+
+func (a *App) cmdRestore(g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl restore", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	in := fs.String("in", "", "encrypted backup input file")
+	if err := fs.Parse(args); err != nil {
+		return &exitCodeError{code: 2, msg: err.Error()}
+	}
+	if *in == "" || fs.NArg() != 0 {
+		return &exitCodeError{code: 2, msg: "usage: meshctl restore --in FILE --state-dir NEW_DIR"}
+	}
+	pass, err := g.resolvePassphrase()
+	if err != nil {
+		return err
+	}
+	if len(pass) == 0 {
+		return fmt.Errorf("restore requires --passphrase-file or MESHCTL_PASSPHRASE")
+	}
+	target, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	if err := RestoreState(*in, target, pass, a.Stderr); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(a.Stdout, "Verified state backup restored to %s\n", target)
+	return nil
+}

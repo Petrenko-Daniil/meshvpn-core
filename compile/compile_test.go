@@ -21,6 +21,7 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/creds"
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/node"
 	"meshvpn.local/core/oplog"
@@ -860,5 +861,431 @@ func TestSubscribeSkipsUnverifiedRealityFingerprint(t *testing.T) {
 	ok := must(Subscribe(&v, c))
 	if len(ok.Links) != len(base.Links) || len(ok.Skipped) != len(base.Skipped) {
 		t.Fatalf("chrome_155: skipped %q, %d links", ok.Skipped, len(ok.Links))
+	}
+}
+
+func TestDeviceBundleRealityFingerprintSynonyms(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		visionParams       map[string]bundle.Scalar
+		xhttpParams        map[string]bundle.Scalar
+		hy2Extra, awgExtra map[string]bundle.Scalar
+		skipVLESS          bool
+	}{
+		{
+			name:         "fingerprint_without_fp",
+			visionParams: map[string]bundle.Scalar{"fingerprint": bundle.Text("edge")},
+			xhttpParams:  map[string]bundle.Scalar{"fingerprint": bundle.Text("ios")},
+			hy2Extra:     map[string]bundle.Scalar{"fingerprint": bundle.Text("edge")},
+			awgExtra:     map[string]bundle.Scalar{"fingerprint": bundle.Text("edge")},
+			skipVLESS:    true,
+		},
+		{
+			name:         "fp_valid_with_forbidden_synonym",
+			visionParams: map[string]bundle.Scalar{ParamFP: bundle.Text("chrome"), "fingerprint": bundle.Text("edge")},
+			xhttpParams:  map[string]bundle.Scalar{ParamFP: bundle.Text("chrome"), "client-fingerprint": bundle.Text("qq")},
+			hy2Extra:     map[string]bundle.Scalar{"FP": bundle.Text("ios")},
+			awgExtra:     map[string]bundle.Scalar{"client-fingerprint": bundle.Text("360")},
+			skipVLESS:    true,
+		},
+		{
+			name:         "case_and_nested_synonyms",
+			visionParams: map[string]bundle.Scalar{"FP": bundle.Text("360")},
+			xhttpParams:  map[string]bundle.Scalar{"tls.fingerprint": bundle.Text("android")},
+			skipVLESS:    true,
+		},
+		{
+			name:         "utls_synonym_and_non_text",
+			visionParams: map[string]bundle.Scalar{"utls.fingerprint": bundle.Text("chrome_999")},
+			xhttpParams:  map[string]bundle.Scalar{"client_fingerprint": bundle.Uint(1)},
+			skipVLESS:    true,
+		},
+		{
+			name:         "synonym_allowed_value",
+			visionParams: map[string]bundle.Scalar{"fingerprint": bundle.Text("random")},
+			xhttpParams:  map[string]bundle.Scalar{"fingerprint": bundle.Text("randomized")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			base := f.state(t, f.ops)
+			vin := fixtureView()
+			wantView, wantCreds, err := DeviceBundle(base, f.sec, devA, vin, tNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			extras := map[string]map[string]bundle.Scalar{
+				"p-vision": tc.visionParams,
+				"p-xhttp":  tc.xhttpParams,
+				"p-hy2":    tc.hy2Extra,
+				"p-awg":    tc.awgExtra,
+			}
+			for _, p := range base.Profiles {
+				ex := extras[string(p.ID)]
+				if len(ex) == 0 {
+					continue
+				}
+				params := maps.Clone(p.Params)
+				maps.Copy(params, ex)
+				f.put(t, oplog.EntityTransportProfile, p.ID, tChange, map[uint64]any{oplog.ProfileParams: params})
+			}
+			st := f.state(t, f.ops)
+			gotView, gotCreds, err := DeviceBundle(st, f.sec, devA, vin, tNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bc := must(NewBundleCompiler(st, f.sec, vin, tNow))
+			bcView, bcCreds, err := bc.Compile(devA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotView, bcView) || !reflect.DeepEqual(gotCreds, bcCreds) {
+				t.Fatal("BundleCompiler output differs from DeviceBundle")
+			}
+			if tc.skipVLESS {
+				wantView.Entries = slices.DeleteFunc(wantView.Entries, func(e bundle.EntryPoint) bool {
+					return e.Transport.Protocol == ProtoVLESS
+				})
+				wantCreds.Creds = slices.DeleteFunc(wantCreds.Creds, func(c bundle.NodeCred) bool {
+					return string(c.Target) == "e-vision" || string(c.Target) == "e-xhttp"
+				})
+				if !reflect.DeepEqual(gotView, wantView) {
+					t.Errorf("device view differs from expected projection:\ngot:  %+v\nwant: %+v", gotView.Entries, wantView.Entries)
+				}
+				if !reflect.DeepEqual(gotCreds, wantCreds) {
+					t.Error("device credentials differ from expected projection")
+				}
+			} else {
+				for _, ref := range []string{"e-vision", "e-xhttp"} {
+					if !slices.ContainsFunc(gotView.Entries, func(e bundle.EntryPoint) bool { return string(e.Ref) == ref }) {
+						t.Errorf("expected VLESS entry %s to remain present", ref)
+					}
+				}
+			}
+			for _, e := range gotView.Entries {
+				for k, v := range e.Transport.Params {
+					if s, ok := v.Value().(string); ok && (s == "edge" || s == "ios" || s == "qq" || s == "360" || s == "android" || s == "chrome_999") {
+						t.Errorf("entry %s copied forbidden value %s=%q", e.Ref, k, s)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSubscribeSkipsRealityFingerprintSynonyms(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	baseView, creds := out.views[string(devA)], out.creds[string(devA)]
+	rv := slices.IndexFunc(baseView.Entries, func(e bundle.EntryPoint) bool {
+		return e.Transport.Protocol == ProtoVLESS && text(e.Transport.Params, ParamNetwork) != "xhttp"
+	})
+	if rv < 0 {
+		t.Fatal("fixture has no reality-vision entry")
+	}
+	base := must(Subscribe(baseView, creds))
+
+	badCases := []struct {
+		name   string
+		params map[string]bundle.Scalar
+		forbid string
+	}{
+		{name: "fingerprint_only", params: map[string]bundle.Scalar{"fingerprint": bundle.Text("edge")}, forbid: "edge"},
+		{name: "fp_valid_plus_bad_synonym", params: map[string]bundle.Scalar{ParamFP: bundle.Text("chrome"), "fingerprint": bundle.Text("android")}, forbid: "android"},
+		{name: "client_fingerprint", params: map[string]bundle.Scalar{"client-fingerprint": bundle.Text("360")}, forbid: "360"},
+		{name: "tls_fingerprint", params: map[string]bundle.Scalar{"tls.fingerprint": bundle.Text("qq")}, forbid: "qq"},
+		{name: "upper_fp", params: map[string]bundle.Scalar{"FP": bundle.Text("ios")}, forbid: "ios"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := *baseView
+			v.Entries = slices.Clone(baseView.Entries)
+			e := v.Entries[rv]
+			e.Transport.Params = maps.Clone(e.Transport.Params)
+			maps.Copy(e.Transport.Params, tc.params)
+			v.Entries[rv] = e
+			sub := must(Subscribe(&v, creds))
+			if len(sub.Skipped) != len(base.Skipped)+1 || len(sub.Links) != len(base.Links)-1 {
+				t.Fatalf("skipped %q, %d links (baseline %d skipped, %d links)", sub.Skipped, len(sub.Links), len(base.Skipped), len(base.Links))
+			}
+			for format, raw := range map[string][]byte{"links": []byte(strings.Join(sub.Links, "\n")), "sing-box": sub.SingBox, "Xray": sub.Xray, "Clash": sub.Clash} {
+				if bytes.Contains(raw, []byte(tc.forbid)) {
+					t.Errorf("unverified fingerprint %q reached %s", tc.forbid, format)
+				}
+			}
+		})
+	}
+
+	for _, allowed := range []string{"random", "randomized"} {
+		t.Run("allowed_"+allowed, func(t *testing.T) {
+			v := *baseView
+			v.Entries = slices.Clone(baseView.Entries)
+			e := v.Entries[rv]
+			e.Transport.Params = maps.Clone(e.Transport.Params)
+			e.Transport.Params[ParamFP] = bundle.Text(allowed)
+			v.Entries[rv] = e
+			sub := must(Subscribe(&v, creds))
+			if len(sub.Links) != len(base.Links) || len(sub.Skipped) != len(base.Skipped) {
+				t.Fatalf("%s: skipped %q, %d links", allowed, sub.Skipped, len(sub.Links))
+			}
+			for format, raw := range map[string][]byte{"links": []byte(strings.Join(sub.Links, "\n")), "sing-box": sub.SingBox, "Xray": sub.Xray, "Clash": sub.Clash} {
+				if !bytes.Contains(raw, []byte(allowed)) {
+					t.Errorf("allowed fingerprint %q missing from %s", allowed, format)
+				}
+			}
+		})
+	}
+}
+
+func TestDeviceBundleProbeSinkForeignWithFilteredEndpoint(t *testing.T) {
+	foreignIP := netip.MustParseAddr("198.51.100.30")
+	nodeB := idOf("node B")
+
+	buildState := func(t *testing.T, withOverlay bool, epBucket []byte, profileID string, profileParams map[string]bundle.Scalar) *State {
+		t.Helper()
+		f := newFixture(t)
+		f.put(t, oplog.EntityTransportProfile, []byte(profileID), tChange, map[uint64]any{
+			oplog.ProfileProtocol: ProtoVLESS,
+			oplog.ProfileParams:   profileParams,
+		})
+		fields := map[uint64]any{
+			1: rep(0x05), 2: rep(0x06), 3: []any{"entry"},
+			5: []any{endpoint("b-ep", foreignIP.String(), 443, profileID, epBucket)},
+			6: "US",
+			8: map[uint64]any{1: rep(0x55), 2: []any{[]byte{0x02}}},
+		}
+		if withOverlay {
+			fields[4] = netip.MustParseAddr("100.64.0.3").AsSlice()
+		}
+		f.put(t, oplog.EntityNode, nodeB, tChange, fields)
+		return f.state(t, f.ops)
+	}
+
+	cases := []struct {
+		name     string
+		setup    func(t *testing.T) (*State, IssuerSecrets, []byte)
+		sinkAddr []byte
+	}{
+		{
+			name: "other_bucket_bad_fp",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, []byte("other"), "p-bad-fp", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+				})
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "other_bucket_bad_fingerprint_synonym",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, []byte("other"), "p-bad-syn", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), "fingerprint": bundle.Text("ios"),
+				})
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "unbucketed_bad_fp",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, nil, "p-unb-bad", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+				})
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "other_bucket_unserved_trojan",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, []byte("other"), "p-trojan", nil)
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "other_bucket_no_overlay",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, false, []byte("other"), "p-bad-fp", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+				})
+				return st, f.sec, foreignIP.AsSlice()
+			},
+		},
+		{
+			name: "ipv4_mapped_v6_probe_sink",
+			setup: func(t *testing.T) (*State, IssuerSecrets, []byte) {
+				f := newFixture(t)
+				st := buildState(t, true, []byte("other"), "p-bad-fp", map[string]bundle.Scalar{
+					ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+				})
+				mapped := netip.MustParseAddr("::ffff:" + foreignIP.String()).AsSlice()
+				return st, f.sec, mapped
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, sec, sinkAddr := tc.setup(t)
+			vin := fixtureView()
+			vin.ProbeSink = &bundle.ProbeSink{Address: sinkAddr, Port: 8080}
+			if _, _, err := DeviceBundle(st, sec, devA, vin, tNow); err == nil {
+				t.Fatalf("DeviceBundle leaked foreign endpoint address %x via ProbeSink", sinkAddr)
+			}
+			bc := must(NewBundleCompiler(st, sec, vin, tNow))
+			if _, _, err := bc.Compile([]byte("nope")); !errors.Is(err, ErrNoDevice) {
+				t.Fatalf("Compile(unknown): got %v, want ErrNoDevice", err)
+			}
+			if _, _, err := bc.Compile(devA); err == nil {
+				t.Fatalf("BundleCompiler.Compile leaked foreign endpoint address %x via ProbeSink", sinkAddr)
+			}
+		})
+	}
+
+	// Loopback ProbeSink still works when foreign endpoints have bad fp.
+	f := newFixture(t)
+	st := buildState(t, true, []byte("other"), "p-bad-fp", map[string]bundle.Scalar{
+		ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge"),
+	})
+	vin := fixtureView()
+	vin.ProbeSink = &bundle.ProbeSink{Address: []byte{127, 0, 0, 1}, Port: 8080}
+	if _, _, err := DeviceBundle(st, f.sec, devA, vin, tNow); err != nil {
+		t.Fatalf("loopback ProbeSink failed: %v", err)
+	}
+}
+
+func TestDeviceBundleEdgesAndPathsWithFilteredEndpoints(t *testing.T) {
+	// 1. Edges from another bucket's node must stay hidden even when its endpoints are filtered out.
+	f := newFixture(t)
+	nodeB := idOf("node B")
+	f.put(t, oplog.EntityTransportProfile, []byte("p-bad"), tChange, map[uint64]any{
+		oplog.ProfileProtocol: ProtoVLESS,
+		oplog.ProfileParams:   map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("b.example.com"), ParamFP: bundle.Text("edge")},
+	})
+	f.put(t, oplog.EntityNode, nodeB, tChange, map[uint64]any{
+		1: rep(0x05), 2: rep(0x06), 3: []any{"entry"}, 4: netip.MustParseAddr("100.64.0.3").AsSlice(),
+		5: []any{endpoint("b-bad", "198.51.100.30", 443, "p-bad", []byte("other"))},
+		8: map[uint64]any{1: rep(0x55), 2: []any{[]byte{0x02}}},
+	})
+	st := f.state(t, f.ops)
+	vin := fixtureView()
+	vin.Edges = []bundle.ModelEdge{
+		{From: nodeE, To: nodeX, Estimate: bundle.Estimate{RTTp50: 10, NotAfter: uint64(tLater) * 1000}},
+		{From: nodeB, To: nodeX, Estimate: bundle.Estimate{RTTp50: 10, NotAfter: uint64(tLater) * 1000}},
+	}
+	v, _, err := DeviceBundle(st, f.sec, devA, vin, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc := must(NewBundleCompiler(st, f.sec, vin, tNow))
+	bv, _, err := bc.Compile(devA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(v, bv) {
+		t.Fatal("BundleCompiler view differs from DeviceBundle")
+	}
+	if len(v.Edges) != 1 || !bytes.Equal(v.Edges[0].From, nodeE) {
+		t.Fatalf("view.Edges = %+v, want only edge from nodeE (nodeB must be hidden)", v.Edges)
+	}
+
+	// 2. When all bucket-local endpoints on nodeE are filtered out (bad fp), paths, gateway exits, and cross-bucket edges stay consistent and pass CheckView.
+	f2 := newFixture(t)
+	badFP := map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("www.example.com"), ParamFP: bundle.Text("edge")}
+	f2.put(t, oplog.EntityTransportProfile, []byte("p-vision"), tChange, map[uint64]any{oplog.ProfileProtocol: ProtoVLESS, oplog.ProfileParams: badFP})
+	f2.put(t, oplog.EntityTransportProfile, []byte("p-xhttp"), tChange, map[uint64]any{
+		oplog.ProfileProtocol: ProtoVLESS,
+		oplog.ProfileParams:   map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("www.example.com"), ParamNetwork: bundle.Text("xhttp"), ParamMode: bundle.Text("packet-up"), ParamFP: bundle.Text("edge")},
+	})
+	f2.put(t, oplog.EntityNode, nodeE, tChange, map[uint64]any{
+		1: rep(0x01), 2: rep(0x02), 3: []any{"entry"}, 4: netip.MustParseAddr("100.64.0.1").AsSlice(),
+		5: []any{
+			endpoint("e-other", "198.51.100.99", 443, "p-bad-other", []byte("other")),
+			endpoint("e-vision", "192.0.2.10", 443, "p-vision", bucket),
+			endpoint("e-xhttp", "192.0.2.10", 2053, "p-xhttp", bucket),
+		},
+		8: map[uint64]any{1: rep(0x11), 2: []any{[]byte{0xab, 0xcd}}},
+	})
+	f2.put(t, oplog.EntityTransportProfile, []byte("p-bad-other"), tChange, map[uint64]any{
+		oplog.ProfileProtocol: ProtoVLESS,
+		oplog.ProfileParams:   map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("other.example.com"), "fingerprint": bundle.Text("edge")},
+	})
+	st2 := f2.state(t, f2.ops)
+	pid := must(extsub.ProviderDomainID("prov", resA))
+	vin2 := fixtureView()
+	vin2.Edges = []bundle.ModelEdge{{From: nodeE, To: nodeX, Estimate: bundle.Estimate{RTTp50: 10, NotAfter: uint64(tLater) * 1000}}}
+	vin2.Gateway = []GatewaySeat{{
+		Resource: resA, Seat: 0, Epoch: 1, Gateway: nodeE, Beneficiary: userU1, Provider: pid,
+		Endpoints: []extsub.ExternalEndpoint{ssEndpoint(1)},
+	}}
+	for _, variant := range []bundle.Variant{bundle.VariantLogical, bundle.VariantPaths} {
+		vin2.Variant = variant
+		if variant == bundle.VariantPaths {
+			vin2.Paths = []bundle.ModelPath{{ID: []byte("path-ex"), Entry: nodeE, Exit: nodeX, Token: []byte("tok")}}
+		}
+		v2, c2, err := DeviceBundle(st2, f2.sec, devA, vin2, tNow)
+		if err != nil {
+			t.Fatalf("variant %d: %v", variant, err)
+		}
+		if len(v2.Entries) != 0 || len(v2.Paths) != 0 || len(v2.Edges) != 0 || len(c2.Creds) != 0 {
+			t.Fatalf("variant %d: got entries=%d paths=%d edges=%d creds=%d, want all 0",
+				variant, len(v2.Entries), len(v2.Paths), len(v2.Edges), len(c2.Creds))
+		}
+		if slices.ContainsFunc(v2.Nodes, func(n bundle.LogicalNode) bool { return bytes.Equal(n.Ref, ExtExitRef(resA, 0)) }) {
+			t.Fatalf("variant %d: gateway exit leaked when entry had only filtered endpoints", variant)
+		}
+	}
+
+	// 3. A filtered IPv6 endpoint must not contribute CapIPv6 to its LogicalNode.
+	f3 := newFixture(t)
+	f3.put(t, oplog.EntityTransportProfile, []byte("p-v6-bad"), tChange, map[uint64]any{
+		oplog.ProfileProtocol: ProtoVLESS,
+		oplog.ProfileParams:   map[string]bundle.Scalar{ParamSecurity: bundle.Text("reality"), ParamSNI: bundle.Text("v6.example.com"), "fingerprint": bundle.Text("edge")},
+	})
+	f3.put(t, oplog.EntityNode, nodeE, tChange, map[uint64]any{
+		1: rep(0x01), 2: rep(0x02), 3: []any{"entry"}, 4: netip.MustParseAddr("100.64.0.1").AsSlice(),
+		5: []any{
+			endpoint("e-awg", "192.0.2.10", 51820, "p-awg", bucket),
+			endpoint("e-v6-bad", "2001:db8::1", 443, "p-v6-bad", bucket),
+		},
+		8:  map[uint64]any{1: rep(0x11), 2: []any{[]byte{0xab, 0xcd}}},
+		10: map[uint64]any{1: rep(0x33), 2: pool4.String(), 3: pool6.String()},
+	})
+	v3, _, err := DeviceBundle(f3.state(t, f3.ops), f3.sec, devA, fixtureView(), tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range v3.Nodes {
+		if bytes.Equal(n.Ref, nodeE) && n.Caps&CapIPv6 != 0 {
+			t.Fatalf("nodeE Caps = %#x unexpectedly includes CapIPv6 from filtered endpoint", n.Caps)
+		}
+	}
+}
+
+func TestSubscribeFingerprintDeterminism(t *testing.T) {
+	f := newFixture(t)
+	out := compileAll(t, f, f.state(t, f.ops), tNow)
+	baseView, creds := out.views[string(devA)], out.creds[string(devA)]
+	rv := slices.IndexFunc(baseView.Entries, func(e bundle.EntryPoint) bool {
+		return e.Transport.Protocol == ProtoVLESS && text(e.Transport.Params, ParamNetwork) != "xhttp"
+	})
+	v := *baseView
+	v.Entries = slices.Clone(baseView.Entries)
+	e := v.Entries[rv]
+	e.Transport.Params = maps.Clone(e.Transport.Params)
+	e.Transport.Params[ParamFP] = bundle.Text("edge")
+	e.Transport.Params["fingerprint"] = bundle.Text("ios")
+	e.Transport.Params["client-fingerprint"] = bundle.Text("qq")
+	v.Entries[rv] = e
+
+	want := must(Subscribe(&v, creds))
+	for range 20 {
+		got := must(Subscribe(&v, creds))
+		if !slices.Equal(got.Skipped, want.Skipped) {
+			t.Fatalf("non-deterministic Skipped: got %q, want %q", got.Skipped, want.Skipped)
+		}
 	}
 }

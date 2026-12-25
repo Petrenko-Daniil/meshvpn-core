@@ -126,23 +126,50 @@ func ValidRealityFingerprint(fp string) bool {
 	return fp == "" || slices.Contains(realityFingerprints, fp)
 }
 
+// isFingerprintKey reports whether k is ParamFP or a known uTLS fingerprint
+// synonym key (case-insensitive) that could reach a client config.
+func isFingerprintKey(k string) bool {
+	switch strings.ToLower(k) {
+	case ParamFP, "fingerprint", "client-fingerprint", "client_fingerprint", "clientfingerprint",
+		"client-fp", "client_fp",
+		"tls.fingerprint", "tls-fingerprint", "tls_fingerprint", "tls.fp",
+		"utls.fingerprint", "utls-fingerprint", "utls_fingerprint", "utlsfingerprint", "utls.fp":
+		return true
+	}
+	return false
+}
+
+func deleteFingerprintKeys(p map[string]bundle.Scalar) {
+	for k := range p {
+		if isFingerprintKey(k) {
+			delete(p, k)
+		}
+	}
+}
+
 // realityFingerprintErr returns an errSkip-wrapped error for an invalid
-// fingerprint on a VLESS REALITY endpoint.
+// fingerprint on a VLESS REALITY endpoint, checking ParamFP and all synonym
+// keys that can reach client outputs.
 func realityFingerprintErr(kind node.TransportKind, params map[string]bundle.Scalar) error {
 	if kind != node.RealityVision && kind != node.XHTTP {
 		return nil
 	}
-	v, present := params[ParamFP]
-	if !present {
-		return nil
+	var keys []string
+	for k := range params {
+		if isFingerprintKey(k) {
+			keys = append(keys, k)
+		}
 	}
-	fp, ok := v.Value().(string)
-	if !ok {
-		return fmt.Errorf("%w: reality fingerprint must be text", errSkip)
-	}
-	if !ValidRealityFingerprint(fp) {
-		return fmt.Errorf("%w: reality fingerprint %q is not verified with REALITY (use one of %s)",
-			errSkip, fp, strings.Join(realityFingerprints, ", "))
+	slices.Sort(keys)
+	for _, k := range keys {
+		fp, ok := params[k].Value().(string)
+		if !ok {
+			return fmt.Errorf("%w: reality fingerprint (%s) must be text", errSkip, k)
+		}
+		if !ValidRealityFingerprint(fp) {
+			return fmt.Errorf("%w: reality fingerprint (%s) %q is not verified with REALITY (use one of %s)",
+				errSkip, k, fp, strings.Join(realityFingerprints, ", "))
+		}
 	}
 	return nil
 }
@@ -317,13 +344,13 @@ func clientParams(n *Node, kind node.TransportKind, protocol string, params map[
 		p[ParamPBK] = bundle.Bytes(n.Reality.PublicKey)
 		p[ParamSID] = bundle.Bytes(n.Reality.ShortIDs[0])
 	case node.Hysteria2:
-		delete(p, ParamFP)
+		deleteFingerprintKeys(p)
 		p[ParamPin] = bundle.Bytes(n.Hysteria2.CertSHA256)
 		if len(n.Hysteria2.PublicKey) > 0 {
 			p[ParamSPKI] = bundle.Bytes(n.Hysteria2.PublicKey)
 		}
 	case node.AmneziaWG:
-		delete(p, ParamFP)
+		deleteFingerprintKeys(p)
 		p[ParamPBK] = bundle.Bytes(n.AWG.PublicKey)
 		mtu, _ := mtuOf(params)
 		p[ParamMTU] = bundle.Uint(uint64(mtu))

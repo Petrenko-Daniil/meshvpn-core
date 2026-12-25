@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -130,17 +131,19 @@ func deviceSlot(st *State, x *index, deviceID []byte) (slotRec, bool) {
 // device produces output byte-identical to DeviceBundle without rebuilding
 // indexes, active slots, AWG lease resolution or node keys per device.
 type BundleCompiler struct {
-	st         *State
-	sec        IssuerSecrets
-	credSecret []byte
-	in         ViewInput
-	now        int64
-	x          *index
-	slots      map[string]slotRec
-	baseModel  *bundle.Model
-	seatsByUsr map[string][]GatewaySeat
-	nodeKeys   map[string][]byte
-	awgBooks   map[string]*awgAddrs
+	st           *State
+	sec          IssuerSecrets
+	credSecret   []byte
+	in           ViewInput
+	now          int64
+	x            *index
+	slots        map[string]slotRec
+	baseModel    *bundle.Model
+	seatsByUsr   map[string][]GatewaySeat
+	nodeKeys     map[string][]byte
+	awgBooks     map[string]*awgAddrs
+	probeSinkErr error
+	otherEntries map[string]bool
 }
 
 // NewBundleCompiler prepares a BundleCompiler for compiling bundles across
@@ -167,16 +170,18 @@ func NewBundleCompiler(st *State, sec IssuerSecrets, in ViewInput, now int64) (*
 		}
 	}
 	bc := &BundleCompiler{
-		st:         st,
-		sec:        sec,
-		credSecret: credSecret,
-		in:         in,
-		now:        now,
-		x:          x,
-		slots:      slots,
-		seatsByUsr: seatsByUsr,
-		nodeKeys:   make(map[string][]byte),
-		awgBooks:   make(map[string]*awgAddrs),
+		st:           st,
+		sec:          sec,
+		credSecret:   credSecret,
+		in:           in,
+		now:          now,
+		x:            x,
+		slots:        slots,
+		seatsByUsr:   seatsByUsr,
+		nodeKeys:     make(map[string][]byte),
+		awgBooks:     make(map[string]*awgAddrs),
+		probeSinkErr: checkProbeSinkForeign(st, in.Bucket, in.ProbeSink),
+		otherEntries: otherBucketEntryNodes(st, in.Bucket),
 	}
 	if len(in.Gateway) == 0 {
 		bc.baseModel = modelWithIndex(st, x, in)
@@ -204,6 +209,21 @@ func (bc *BundleCompiler) compileSlot(deviceID []byte, slot slotRec, m *bundle.M
 	view, err := bundle.Project(m, vin.Variant, deviceID, vin.Bucket)
 	if err != nil {
 		return nil, nil, fmt.Errorf("compile: %w", err)
+	}
+	if bc.probeSinkErr != nil {
+		return nil, nil, bc.probeSinkErr
+	}
+	if vin.Variant == bundle.VariantLogical && len(view.Edges) > 0 && len(bc.otherEntries) > 0 {
+		hasEntry := make(map[string]bool, len(view.Entries))
+		for _, e := range view.Entries {
+			hasEntry[string(e.Node)] = true
+		}
+		view.Edges = slices.DeleteFunc(view.Edges, func(e bundle.EdgeEstimate) bool {
+			return !hasEntry[string(e.From)] && bc.otherEntries[string(e.From)]
+		})
+		if len(view.Edges) == 0 {
+			view.Edges = nil
+		}
 	}
 	markReserve(view, vin.Gateway, slot.user.ID)
 	view.AuthorityList = bytes.Clone(vin.AuthorityList)
@@ -304,14 +324,63 @@ func DeviceBundle(st *State, sec IssuerSecrets, deviceID []byte, in ViewInput, n
 		return nil, nil, fmt.Errorf("compile: no cred_secret for generation %d", sec.SecretGen)
 	}
 	bc := &BundleCompiler{
-		st:         st,
-		sec:        sec,
-		credSecret: credSecret,
-		in:         in,
-		now:        now,
-		x:          x,
-		nodeKeys:   make(map[string][]byte),
-		awgBooks:   make(map[string]*awgAddrs),
+		st:           st,
+		sec:          sec,
+		credSecret:   credSecret,
+		in:           in,
+		now:          now,
+		x:            x,
+		nodeKeys:     make(map[string][]byte),
+		awgBooks:     make(map[string]*awgAddrs),
+		probeSinkErr: checkProbeSinkForeign(st, vin.Bucket, vin.ProbeSink),
+		otherEntries: otherBucketEntryNodes(st, vin.Bucket),
 	}
 	return bc.compileSlot(deviceID, slot, modelWithIndex(st, x, vin), vin)
+}
+
+// checkProbeSinkForeign checks ProbeSink.Address against all endpoints in st,
+// including endpoints filtered out of Model (such as bad REALITY fingerprints,
+// unserved protocols, or nodes without an overlay), so endpoint filtering
+// cannot mask a foreign or unbucketed public address leak.
+func checkProbeSinkForeign(st *State, bucket []byte, ps *bundle.ProbeSink) error {
+	if ps == nil || len(ps.Address) == 0 {
+		return nil
+	}
+	psAddr, psOK := netip.AddrFromSlice(ps.Address)
+	for i := range st.Nodes {
+		n := &st.Nodes[i]
+		for _, ep := range n.Endpoints {
+			if !ep.Address.IsValid() {
+				continue
+			}
+			if len(ep.Bucket) > 0 && bytes.Equal(ep.Bucket, bucket) {
+				continue
+			}
+			if bytes.Equal(ep.Address.AsSlice(), ps.Address) ||
+				(psOK && ep.Address.Unmap() == psAddr.Unmap()) {
+				return fmt.Errorf("compile: bundle: probe sink address %x is a public address outside bucket %q",
+					ps.Address, bucket)
+			}
+		}
+	}
+	return nil
+}
+
+// otherBucketEntryNodes returns the set of nodes in st that own at least one
+// bucketed endpoint outside bucket, including endpoints filtered out of Model.
+func otherBucketEntryNodes(st *State, bucket []byte) map[string]bool {
+	var out map[string]bool
+	for i := range st.Nodes {
+		n := &st.Nodes[i]
+		for _, ep := range n.Endpoints {
+			if len(ep.Bucket) > 0 && !bytes.Equal(ep.Bucket, bucket) {
+				if out == nil {
+					out = map[string]bool{}
+				}
+				out[string(n.ID)] = true
+				break
+			}
+		}
+	}
+	return out
 }

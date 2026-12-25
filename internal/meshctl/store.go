@@ -49,6 +49,7 @@ type AuthorState struct {
 
 // Config is persisted at <stateDir>/config.json (mode 0600).
 type Config struct {
+	Rotation      SecretRotation         `json:"rotation,omitzero"`
 	Version       uint8                  `json:"version"`
 	NetworkID     string                 `json:"network_id"`
 	NetworkName   string                 `json:"network_name"`
@@ -106,6 +107,9 @@ func OpenWorkspace(dir string, nowFn func() int64, rnd io.Reader) (*Workspace, e
 	}
 	if cfg.Version != 1 {
 		return nil, fmt.Errorf("unsupported config version %d", cfg.Version)
+	}
+	if err := cfg.Rotation.validate(); err != nil {
+		return nil, err
 	}
 	if cfg.Authors == nil {
 		cfg.Authors = map[string]AuthorState{}
@@ -174,7 +178,7 @@ func CreateWorkspace(dir string, cfg *Config, nowFn func() int64, rnd io.Reader)
 		Now:    nowFn,
 		Rand:   rnd,
 	}
-	if err := w.SaveConfig(); err != nil {
+	if err := w.saveConfigExclusive(); err != nil {
 		return nil, err
 	}
 	return w, nil
@@ -187,6 +191,14 @@ func (w *Workspace) SaveConfig() error {
 		return err
 	}
 	return writeFile0600(filepath.Join(w.Dir, "config.json"), b)
+}
+
+func (w *Workspace) saveConfigExclusive() error {
+	b, err := json.MarshalIndent(w.Config, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFile0600Exclusive(filepath.Join(w.Dir, "config.json"), b)
 }
 
 // NetworkID returns the 32-byte network ID.
@@ -286,6 +298,10 @@ func (w *Workspace) EvalState() (*chain.Chain, *oplog.Set, *oplog.State, error) 
 // EvalAtNow evaluates the log at max(HLC.Last(), Now()), returning the
 // evaluator and its materialized state so callers can also query Evaluator.Seats().
 func (w *Workspace) EvalAtNow() (*chain.Chain, *oplog.Set, *oplog.Evaluator, *oplog.State, error) {
+	return w.evalAt(max(w.HLC.Last(), hlc.New(w.Now(), 0)))
+}
+
+func (w *Workspace) evalAt(nowHLC hlc.Timestamp) (*chain.Chain, *oplog.Set, *oplog.Evaluator, *oplog.State, error) {
 	ch, err := w.Chain()
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -296,10 +312,6 @@ func (w *Workspace) EvalAtNow() (*chain.Chain, *oplog.Set, *oplog.Evaluator, *op
 	}
 	if _, ok := ch.Head(); !ok {
 		return ch, set, nil, nil, errors.New("local chain has no Genesis")
-	}
-	nowHLC := w.HLC.Last()
-	if wall := hlc.New(w.Now(), 0); wall > nowHLC {
-		nowHLC = wall
 	}
 	ev := oplog.NewEvaluator(ch, set, nowHLC)
 	return ch, set, ev, ev.State(), nil

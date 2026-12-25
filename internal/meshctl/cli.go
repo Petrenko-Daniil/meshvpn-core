@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -224,11 +225,11 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 	case "init":
 		return a.cmdInit(ctx, &g, rest)
 	case "backup":
-		return a.cmdBackup(&g, rest)
+		return a.cmdBackup(ctx, &g, rest)
 	case "restore":
 		return a.cmdRestore(&g, rest)
 	case "key":
-		return a.cmdKey(&g, rest)
+		return a.cmdKey(ctx, &g, rest)
 	case "authority":
 		return a.cmdAuthority(ctx, &g, rest)
 	case "profile":
@@ -250,7 +251,7 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 	case "status":
 		return a.cmdStatus(ctx, &g, rest)
 	case "doctor":
-		return a.cmdDoctor(&g, rest)
+		return a.cmdDoctor(ctx, &g, rest)
 	default:
 		a.printRootHelp()
 		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown command %q", cmd)}
@@ -268,7 +269,7 @@ Commands:
   backup            Create an encrypted backup of the operator state directory
   restore           Verify and restore an encrypted operator state backup
   key               Manage trust-chain and local signing keys (list, add, revoke, grant-res)
-  authority         Manage configured authority endpoints, list, and secrets (list, add, remove, publish, secrets)
+  authority         Manage endpoints, publish the list, or export and rotate authority secrets
   profile           Manage transport profiles (add)
   node              Manage network nodes (add)
   user              Manage users (add)
@@ -347,14 +348,20 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		warnUnpinnedAuthority(a.Stderr, ep)
 	}
 
+	// Use the lock's canonical spelling for rollback as well (e.g. state/.).
+	dir = filepath.Clean(dir)
+	unlock, createdDir, err := lockInitDirContext(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	ownerCheckPath := filepath.Join(dir, "owner.key")
 	if _, err := os.Lstat(ownerCheckPath); err == nil {
 		return fmt.Errorf("refusing to overwrite existing owner key %s: %w", ownerCheckPath, os.ErrExist)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("check owner key: %w", err)
 	}
-	_, dirStatErr := os.Stat(dir)
-	dirExisted := dirStatErr == nil
 	_, storeStatErr := os.Stat(filepath.Join(dir, "store"))
 	storeExisted := storeStatErr == nil
 
@@ -382,8 +389,20 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		if createdConfig {
 			_ = os.Remove(filepath.Join(dir, "config.json"))
 		}
-		if !dirExisted {
-			_ = os.Remove(dir)
+		if createdDir {
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 || entries[0].Name() != stateLockName {
+				return
+			}
+			// Unlink under lock. Unix waiters must see the directory gone
+			// before they wake up and check the inode. On Windows deletion
+			// completes only after closing the delete-sharing init handle.
+			if err := os.Remove(filepath.Join(dir, stateLockName)); err == nil {
+				if runtime.GOOS == "windows" {
+					unlock()
+				}
+				_ = os.Remove(dir)
+			}
 		}
 	}()
 
@@ -436,6 +455,7 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 		return err
 	}
 	localInitDone = true
+	unlock()
 
 	var submittedTo string
 	if !g.offline && len(auths) > 0 {
@@ -485,20 +505,20 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdKey(g *globalOpts, args []string) error {
+func (a *App) cmdKey(ctx context.Context, g *globalOpts, args []string) error {
 	if len(args) == 0 {
 		return &exitCodeError{code: 2, msg: "usage: meshctl key <list|add|revoke|grant-res> [flags]"}
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
 	case "list":
-		return a.cmdKeyList(g, rest)
+		return a.cmdKeyList(ctx, g, rest)
 	case "add":
-		return a.cmdKeyAdd(g, rest)
+		return a.cmdKeyAdd(ctx, g, rest)
 	case "revoke":
-		return a.cmdKeyRevoke(g, rest)
+		return a.cmdKeyRevoke(ctx, g, rest)
 	case "grant-res":
-		return a.cmdKeyGrantRes(g, rest)
+		return a.cmdKeyGrantRes(ctx, g, rest)
 	case "-h", "--help", "help":
 		_, _ = fmt.Fprint(a.Stderr, `Usage: meshctl key <list|add|revoke|grant-res> [flags]
 
@@ -513,7 +533,7 @@ can grant them using the root key in either of two ways, followed by 'meshctl sy
 	}
 }
 
-func (a *App) cmdKeyList(g *globalOpts, args []string) error {
+func (a *App) cmdKeyList(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl key list", flag.ContinueOnError)
 	g.register(fs)
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
@@ -523,6 +543,12 @@ func (a *App) cmdKeyList(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -586,7 +612,7 @@ func (a *App) cmdKeyList(g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
+func (a *App) cmdKeyAdd(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl key add", flag.ContinueOnError)
 	g.register(fs)
 	roleStr := fs.String("role", "admin", "key role: admin, service, or root")
@@ -663,6 +689,14 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -764,7 +798,7 @@ func (a *App) cmdKeyAdd(g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
+func (a *App) cmdKeyRevoke(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl key revoke", flag.ContinueOnError)
 	g.register(fs)
 	idHex := fs.String("id", "", "64-hex key_id to revoke")
@@ -798,6 +832,14 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -842,7 +884,7 @@ func (a *App) cmdKeyRevoke(g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
+func (a *App) cmdKeyGrantRes(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl key grant-res", flag.ContinueOnError)
 	g.register(fs)
 	idHex := fs.String("id", "", "64-hex key_id to grant res:write, res:lease, res:policy (defaults to active_admin)")
@@ -873,6 +915,14 @@ func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -961,7 +1011,7 @@ func (a *App) cmdAuthority(ctx context.Context, g *globalOpts, args []string) er
 	case "publish":
 		return a.cmdAuthorityPublish(ctx, g, rest)
 	case "secrets":
-		return a.cmdAuthoritySecrets(g, rest)
+		return a.cmdAuthoritySecrets(ctx, g, rest)
 	case "list":
 		fs := flag.NewFlagSet("meshctl authority list", flag.ContinueOnError)
 		g.register(fs)
@@ -972,6 +1022,12 @@ func (a *App) cmdAuthority(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return err
 		}
+		unlock, err := lockStateDirContext(ctx, dir, false)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1031,6 +1087,12 @@ func (a *App) cmdAuthority(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return err
 		}
+		unlock, err := lockStateDirContext(ctx, dir, true)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1075,6 +1137,12 @@ func (a *App) cmdAuthority(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return err
 		}
+		unlock, err := lockStateDirContext(ctx, dir, true)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1118,6 +1186,12 @@ func (a *App) cmdAuthorityPublish(ctx context.Context, g *globalOpts, args []str
 	if err != nil {
 		return err
 	}
+	pass, release, err := g.lockForSigning(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1144,7 +1218,7 @@ func (a *App) cmdAuthorityPublish(ctx context.Context, g *globalOpts, args []str
 	}
 	warnAuthorityURLPaths(a.Stderr, entries)
 
-	if err := a.signAndSubmit(ctx, g, body, nil, map[string]any{
+	if err := a.signAndSubmit(ctx, g, pass, body, nil, map[string]any{
 		"entity":  "authority_list",
 		"entries": redactedEntrySummaries(entries),
 	}); err != nil {
@@ -1157,13 +1231,18 @@ func (a *App) cmdAuthorityPublish(ctx context.Context, g *globalOpts, args []str
 }
 
 type exportedAuthoritySecrets struct {
-	Version         uint8  `json:"version"`
-	NetworkID       string `json:"network_id"`
-	SecretGen       uint64 `json:"secret_gen"`
-	CredSecretHex   string `json:"cred_secret_hex"`
-	PseudoSecretHex string `json:"pseudo_secret_hex"`
-	SubSecretHex    string `json:"sub_secret_hex"`
-	ExtsubSecretHex string `json:"extsub_secret_hex"`
+	GRotatedAt          uint64 `json:"g_rotated_at_unix,omitempty"`
+	GGrace              uint64 `json:"g_grace_sec,omitempty"`
+	PrevCredSecretHex   string `json:"prev_cred_secret_hex,omitempty"`
+	PrevSubSecretHex    string `json:"prev_sub_secret_hex,omitempty"`
+	PrevExtsubSecretHex string `json:"prev_extsub_secret_hex,omitempty"`
+	Version             uint8  `json:"version"`
+	NetworkID           string `json:"network_id"`
+	SecretGen           uint64 `json:"secret_gen"`
+	CredSecretHex       string `json:"cred_secret_hex"`
+	PseudoSecretHex     string `json:"pseudo_secret_hex"`
+	SubSecretHex        string `json:"sub_secret_hex"`
+	ExtsubSecretHex     string `json:"extsub_secret_hex"`
 }
 
 // String redacts all secret fields.
@@ -1174,18 +1253,23 @@ func (s exportedAuthoritySecrets) String() string {
 // GoString redacts all secret fields.
 func (s exportedAuthoritySecrets) GoString() string { return s.String() }
 
-func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
+func (a *App) cmdAuthoritySecrets(ctx context.Context, g *globalOpts, args []string) error {
+	if len(args) > 0 && args[0] == "rotate" {
+		return a.cmdRotateSecrets(ctx, g, args[1:])
+	}
+	const usage = "meshctl authority secrets export --out FILE [--secret-gen G] [--drop-prev-extsub]\n       meshctl authority secrets rotate [--grace-sec SECONDS] [--secret-gen N] [--force]"
 	if len(args) == 0 || args[0] != "export" {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-			_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl authority secrets export --out FILE [--secret-gen 0]")
+			_, _ = fmt.Fprintln(a.Stderr, "Usage: "+usage)
 			return nil
 		}
-		return &exitCodeError{code: 2, msg: "usage: meshctl authority secrets export --out FILE [--secret-gen 0]"}
+		return &exitCodeError{code: 2, msg: "usage: " + usage}
 	}
 	fs := flag.NewFlagSet("meshctl authority secrets export", flag.ContinueOnError)
 	g.register(fs)
 	outPath := fs.String("out", "", "output file path (required; written with mode 0600)")
-	secretGen := fs.Uint64("secret-gen", 0, "secret generation g to derive")
+	secretGen := fs.Uint64("secret-gen", 0, "override the local secret generation for this file")
+	dropPrevExtsub := fs.Bool("drop-prev-extsub", false, "omit the previous external subscription key only after sync confirms no sources or seat profiles need it")
 	if help, err := parseSubFlags(fs, a.Stderr, args[1:]); err != nil || help {
 		return err
 	}
@@ -1207,6 +1291,14 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1219,9 +1311,14 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer zeroBytes(owner.MasterSecret)
-	defer zeroBytes(owner.RootSeed)
+	defer zeroOwnerSecrets(owner)
+	if owner.NetworkID != hex.EncodeToString(netID[:]) {
+		return errors.New("owner key belongs to a different network")
+	}
 
+	if !visitedFlags(fs)["secret-gen"] {
+		*secretGen = w.Config.Rotation.SecretGen
+	}
 	credSec, err := creds.CredSecret(owner.MasterSecret, netID[:], *secretGen)
 	if err != nil {
 		return fmt.Errorf("derive cred_secret: %w", err)
@@ -1255,6 +1352,9 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 		SubSecretHex:    hex.EncodeToString(subSec),
 		ExtsubSecretHex: hex.EncodeToString(extsubSec),
 	}
+	if err := doc.addRotation(w, owner.MasterSecret, netID[:], *dropPrevExtsub); err != nil {
+		return err
+	}
 	payload, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
@@ -1265,6 +1365,9 @@ func (a *App) cmdAuthoritySecrets(g *globalOpts, args []string) error {
 		return err
 	}
 
+	if *dropPrevExtsub && doc.SecretGen > 0 {
+		_, _ = fmt.Fprintf(a.Stderr, "WARNING: --drop-prev-extsub omitted the generation %d external subscription key. Sync and verify no sources or seat profiles still need it before installing this file.\n", doc.SecretGen-1)
+	}
 	if g.jsonOut {
 		return a.writeJSON(map[string]any{
 			"network_id": doc.NetworkID,
@@ -1301,6 +1404,14 @@ func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1329,8 +1440,9 @@ func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string) error {
 		return err
 	}
 
-	results, pushErr := client.PushToAuthorities(ctx, w, auths)
 	netID, _ := w.NetworkID()
+	unlock()
+	results, pushErr := client.PushToAuthorities(ctx, w, auths)
 	if g.jsonOut {
 		if err := a.writeJSON(map[string]any{
 			"network_id":  hex.EncodeToString(netID[:]),
@@ -1405,7 +1517,17 @@ func (a *App) cmdProfile(ctx context.Context, g *globalOpts, args []string) erro
 	if err != nil {
 		return err
 	}
-	return a.signAndSubmit(ctx, g, body, nil, map[string]any{
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, release, err := g.lockForSigning(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	return a.signAndSubmit(ctx, g, pass, body, nil, map[string]any{
 		"entity":     "profile",
 		"profile_id": *idStr,
 		"protocol":   *proto,
@@ -1558,7 +1680,17 @@ func (a *App) cmdNodeAdd(ctx context.Context, g *globalOpts, args []string) erro
 	if err != nil {
 		return err
 	}
-	if err := a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, release, err := g.lockForSigning(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	if err := a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":  "node",
 		"node_id": hex.EncodeToString(nodeID),
 	}); err != nil {
@@ -1599,6 +1731,12 @@ func (a *App) cmdNodeRevoke(ctx context.Context, g *globalOpts, args []string) e
 	if err != nil {
 		return err
 	}
+	pass, release, err := g.lockForSigning(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1618,7 +1756,7 @@ func (a *App) cmdNodeRevoke(ctx context.Context, g *globalOpts, args []string) e
 	if err != nil {
 		return err
 	}
-	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	return a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":  "node",
 		"action":  "revoke",
 		"node_id": hex.EncodeToString(nodeID),
@@ -1674,7 +1812,17 @@ func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := a.signAndSubmit(ctx, g, body, nil, map[string]any{
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, release, err := g.lockForSigning(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	if err := a.signAndSubmit(ctx, g, pass, body, nil, map[string]any{
 		"entity":  "user",
 		"user_id": hex.EncodeToString(userID),
 		"name":    *name,
@@ -1696,7 +1844,7 @@ func (a *App) cmdDevice(ctx context.Context, g *globalOpts, args []string) error
 	case "add":
 		return a.cmdDeviceAdd(ctx, g, rest)
 	case "invite":
-		return a.cmdDeviceInvite(g, rest)
+		return a.cmdDeviceInvite(ctx, g, rest)
 	case "revoke":
 		return a.cmdDeviceRevoke(ctx, g, rest)
 	case "-h", "--help", "help":
@@ -1764,11 +1912,23 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return fmt.Errorf("slot: %w", err)
 		}
-	} else {
-		dir, err := g.resolvedStateDir()
-		if err != nil {
-			return err
-		}
+	}
+	deps, err := parseDeps(depsFlag)
+	if err != nil {
+		return err
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	pass, release, err := g.lockForSigning(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	if *slotFlag == "" {
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1780,10 +1940,6 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 		slot = NextUserDeviceSlot(st, userID)
 	}
 
-	deps, err := parseDeps(depsFlag)
-	if err != nil {
-		return err
-	}
 	body, err := BuildDevicePutBody(DeviceSpec{
 		ID:        deviceID,
 		UserID:    userID,
@@ -1798,7 +1954,7 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	if err := a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	if err := a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":    "device",
 		"device_id": hex.EncodeToString(deviceID),
 		"user_id":   hex.EncodeToString(userID),
@@ -1815,15 +1971,15 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 // cmdDeviceInvite prints the enrollment invite of a device
 // (spec/proto/authority/README.md §5.6): its bundle_token derived from
 // sub_secret[g] and the pinned authorities of the meshctl config.
-func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
+func (a *App) cmdDeviceInvite(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl device invite", flag.ContinueOnError)
 	g.register(fs)
 	devHex := fs.String("device", "", "device_id hex from 'meshctl device add' (required)")
 	outPath := fs.String("out", "", "also write the invite JSON to this file (mode 0600)")
-	secretGen := fs.Uint64("secret-gen", 0, "secret generation g of the bundle_token (the one exported to authorities)")
+	secretGen := fs.Uint64("secret-gen", 0, "override the local secret generation for this invite")
 	webPKI := fs.Bool("webpki", false, "mark authorities without a pinned key as CA-verified (webpki) instead of failing")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl device invite --device <hex> [--out FILE] [--secret-gen 0] [--webpki]")
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl device invite --device <hex> [--out FILE] [--secret-gen G] [--webpki]")
 		_, _ = fmt.Fprintln(a.Stderr, "Prints the meshvpn-invite: URI for 'meshvpn enroll'. The invite carries the device's bundle_token: treat it as a secret.")
 		fs.PrintDefaults()
 	}
@@ -1850,6 +2006,14 @@ func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1882,8 +2046,10 @@ func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer zeroBytes(owner.MasterSecret)
-	defer zeroBytes(owner.RootSeed)
+	defer zeroOwnerSecrets(owner)
+	if !visitedFlags(fs)["secret-gen"] {
+		*secretGen = w.Config.Rotation.SecretGen
+	}
 	subSec, err := creds.SubSecret(owner.MasterSecret, netID[:], *secretGen)
 	if err != nil {
 		return fmt.Errorf("derive sub_secret: %w", err)
@@ -1952,6 +2118,12 @@ func (a *App) cmdDeviceRevoke(ctx context.Context, g *globalOpts, args []string)
 	if err != nil {
 		return err
 	}
+	pass, release, err := g.lockForSigning(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -1971,7 +2143,7 @@ func (a *App) cmdDeviceRevoke(ctx context.Context, g *globalOpts, args []string)
 	if err != nil {
 		return err
 	}
-	return a.signAndSubmit(ctx, g, body, deps, map[string]any{
+	return a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":    "device",
 		"action":    "revoke",
 		"device_id": hex.EncodeToString(deviceID),
@@ -2028,6 +2200,14 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -2070,6 +2250,7 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	}
 
 	raw, err := a.Exporter.ExportBundle(ctx, BundleExportRequest{
+		Rotation:    w.Config.Rotation,
 		NetworkID:   netID,
 		Audience:    bundle.Audience{Kind: audKind, ID: audID},
 		ChainAUMs:   aums,
@@ -2148,6 +2329,14 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -2171,6 +2360,7 @@ func (a *App) cmdSub(ctx context.Context, g *globalOpts, args []string) error {
 		nowSec = uint64(now / 1000)
 	}
 	raw, err := a.Exporter.ExportSubscription(ctx, SubExportRequest{
+		SecretGen:  w.Config.Rotation.SecretGen,
 		NetworkID:  netID,
 		UserID:     userID,
 		DeviceID:   deviceID,
@@ -2205,6 +2395,14 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
+
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -2222,9 +2420,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 		return err
 	}
 
-	var statuses []AuthorityStatus
-	allHealthy := true
-	diverged := false
+	var client *AuthorityClient
 	if !g.offline && len(auths) > 0 {
 		var clientKey *crypto.PrivateKey
 		if rec, rErr := w.ResolveAdminKey(g.adminKey, pass, a.Stderr); rErr == nil {
@@ -2232,7 +2428,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 				clientKey = &pk
 			}
 		}
-		client, err := NewAuthorityClient(ClientConfig{
+		client, err = NewAuthorityClient(ClientConfig{
 			ClientKey:          clientKey,
 			KnownAuthorityKeys: w.KnownAuthoritySignKeys(),
 			RootCAs:            a.RootCAs,
@@ -2240,6 +2436,13 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 		if err != nil {
 			return err
 		}
+	}
+	unlock()
+
+	var statuses []AuthorityStatus
+	allHealthy := true
+	diverged := false
+	if client != nil {
 		statuses = client.QueryHealthAll(ctx, auths, a.Now())
 		var firstHead, firstOps string
 		hasDigest := false
@@ -2265,6 +2468,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 		"network_id":   hex.EncodeToString(netID[:]),
 		"network_name": w.Config.NetworkName,
 		"local_head":   hex.EncodeToString(head[:]),
+		"rotation":     w.Config.Rotation,
 		"local_ops":    hex.EncodeToString(opsDig[:]),
 		"op_count":     opCount,
 		"active_admin": w.Config.ActiveAdmin,
@@ -2278,6 +2482,8 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 	} else {
 		_, _ = fmt.Fprintf(a.Stdout, "Network: %s (%x)\n", w.Config.NetworkName, netID[:])
 		_, _ = fmt.Fprintf(a.Stdout, "Local:   chain_head=%x ops_digest=%x ops=%d\n", head[:], opsDig[:], opCount)
+		r := w.Config.Rotation
+		_, _ = fmt.Fprintf(a.Stdout, "Local secret generation %d (rotated at %d, grace %d seconds)\n", r.SecretGen, r.GRotatedAt, r.GGrace)
 		if len(statuses) > 0 {
 			_, _ = fmt.Fprintln(a.Stdout, "Authorities:")
 			for _, st := range statuses {
@@ -2299,23 +2505,38 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 	return nil
 }
 
-func (a *App) signAndSubmit(ctx context.Context, g *globalOpts, body oplog.OpBody, deps [][]byte, details map[string]any) error {
-	return a.signAndSubmitChecked(ctx, g, body, deps, details, nil)
+// lockForSigning reads the passphrase once, before taking the workspace lock.
+// A passphrase file may be a FIFO with a single writer.
+func (g *globalOpts) lockForSigning(ctx context.Context, dir string) ([]byte, func(), error) {
+	pass, err := g.resolvePassphrase()
+	if err != nil {
+		return nil, nil, err
+	}
+	unlock, err := lockStateDirContext(ctx, dir, true)
+	if err != nil {
+		zeroBytes(pass)
+		return nil, nil, err
+	}
+	return pass, func() {
+		unlock()
+		zeroBytes(pass)
+	}, nil
+}
+
+func (a *App) signAndSubmit(ctx context.Context, g *globalOpts, pass []byte, body oplog.OpBody, deps [][]byte, details map[string]any) error {
+	return a.signAndSubmitChecked(ctx, g, pass, body, deps, details, nil)
 }
 
 func (a *App) signAndSubmitChecked(
 	ctx context.Context,
 	g *globalOpts,
+	pass []byte,
 	body oplog.OpBody,
 	deps [][]byte,
 	details map[string]any,
 	extraCheck func(ch *chain.Chain, set *oplog.Set, rawOp []byte, opHash oplog.Hash, ts hlc.Timestamp) error,
 ) error {
 	dir, err := g.resolvedStateDir()
-	if err != nil {
-		return err
-	}
-	pass, err := g.resolvePassphrase()
 	if err != nil {
 		return err
 	}

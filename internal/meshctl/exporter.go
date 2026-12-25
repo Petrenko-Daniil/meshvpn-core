@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -34,6 +35,7 @@ var SupportedSubscriptionFormats = slices.Clone(compile.SubscriptionFormats)
 // BundleExportRequest carries the inputs needed by core/compile to build and sign
 // an offline NetworkBundle (ADR-0027, spec/bundle/README.md).
 type BundleExportRequest struct {
+	Rotation    SecretRotation
 	NetworkID   chain.Hash
 	Audience    bundle.Audience
 	ChainAUMs   [][]byte
@@ -54,6 +56,7 @@ type BundleExportRequest struct {
 // SubExportRequest carries the inputs needed by core/compile to render a
 // third-party subscription payload (spec/proto/authority/README.md §4.5).
 type SubExportRequest struct {
+	SecretGen uint64
 	NetworkID chain.Hash
 	UserID    []byte
 	DeviceID  []byte
@@ -113,7 +116,11 @@ func (e CompileExporter) ExportBundle(ctx context.Context, req BundleExportReque
 		rnd = rand.Reader
 	}
 
-	credSec, err := creds.CredSecret(req.MasterKey, req.NetworkID[:], 0)
+	if err := req.Rotation.validate(); err != nil {
+		return nil, err
+	}
+	gen := req.Rotation.SecretGen
+	credSec, err := creds.CredSecret(req.MasterKey, req.NetworkID[:], gen)
 	if err != nil {
 		return nil, fmt.Errorf("bundle export: cred_secret: %w", err)
 	}
@@ -125,7 +132,7 @@ func (e CompileExporter) ExportBundle(ctx context.Context, req BundleExportReque
 	}
 	defer zeroBytes(pseudoSec)
 
-	subSec, err := creds.SubSecret(req.MasterKey, req.NetworkID[:], 0)
+	subSec, err := creds.SubSecret(req.MasterKey, req.NetworkID[:], gen)
 	if err != nil {
 		return nil, fmt.Errorf("bundle export: sub_secret: %w", err)
 	}
@@ -137,8 +144,10 @@ func (e CompileExporter) ExportBundle(ctx context.Context, req BundleExportReque
 	}
 	sec := compile.IssuerSecrets{
 		PseudoSecret: pseudoSec,
-		CredSecrets:  map[uint64][]byte{0: credSec},
-		SecretGen:    0,
+		CredSecrets:  map[uint64][]byte{gen: credSec},
+		SecretGen:    gen,
+		GRotatedAt:   req.Rotation.GRotatedAt,
+		GGrace:       req.Rotation.GGrace,
 	}
 	nowSec := hlcPhysicalSec(req.CreatedHLC)
 
@@ -147,7 +156,15 @@ func (e CompileExporter) ExportBundle(ctx context.Context, req BundleExportReque
 	case bundle.AudienceDevice:
 		nb, err = exportDeviceBundle(rnd, req, compState, sec, subSec, nowSec)
 	case bundle.AudienceNode:
-		nb, err = exportNodeBundle(rnd, req, compState, sec, credSec, nowSec)
+		if req.Rotation.inGrace(nowSec) {
+			prev, err := creds.CredSecret(req.MasterKey, req.NetworkID[:], gen-1)
+			if err != nil {
+				return nil, err
+			}
+			defer zeroBytes(prev)
+			sec.CredSecrets[gen-1] = prev
+		}
+		nb, err = exportNodeBundle(rnd, req, compState, sec, nowSec)
 	}
 	if err != nil {
 		return nil, err
@@ -244,7 +261,6 @@ func exportNodeBundle(
 	req BundleExportRequest,
 	compState *compile.State,
 	sec compile.IssuerSecrets,
-	credSec []byte,
 	nowSec int64,
 ) (*bundle.NetworkBundle, error) {
 	nodeID := req.Audience.ID
@@ -275,18 +291,18 @@ func exportNodeBundle(
 	if err != nil {
 		return nil, fmt.Errorf("bundle export: node slots: %w", err)
 	}
-	knRaw, err := creds.NodeKey(credSec, nodeID)
-	if err != nil {
-		return nil, fmt.Errorf("bundle export: node key: %w", err)
-	}
-	var kn [bundle.NodeKeySize]byte
-	copy(kn[:], knRaw)
-	zeroBytes(knRaw)
-	defer zeroBytes(kn[:])
-
-	nk, err := bundle.SealNodeKey(rnd, boxPK, req.NetworkID[:], nodeID, sec.SecretGen, kn)
-	if err != nil {
-		return nil, fmt.Errorf("bundle export: seal node key: %w", err)
+	var keys []bundle.NodeKeyBox
+	for _, gen := range slices.Sorted(maps.Keys(sec.CredSecrets)) {
+		kn, err := creds.NodeKey(sec.CredSecrets[gen], nodeID)
+		if err != nil {
+			return nil, fmt.Errorf("bundle export: node key: %w", err)
+		}
+		nk, err := bundle.SealNodeKey(rnd, boxPK, req.NetworkID[:], nodeID, gen, [bundle.NodeKeySize]byte(kn))
+		zeroBytes(kn)
+		if err != nil {
+			return nil, fmt.Errorf("bundle export: seal node key: %w", err)
+		}
+		keys = append(keys, nk)
 	}
 
 	return &bundle.NetworkBundle{
@@ -299,7 +315,7 @@ func exportNodeBundle(
 		Chain:     req.ChainAUMs,
 		ChainHead: bytes.Clone(req.ChainHead[:]),
 		Ops:       filterNodeOps(req.OpSet),
-		NodeKeys:  []bundle.NodeKeyBox{nk},
+		NodeKeys:  keys,
 		NodeSlots: slots,
 	}, nil
 }
@@ -394,7 +410,7 @@ func (CompileExporter) ExportSubscription(ctx context.Context, req SubExportRequ
 		return nil, fmt.Errorf("sub export: %w", err)
 	}
 
-	credSec, err := creds.CredSecret(req.MasterKey, req.NetworkID[:], 0)
+	credSec, err := creds.CredSecret(req.MasterKey, req.NetworkID[:], req.SecretGen)
 	if err != nil {
 		return nil, fmt.Errorf("sub export: cred_secret: %w", err)
 	}
@@ -408,8 +424,8 @@ func (CompileExporter) ExportSubscription(ctx context.Context, req SubExportRequ
 
 	sec := compile.IssuerSecrets{
 		PseudoSecret: pseudoSec,
-		CredSecrets:  map[uint64][]byte{0: credSec},
-		SecretGen:    0,
+		CredSecrets:  map[uint64][]byte{req.SecretGen: credSec},
+		SecretGen:    req.SecretGen,
 	}
 	view, dc, err := compile.DeviceBundle(compState, sec, deviceID, compile.ViewInput{
 		Variant: bundle.VariantLogical,

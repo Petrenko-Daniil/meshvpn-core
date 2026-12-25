@@ -35,13 +35,13 @@ func (a *App) cmdRes(ctx context.Context, g *globalOpts, args []string) error {
 	case "import":
 		return a.cmdResImport(ctx, g, rest)
 	case "list":
-		return a.cmdResList(g, rest)
+		return a.cmdResList(ctx, g, rest)
 	case "assign":
 		return a.cmdResAssign(ctx, g, rest)
 	case "release":
 		return a.cmdResRelease(ctx, g, rest)
 	case "status":
-		return a.cmdResStatus(g, rest)
+		return a.cmdResStatus(ctx, g, rest)
 	case "-h", "--help", "help":
 		a.printResHelp()
 		return nil
@@ -88,7 +88,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	sourcePeriodSec := fs.Uint64("source-period-sec", 0, "source budget window in seconds (default: 2592000)")
 	exitTrust := fs.Int("exit-trust", -1, "exit trust level 0..100 (optional)")
 	allowInsecure := fs.Bool("allow-insecure-tls", false, "allow endpoints with TLS verification disabled")
-	secretGen := fs.Uint64("secret-gen", 0, "secret generation g of extsub_secret[g]")
+	secretGen := fs.Uint64("secret-gen", 0, "override the local secret generation for extsub_secret[g]")
 	var tagsFlag stringSliceFlag
 	fs.Var(&tagsFlag, "tag", "resource tag [a-z0-9._:-]{1,64} (repeatable or comma-separated)")
 	fs.Usage = func() {
@@ -147,15 +147,20 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	pass, err := g.resolvePassphrase()
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
+	defer release()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
 	}
 
+	if !visited["secret-gen"] {
+		*secretGen = w.Config.Rotation.SecretGen
+	}
 	var forbidden []netip.Prefix
 	if w.Config.OverlayPrefix != "" {
 		if pfx, pErr := netip.ParsePrefix(w.Config.OverlayPrefix); pErr == nil {
@@ -277,7 +282,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 		"skipped_invalid": len(parsed.Errors),
 		"truncated":       parsed.Truncated,
 	}
-	if err := a.signAndSubmit(ctx, g, body, nil, details); err != nil {
+	if err := a.signAndSubmit(ctx, g, pass, body, nil, details); err != nil {
 		return err
 	}
 	if !g.jsonOut {
@@ -288,7 +293,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	return nil
 }
 
-func (a *App) cmdResList(g *globalOpts, args []string) error {
+func (a *App) cmdResList(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl res list", flag.ContinueOnError)
 	g.register(fs)
 	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
@@ -299,6 +304,12 @@ func (a *App) cmdResList(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -415,10 +426,12 @@ func (a *App) cmdResAssign(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	pass, err := g.resolvePassphrase()
+	pass, release, err := g.lockForSigning(ctx, dir)
 	if err != nil {
 		return err
 	}
+	defer release()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -490,10 +503,11 @@ func (a *App) cmdResAssign(ctx context.Context, g *globalOpts, args []string) er
 	}
 
 	// Best-effort sealing of a synthetic DeviceProfile when owner secrets are present locally.
+	// Seal under the workspace's current secret generation (never an older Resource.secret_gen).
 	if owner, oErr := LoadOwnerSecrets(dir, pass, nil); oErr == nil {
 		defer zeroOwnerSecrets(owner)
-		if netID, nErr := w.NetworkID(); nErr == nil {
-			secGen := fieldUintOr(resFields, oplog.ResourceSecretGen, 0)
+		if netID, nErr := w.NetworkID(); nErr == nil && owner.NetworkID == hex.EncodeToString(netID[:]) {
+			secGen := w.Config.Rotation.SecretGen
 			if extSec, sErr := extsub.Secret(owner.MasterSecret, netID[:], secGen); sErr == nil {
 				defer zeroBytes(extSec)
 				if hwid, hErr := extsub.DefaultHWID(extSec, resID, sourceGen, *seatIdx, plan.Epoch); hErr == nil {
@@ -544,7 +558,7 @@ func (a *App) cmdResAssign(ctx context.Context, g *globalOpts, args []string) er
 	check := func(ch *chain.Chain, opSet *oplog.Set, rawOp []byte, opHash oplog.Hash, ts hlc.Timestamp) error {
 		return VerifySeatAssignment(ch, opSet, rawOp, opHash, resID, *seatIdx, plan.Epoch, ts)
 	}
-	if err := a.signAndSubmitChecked(ctx, g, body, plan.Deps, details, check); err != nil {
+	if err := a.signAndSubmitChecked(ctx, g, pass, body, plan.Deps, details, check); err != nil {
 		return err
 	}
 	if !g.jsonOut {
@@ -580,6 +594,12 @@ func (a *App) cmdResRelease(ctx context.Context, g *globalOpts, args []string) e
 	if err != nil {
 		return err
 	}
+	pass, release, err := g.lockForSigning(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err
@@ -618,7 +638,7 @@ func (a *App) cmdResRelease(ctx context.Context, g *globalOpts, args []string) e
 	if plan.CooldownUntil > 0 {
 		details["cooldown_until"] = plan.CooldownUntil
 	}
-	if err := a.signAndSubmit(ctx, g, body, plan.Deps, details); err != nil {
+	if err := a.signAndSubmit(ctx, g, pass, body, plan.Deps, details); err != nil {
 		return err
 	}
 	if !g.jsonOut {
@@ -633,7 +653,7 @@ func (a *App) cmdResRelease(ctx context.Context, g *globalOpts, args []string) e
 	return nil
 }
 
-func (a *App) cmdResStatus(g *globalOpts, args []string) error {
+func (a *App) cmdResStatus(ctx context.Context, g *globalOpts, args []string) error {
 	fs := flag.NewFlagSet("meshctl res status", flag.ContinueOnError)
 	g.register(fs)
 	resRef := fs.String("res", "", "optional resource_id (32 hex) or unique label to filter")
@@ -645,6 +665,12 @@ func (a *App) cmdResStatus(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockStateDirContext(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	w, err := OpenWorkspace(dir, a.Now, a.Rand)
 	if err != nil {
 		return err

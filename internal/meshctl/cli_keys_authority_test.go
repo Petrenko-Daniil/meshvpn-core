@@ -57,11 +57,11 @@ func TestKeyAddRejectsBadInput(t *testing.T) {
 
 	zeroPub := hex.EncodeToString(make([]byte, crypto.PublicKeySize))
 	cases := map[string][]string{
-		"unknown role":        {"key", "add", "--role", "owner"},
-		"weight overflow":     {"key", "add", "--weight", "70000"},
-		"public key not hex":  {"key", "add", "--public-key", strings.Repeat("z", 64)},
-		"public key short":    {"key", "add", "--public-key", "abcd"},
-		"public key zero":     {"key", "add", "--public-key", zeroPub},
+		"unknown role":               {"key", "add", "--role", "owner"},
+		"weight overflow":            {"key", "add", "--weight", "70000"},
+		"public key not hex":         {"key", "add", "--public-key", strings.Repeat("z", 64)},
+		"public key short":           {"key", "add", "--public-key", "abcd"},
+		"public key zero":            {"key", "add", "--public-key", zeroPub},
 		"set-active external":        {"key", "add", "--public-key", zeroPub, "--set-active"},
 		"root authority-issuer excl": {"key", "add", "--root", "--authority-issuer"},
 		"bare role root no scope":    {"key", "add", "--role", "root"},

@@ -16,7 +16,7 @@ import (
 )
 
 // listFixture has two chains: before, where the admins owner and second are
-// active, and after, which extends it with a full revocation of second.
+// active, and after, which extends it with a removal of second.
 type listFixture struct {
 	before, after         *chain.Chain
 	net, head             chain.Hash
@@ -24,6 +24,10 @@ type listFixture struct {
 }
 
 func newListFixture(t testing.TB) *listFixture {
+	return newListFixtureWithRemoval(t, chain.RevokeFull, 0)
+}
+
+func newListFixtureWithRemoval(t testing.TB, mode chain.RevokeMode, notAfter uint64) *listFixture {
 	f := &listFixture{owner: testKey(t, 2), second: testKey(t, 4), issuer: testKey(t, 5)}
 	root := testKey(t, 1)
 	var raws [][]byte
@@ -43,12 +47,13 @@ func newListFixture(t testing.TB) *listFixture {
 		Params: &chain.Params{NetworkName: "list", ChainThreshold: 100}, Created: 1})
 	h1 := add(&chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: f.net[:], Created: 2,
 		Key: keyDef(f.owner, chain.RoleAdmin, 10, "network:write")})
-	f.head = add(&chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: h1[:], Created: 3,
-		Key: keyDef(f.second, chain.RoleAdmin, 10, "network:write")})
+	second := keyDef(f.second, chain.RoleAdmin, 10, "network:write")
+	second.NotAfter = notAfter
+	f.head = add(&chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: h1[:], Created: 3, Key: second})
 	pub := f.second.Public()
 	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
 	add(&chain.AUM{Version: 1, Kind: chain.KindRemoveKey, Prev: f.head[:], Created: 4, KeyID: kid[:],
-		Revoke: &chain.RevokeSpec{Mode: chain.RevokeFull}})
+		Revoke: &chain.RevokeSpec{Mode: mode}})
 	build := func(raws [][]byte) *chain.Chain {
 		c := chain.New()
 		for i, raw := range raws {
@@ -85,6 +90,72 @@ func (f *listFixture) listOp(t interface{ Fatal(...any) }, signer crypto.Private
 		t.Fatal(err)
 	}
 	return raw
+}
+
+// README §6 step 2f checks the signed time. A backdated op is indistinguishable
+// from an op signed before expiry that arrives late.
+func TestSignerNotAfter(t *testing.T) {
+	now := hlc.New(3000, 0)
+	f := newListFixtureWithRemoval(t, chain.RevokeFull, hlc.New(2000, 0).Uint64())
+	e := NewEvaluator(f.before, NewSet(), now)
+	for _, tc := range []struct {
+		ms   int64
+		want string
+	}{
+		{1999, StatusOK},
+		{2000, StatusOK},
+		{2001, "key_expired"},
+	} {
+		raw := f.listOp(t, f.second, tc.ms, "https://192.0.2.1")
+		op, err := Decode(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := e.Status(op); got != tc.want {
+			t.Errorf("time %d: got %q, want %q", tc.ms, got, tc.want)
+		}
+	}
+}
+
+// An AuthorityList uses the same signer rules as the log. Even a list signed
+// after forward removal can cite the old head (spec/oplog §9).
+func TestRemovedSigner(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mode          chain.RevokeMode
+		oldHeadStatus string
+	}{
+		{"forward", chain.RevokeForward, StatusOK},
+		{"full", chain.RevokeFull, "author_revoked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newListFixtureWithRemoval(t, tc.mode, 0)
+			now := hlc.New(1000, 0)
+			stored := f.listOp(t, f.owner, 500, "https://192.0.2.1")
+			check := func(want string) {
+				t.Helper()
+				raw := f.listOp(t, f.second, 1000, "https://192.0.2.2")
+				op, err := Decode(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := NewEvaluator(f.after, NewSet(), now).Status(op); got != want {
+					t.Errorf("oplog status %q, want %q", got, want)
+				}
+				list, status, err := AcceptAuthorityList(f.after, raw, stored, now)
+				if want == StatusOK {
+					if err != nil || status != ListAccepted || list == nil || !bytes.Equal(list.Raw, raw) {
+						t.Errorf("recipient got %q, %v, want the new list", status, err)
+					}
+				} else if Code(err) != want {
+					t.Errorf("recipient got %q, %v, want %q", status, err, want)
+				}
+			}
+			check(tc.oldHeadStatus)
+			f.head, _ = f.after.Head()
+			check("not_authorized")
+		})
+	}
 }
 
 // TestPropertyAuthorityListAnyOrder: once the chain is final and every list

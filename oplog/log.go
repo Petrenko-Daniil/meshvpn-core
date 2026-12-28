@@ -240,7 +240,7 @@ func (e *Evaluator) checkSigner(op *Op, h Hash) (kd chain.KeyDef, ownOnly, creat
 	}
 	scoped, ownOnly := hasScope(&kd, scope)
 	if !scoped {
-		if createScopeActions[action] && kd.HasScope(createScope) {
+		if kd.HasScope(createScope) && allowsCreateScope(op.Body) {
 			return kd, false, true, StatusOK
 		}
 		return kd, false, false, "no_scope"

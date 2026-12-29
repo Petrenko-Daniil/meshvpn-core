@@ -258,16 +258,38 @@ func (a *Authority) fillSummary(req *SyncDigestRequest, resp *SyncDigestResponse
 	return nil
 }
 
+func isStrictlySortedEntries(entries []OpDigestEntry) bool {
+	if len(entries) > 0 && (len(entries[0].OpHash) != crypto.HashSize || len(entries[0].CopiesHash) != crypto.HashSize) {
+		return false
+	}
+	for i := 1; i < len(entries); i++ {
+		if len(entries[i].OpHash) != crypto.HashSize || len(entries[i].CopiesHash) != crypto.HashSize {
+			return false
+		}
+		if bytes.Compare(entries[i-1].OpHash, entries[i].OpHash) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *Authority) fillBuckets(req *SyncDigestRequest, resp *SyncDigestResponse) error {
 	prefix := req.Prefix
 	entries, err := a.cfg.Store.OpDigestEntriesWithPrefix(prefix)
 	if err != nil {
 		return err
 	}
+	sortedUnique := isStrictlySortedEntries(entries)
+	hashBucket := func(p []byte, group []OpDigestEntry) (uint64, crypto.Hash, error) {
+		if sortedUnique {
+			return bucketHashSorted(p, group)
+		}
+		return BucketHash(p, group)
+	}
 	var buckets []BucketDigest
 	if len(prefix) == 4 {
 		if len(entries) > 0 {
-			cnt, dig, err := BucketHash(prefix, entries)
+			cnt, dig, err := hashBucket(prefix, entries)
 			if err != nil {
 				return err
 			}
@@ -291,7 +313,7 @@ func (a *Authority) fillBuckets(req *SyncDigestRequest, resp *SyncDigestResponse
 			cp := make([]byte, depth+1)
 			copy(cp, prefix)
 			cp[depth] = byte(b)
-			cnt, dig, err := BucketHash(cp, groups[b])
+			cnt, dig, err := hashBucket(cp, groups[b])
 			if err != nil {
 				return err
 			}
@@ -526,7 +548,7 @@ func (a *Authority) SyncOps(caller Caller, req *SyncOpsRequest) (*SyncOpsRespons
 				continue
 			}
 			truncated := false
-			for _, sop := range ops {
+			for i, sop := range ops {
 				copies := sop.Copies
 				totalSize := 0
 				for _, cp := range copies {
@@ -546,13 +568,12 @@ func (a *Authority) SyncOps(caller Caller, req *SyncOpsRequest) (*SyncOpsRespons
 				cur.Ranges[rangeIdx].AfterSeq = sop.Seq
 				cur.RangeSkipHash = bytes.Clone(sop.Hash[:])
 				if count >= maxOps || estBytes >= maxBytes {
-					// Check if more ops remain in this range or later ranges.
-					remainingInRange := a.cfg.Store.OpsByAuthorAfter([32]byte(ar.Key), ar.Incarnation, sop.Seq, &sop.Hash)
-					if len(remainingInRange) > 0 {
+					if i+1 < len(ops) {
 						truncated = true
 					} else {
 						cur.RangeSkipHash = nil
 						rangeIdx++
+						truncated = true
 					}
 					break
 				}

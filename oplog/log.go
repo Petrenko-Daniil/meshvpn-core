@@ -74,15 +74,28 @@ func (s *Set) Add(raw []byte) (Hash, error) {
 	if err != nil {
 		return Hash{}, err
 	}
+	s.addDecoded(op, h, raw)
+	return h, nil
+}
+
+// AddDecoded stores an already-decoded op along with its precomputed hash and
+// canonical encoded bytes, avoiding a second CBOR decode and BLAKE2b hash.
+// Callers must guarantee that h == op.Hash() and raw is the canonical encoding
+// of op. Adding the same bytes twice is a no-op.
+func (s *Set) AddDecoded(op *Op, h Hash, raw []byte) {
+	s.addDecoded(op, h, raw)
+}
+
+func (s *Set) addDecoded(op *Op, h Hash, raw []byte) {
+	rawStr := string(raw)
 	for _, c := range s.ops[h] {
-		if c.raw == string(raw) {
-			return h, nil
+		if c.raw == rawStr {
+			return
 		}
 	}
 	s.added = append(s.added, h)
-	s.ops[h] = append(s.ops[h], opCopy{op: op, raw: string(raw)})
+	s.ops[h] = append(s.ops[h], opCopy{op: op, raw: rawStr})
 	slices.SortFunc(s.ops[h], func(a, b opCopy) int { return bytes.Compare([]byte(a.raw), []byte(b.raw)) })
-	return h, nil
 }
 
 // Merge adds every copy of o to s.

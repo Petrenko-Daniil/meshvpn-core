@@ -42,6 +42,12 @@ func label(name string) []byte {
 	return lp(nil, []byte("meshvpn/v1/"+name))
 }
 
+var (
+	labelOpsSet = label("sync/ops-set")
+	labelBucket = label("sync/bucket")
+	labelAuthor = label("sync/author")
+)
+
 func appendU64(dst []byte, n uint64) []byte {
 	return binary.BigEndian.AppendUint64(dst, n)
 }
@@ -202,6 +208,81 @@ func BucketHash(prefix []byte, entries []OpDigestEntry) (count uint64, digest cr
 		buf = append(buf, e.CopiesHash...)
 	}
 	return uint64(len(matched)), crypto.Sum(buf), nil
+}
+
+// bucketHashSorted hashes entries that are already strictly sorted ascending
+// by unique OpHash and all share prefix.
+func bucketHashSorted(prefix []byte, entries []OpDigestEntry) (uint64, crypto.Hash, error) {
+	if len(prefix) < 1 || len(prefix) > 4 {
+		return 0, crypto.Hash{}, ErrBadLength
+	}
+	if len(entries) == 0 {
+		return 0, crypto.Hash{}, ErrEmptyBucket
+	}
+	h := crypto.NewHasher()
+	h.Write(labelBucket)
+	var tmp [8]byte
+	binary.BigEndian.PutUint16(tmp[:2], uint16(len(prefix))) //nolint:gosec // G115: len(prefix) in 1..4
+	h.Write(tmp[:2])
+	h.Write(prefix)
+	binary.BigEndian.PutUint64(tmp[:], uint64(len(entries)))
+	h.Write(tmp[:])
+	for _, e := range entries {
+		h.Write(e.OpHash)
+		h.Write(e.CopiesHash)
+	}
+	var out crypto.Hash
+	h.Sum(out[:0])
+	return uint64(len(entries)), out, nil
+}
+
+// frontierFromSortedOps computes AuthorFrontier for ops that have distinct
+// hashes and are already sorted ascending by (Seq, Hash).
+func frontierFromSortedOps(key [32]byte, incarnation uint64, ops []*opEntry) (AuthorFrontier, error) {
+	if incarnation > math.MaxInt64 {
+		return AuthorFrontier{}, ErrBadInteger
+	}
+	if len(ops) == 0 {
+		return AuthorFrontier{}, ErrEmptyFrontier
+	}
+	var contig, maxSeq, maxHLC uint64
+	h := crypto.NewHasher()
+	h.Write(labelAuthor)
+	var tmp [8]byte
+	binary.BigEndian.PutUint16(tmp[:2], uint16(len(key))) //nolint:gosec // G115: len(key) == 32
+	h.Write(tmp[:2])
+	h.Write(key[:])
+	binary.BigEndian.PutUint64(tmp[:], incarnation)
+	h.Write(tmp[:])
+	binary.BigEndian.PutUint64(tmp[:], uint64(len(ops)))
+	h.Write(tmp[:])
+	for _, o := range ops {
+		if o.seq < 1 || o.seq > math.MaxInt64 || o.time > math.MaxInt64 {
+			return AuthorFrontier{}, ErrBadInteger
+		}
+		if o.seq == contig+1 {
+			contig++
+		}
+		if o.seq > maxSeq {
+			maxSeq = o.seq
+		}
+		if o.time > maxHLC {
+			maxHLC = o.time
+		}
+		binary.BigEndian.PutUint64(tmp[:], o.seq)
+		h.Write(tmp[:])
+		h.Write(o.hash[:])
+	}
+	var sum crypto.Hash
+	h.Sum(sum[:0])
+	return AuthorFrontier{
+		Key:           bytes.Clone(key[:]),
+		Incarnation:   incarnation,
+		ContiguousSeq: contig,
+		MaxSeq:        maxSeq,
+		MaxHLC:        maxHLC,
+		FrontierHash:  sum[:],
+	}, nil
 }
 
 // FrontierHash computes AuthorFrontier (contiguous_seq, max_seq, max_hlc, frontier_hash)

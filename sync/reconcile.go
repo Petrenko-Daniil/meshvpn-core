@@ -40,8 +40,10 @@ const (
 // Bounds on what one round accepts from a peer. They are far above the needs
 // of an honest peer; ops already ingested are kept, so the next round resumes.
 const (
-	maxSessionPages   = 1 << 16
-	maxSessionEntries = 1 << 20
+	maxSessionPages     = 1 << 16
+	maxSessionEntries   = 1 << 20
+	maxRateLimitWaitSec = 15
+	maxRateLimitRetries = 2
 )
 
 // Result summarizes one completed PeerSession round.
@@ -65,6 +67,7 @@ type PeerSession struct {
 	peer         env.NodeID
 	store        Store
 	transport    Transport
+	clock        env.Clock
 	splitAt      uint64
 	directHashes uint64
 	maxRetries   int
@@ -120,6 +123,13 @@ func (ps *PeerSession) WithNegativeCache(nc *NegativeCache) *PeerSession {
 	return ps
 }
 
+// WithClock attaches an injected env.Clock so PeerSession can honor bounded
+// Retry-After hints on HTTP 429 responses deterministically.
+func (ps *PeerSession) WithClock(clock env.Clock) *PeerSession {
+	ps.clock = clock
+	return ps
+}
+
 // overLimit fails the session when the peer exceeded the page budget or made it
 // accumulate too many entries.
 func (ps *PeerSession) overLimit(entries int) bool {
@@ -130,34 +140,59 @@ func (ps *PeerSession) overLimit(entries int) bool {
 	return true
 }
 
+func (ps *PeerSession) retryRateLimited(err error, rlRem int, retry func()) bool {
+	if ps.clock == nil || rlRem <= 0 {
+		return false
+	}
+	var se *Error
+	if !errors.As(err, &se) || se.Code != CodeRateLimited {
+		return false
+	}
+	if se.RetryAfter <= 0 || se.RetryAfter > maxRateLimitWaitSec {
+		return false
+	}
+	ps.clock.AfterFunc(int64(se.RetryAfter)*1000, retry)
+	return true
+}
+
 func (ps *PeerSession) callDigest(req *SyncDigestRequest, cb func(*SyncDigestResponse, error)) {
-	var attempt func(rem int)
-	attempt = func(rem int) {
+	var attempt func(rem, rlRem int)
+	attempt = func(rem, rlRem int) {
 		ps.transport.SyncDigest(ps.peer, req, func(resp *SyncDigestResponse, err error) {
-			if err != nil && rem > 0 && errors.Is(err, rpc.ErrTimeout) {
-				attempt(rem - 1)
-				return
+			if err != nil {
+				if rem > 0 && errors.Is(err, rpc.ErrTimeout) {
+					attempt(rem-1, rlRem)
+					return
+				}
+				if ps.retryRateLimited(err, rlRem, func() { attempt(rem, rlRem-1) }) {
+					return
+				}
 			}
 			cb(resp, err)
 		})
 	}
 	ps.pages++
-	attempt(ps.maxRetries)
+	attempt(ps.maxRetries, maxRateLimitRetries)
 }
 
 func (ps *PeerSession) callOps(req *SyncOpsRequest, cb func(*SyncOpsResponse, error)) {
-	var attempt func(rem int)
-	attempt = func(rem int) {
+	var attempt func(rem, rlRem int)
+	attempt = func(rem, rlRem int) {
 		ps.transport.SyncOps(ps.peer, req, func(resp *SyncOpsResponse, err error) {
-			if err != nil && rem > 0 && errors.Is(err, rpc.ErrTimeout) {
-				attempt(rem - 1)
-				return
+			if err != nil {
+				if rem > 0 && errors.Is(err, rpc.ErrTimeout) {
+					attempt(rem-1, rlRem)
+					return
+				}
+				if ps.retryRateLimited(err, rlRem, func() { attempt(rem, rlRem-1) }) {
+					return
+				}
 			}
 			cb(resp, err)
 		})
 	}
 	ps.pages++
-	attempt(ps.maxRetries)
+	attempt(ps.maxRetries, maxRateLimitRetries)
 }
 
 // State returns the session's current state.
@@ -326,7 +361,7 @@ func (ps *PeerSession) pullNextAUMBatch(cursor []byte) {
 			Version:   ProtocolVersion,
 			NetworkID: bytes.Clone(ps.netID[:]),
 			Cursor:    cursor,
-			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxOps:    MaxSyncOpsMaxOps,
 			MaxBytes:  DefaultSyncOpsMaxBytes,
 		}
 	} else {
@@ -341,7 +376,7 @@ func (ps *PeerSession) pullNextAUMBatch(cursor []byte) {
 			Version:   ProtocolVersion,
 			NetworkID: bytes.Clone(ps.netID[:]),
 			AUMIDs:    batch,
-			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxOps:    MaxSyncOpsMaxOps,
 			MaxBytes:  DefaultSyncOpsMaxBytes,
 		}
 	}
@@ -414,7 +449,69 @@ func (ps *PeerSession) startOpSync() {
 			return
 		}
 	}
+	if ps.canSkipBucketSync() {
+		ps.finish(nil)
+		return
+	}
 	ps.startBucketSync()
+}
+
+// canSkipBucketSync reports whether the local store is a strict superset of
+// the peer's exact op set (including copies_hash for every peer op), verified
+// against every contiguous AuthorFrontier and OpsDigest advertised by the peer.
+// It avoids a 256-bucket scan storm in multi-master sync when local holds extra
+// ops the peer has not pulled yet.
+//
+// When the peer fits in a single DigestHashes page (<= directHashes), has
+// equal/greater op count, or differs in any op_hash or copies_hash within the
+// advertised author prefixes, exact bucket/hash sync still runs.
+func (ps *PeerSession) canSkipBucketSync() bool {
+	if ps.peerOpCount <= ps.directHashes {
+		return false
+	}
+	if ps.store.OpCount() <= ps.peerOpCount {
+		return false
+	}
+	if len(ps.peerAuthors) == 0 {
+		return false
+	}
+	prefixHasher, hasPrefixHasher := ps.store.(FrontierPrefixHasher)
+	prefixDigester, hasPrefixDigester := ps.store.(PrefixOpsDigester)
+	if !hasPrefixHasher || !hasPrefixDigester {
+		return false
+	}
+	type keyInc struct {
+		key [32]byte
+		inc uint64
+	}
+	seen := make(map[keyInc]bool, len(ps.peerAuthors))
+	limits := make([]AuthorPrefixLimit, 0, len(ps.peerAuthors))
+	var coveredOps uint64
+	for _, pf := range ps.peerAuthors {
+		if pf.ContiguousSeq != pf.MaxSeq || pf.MaxSeq == 0 || len(pf.Key) != crypto.HashSize {
+			return false
+		}
+		ki := keyInc{key: [32]byte(pf.Key), inc: pf.Incarnation}
+		if seen[ki] {
+			return false
+		}
+		seen[ki] = true
+		paf, cnt, ok := prefixHasher.AuthorPrefixFrontier(ki.key, ki.inc, pf.MaxSeq)
+		if !ok || paf.ContiguousSeq != pf.MaxSeq || !bytes.Equal(paf.FrontierHash, pf.FrontierHash) {
+			return false
+		}
+		coveredOps += cnt
+		limits = append(limits, AuthorPrefixLimit{
+			Key:         ki.key,
+			Incarnation: ki.inc,
+			MaxSeq:      pf.MaxSeq,
+		})
+	}
+	if coveredOps != ps.peerOpCount {
+		return false
+	}
+	subDig, subCount, ok := prefixDigester.PrefixOpsDigest(limits)
+	return ok && subCount == ps.peerOpCount && subDig == ps.peerOpsDig
 }
 
 func (ps *PeerSession) computeFastPathRanges() ([]AuthorRange, error) {
@@ -465,7 +562,7 @@ func (ps *PeerSession) pullRanges(remaining []AuthorRange, cursor []byte) {
 			Version:   ProtocolVersion,
 			NetworkID: bytes.Clone(ps.netID[:]),
 			Cursor:    cursor,
-			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxOps:    MaxSyncOpsMaxOps,
 			MaxBytes:  DefaultSyncOpsMaxBytes,
 		}
 	} else {
@@ -479,6 +576,10 @@ func (ps *PeerSession) pullRanges(remaining []AuthorRange, cursor []byte) {
 				ps.finish(nil)
 				return
 			}
+			if ps.canSkipBucketSync() {
+				ps.finish(nil)
+				return
+			}
 			ps.startBucketSync()
 			return
 		}
@@ -489,7 +590,7 @@ func (ps *PeerSession) pullRanges(remaining []AuthorRange, cursor []byte) {
 			Version:   ProtocolVersion,
 			NetworkID: bytes.Clone(ps.netID[:]),
 			Ranges:    batch,
-			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxOps:    MaxSyncOpsMaxOps,
 			MaxBytes:  DefaultSyncOpsMaxBytes,
 		}
 	}
@@ -562,6 +663,13 @@ func (ps *PeerSession) nextBucketPrefix(cursor []byte) {
 			ps.finish(err)
 			return
 		}
+		if !isStrictlySortedEntries(localEntries) {
+			localEntries, err = dedupSortDigestEntries(localEntries)
+			if err != nil {
+				ps.finish(err)
+				return
+			}
+		}
 		for _, pb := range resp.Buckets {
 			if len(prefix) < 4 {
 				if len(pb.Prefix) != len(prefix)+1 || !bytes.HasPrefix(pb.Prefix, prefix) {
@@ -572,7 +680,17 @@ func (ps *PeerSession) nextBucketPrefix(cursor []byte) {
 				ps.finish(fail(CodeBadValue, HTTPStatusBadRequest, "bucket prefix does not match query prefix"))
 				return
 			}
-			cnt, dig, bErr := BucketHash(pb.Prefix, localEntries)
+			lo, _ := slices.BinarySearchFunc(localEntries, pb.Prefix, func(e OpDigestEntry, p []byte) int {
+				if c := bytes.Compare(e.OpHash[:len(p)], p); c != 0 {
+					return c
+				}
+				return 1
+			})
+			hi := lo
+			for hi < len(localEntries) && bytes.HasPrefix(localEntries[hi].OpHash, pb.Prefix) {
+				hi++
+			}
+			cnt, dig, bErr := bucketHashSorted(pb.Prefix, localEntries[lo:hi])
 			if bErr != nil || cnt != pb.Count || !bytes.Equal(dig[:], pb.Hash) {
 				if pb.Count > ps.splitAt && len(pb.Prefix) < 4 {
 					ps.bucketQueue = append(ps.bucketQueue, bytes.Clone(pb.Prefix))
@@ -680,7 +798,7 @@ func (ps *PeerSession) pullNextOpBatch(cursor []byte) {
 			Version:   ProtocolVersion,
 			NetworkID: bytes.Clone(ps.netID[:]),
 			Cursor:    cursor,
-			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxOps:    MaxSyncOpsMaxOps,
 			MaxBytes:  DefaultSyncOpsMaxBytes,
 		}
 	} else {
@@ -696,7 +814,7 @@ func (ps *PeerSession) pullNextOpBatch(cursor []byte) {
 			Version:   ProtocolVersion,
 			NetworkID: bytes.Clone(ps.netID[:]),
 			OpIDs:     batch,
-			MaxOps:    DefaultSyncOpsMaxOps,
+			MaxOps:    MaxSyncOpsMaxOps,
 			MaxBytes:  DefaultSyncOpsMaxBytes,
 		}
 	}
@@ -762,10 +880,23 @@ func (ps *PeerSession) ingestOps(rawOps [][]byte) map[oplog.Hash]bool {
 	treeDig, _ := ps.store.ChainTreeDigest()
 	failedPeerKind := make(map[oplog.Hash]NegKind)
 	decodeFailures := 0
-	for _, raw := range rawOps {
-		res, err := ps.store.IngestOp(ps.netID, raw)
-		if err != nil {
+	var results []IngestResult
+	var batchErr error
+	if bi, ok := ps.store.(BatchIngester); ok {
+		results, batchErr = bi.IngestOps(ps.netID, rawOps)
+	}
+	for i, raw := range rawOps {
+		var res IngestResult
+		var err error
+		if results != nil {
+			res = results[i]
+		} else if batchErr != nil {
 			continue
+		} else {
+			res, err = ps.store.IngestOp(ps.netID, raw)
+			if err != nil {
+				continue
+			}
 		}
 		if res.DecodeErr != nil {
 			decodeFailures++

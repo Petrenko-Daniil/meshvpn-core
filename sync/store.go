@@ -2,8 +2,10 @@ package sync
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	gosync "sync"
@@ -91,6 +93,33 @@ type Store interface {
 	StateDigest(now hlc.Timestamp) (crypto.Hash, error)
 }
 
+// BatchIngester is optionally implemented by Store implementations to validate
+// and commit a batch of incoming ops under a single lock and storage sync.
+type BatchIngester interface {
+	IngestOps(expectedNet chain.Hash, rawOps [][]byte) ([]IngestResult, error)
+}
+
+// FrontierPrefixHasher is optionally implemented by Store implementations to
+// compute an author's FrontierHash and op count over ops with seq <= maxSeq.
+type FrontierPrefixHasher interface {
+	AuthorPrefixFrontier(key [32]byte, inc uint64, maxSeq uint64) (af AuthorFrontier, opCount uint64, ok bool)
+}
+
+// AuthorPrefixLimit identifies an author incarnation and maximum inclusive
+// sequence number for subset digest calculations.
+type AuthorPrefixLimit struct {
+	Key         [32]byte
+	Incarnation uint64
+	MaxSeq      uint64
+}
+
+// PrefixOpsDigester is optionally implemented by Store implementations to
+// compute ops_digest over the subset of stored ops matching one of the given
+// (Key, Incarnation) pairs with seq <= MaxSeq.
+type PrefixOpsDigester interface {
+	PrefixOpsDigest(limits []AuthorPrefixLimit) (digest crypto.Hash, opCount uint64, ok bool)
+}
+
 type aumMeta struct {
 	prev        chain.Hash
 	hasPrev     bool
@@ -171,6 +200,79 @@ func (e *opEntry) recomputeCopiesHash() {
 	e.copiesHash = hashNormCopies(sigs)
 }
 
+type authorState struct {
+	sortedOps  []*opEntry // distinct ops sorted ascending by (seq, hash)
+	pendingOps []*opEntry // newly added ops not yet merged into sortedOps
+	dirtySort  bool
+}
+
+func compareOpBySeqHash(a, b *opEntry) int {
+	if a.seq != b.seq {
+		if a.seq < b.seq {
+			return -1
+		}
+		return 1
+	}
+	return bytes.Compare(a.hash[:], b.hash[:])
+}
+
+func (as *authorState) add(e *opEntry) {
+	if !as.dirtySort && (len(as.sortedOps) == 0 || compareOpBySeqHash(as.sortedOps[len(as.sortedOps)-1], e) < 0) {
+		as.sortedOps = append(as.sortedOps, e)
+		return
+	}
+	as.pendingOps = append(as.pendingOps, e)
+	as.dirtySort = true
+}
+
+func (as *authorState) ensureSorted() {
+	if !as.dirtySort {
+		return
+	}
+	as.sortedOps = mergeSortedOpEntries(as.sortedOps, as.pendingOps, compareOpBySeqHash)
+	as.pendingOps = as.pendingOps[:0]
+	as.dirtySort = false
+}
+
+func mergeSortedOpEntries(sorted, pending []*opEntry, cmp func(a, b *opEntry) int) []*opEntry {
+	if len(pending) == 0 {
+		return sorted
+	}
+	if len(sorted) == 0 {
+		slices.SortFunc(pending, cmp)
+		out := make([]*opEntry, len(pending))
+		copy(out, pending)
+		return out
+	}
+	if len(pending) == 1 {
+		e := pending[0]
+		idx, _ := slices.BinarySearchFunc(sorted, e, cmp)
+		sorted = append(sorted, nil)
+		copy(sorted[idx+1:], sorted[idx:])
+		sorted[idx] = e
+		return sorted
+	}
+	slices.SortFunc(pending, cmp)
+	merged := make([]*opEntry, 0, len(sorted)+len(pending))
+	i, j := 0, 0
+	for i < len(sorted) && j < len(pending) {
+		if cmp(sorted[i], pending[j]) <= 0 {
+			merged = append(merged, sorted[i])
+			i++
+		} else {
+			merged = append(merged, pending[j])
+			j++
+		}
+	}
+	merged = append(merged, sorted[i:]...)
+	merged = append(merged, pending[j:]...)
+	return merged
+}
+
+func compareOpByHash(a, b *opEntry) int {
+	return bytes.Compare(a.hash[:], b.hash[:])
+}
+
 // MemStore is a deterministic in-memory implementation of Store, optionally
 // backed by an env.Storage for crash-recovery simulation and durability.
 type MemStore struct {
@@ -186,14 +288,19 @@ type MemStore struct {
 	cachedAUMs   []ChainDigestEntry
 	chainVersion uint64
 
-	opSet           *oplog.Set
-	ops             map[oplog.Hash]*opEntry
-	byAuthor        map[authorInc]map[oplog.Hash]struct{}
-	dirtyOps        bool
-	cachedOpsDig    crypto.Hash
-	cachedHashes    []oplog.Hash
-	cachedOpEntries []OpDigestEntry
-	cachedFrontiers []AuthorFrontier
+	opSet            *oplog.Set
+	ops              map[oplog.Hash]*opEntry
+	sortedOps        []*opEntry // all ops sorted ascending by hash
+	pendingNewOps    []*opEntry // new ops not yet merged into sortedOps
+	dirtyOpsDigest   bool
+	cachedOpsDig     crypto.Hash
+	byAuthor         map[authorInc]*authorState
+	sortedAuthors    []authorInc
+	dirtyAuthorsList bool
+	dirtyAuthors     map[authorInc]struct{}
+	frontierCache    map[authorInc]AuthorFrontier
+	cachedFrontiers  []AuthorFrontier
+	dirtyFrontiers   bool
 
 	stateVersion        uint64
 	cachedStateOK       bool
@@ -214,15 +321,34 @@ type MemStore struct {
 // NewMemStore creates an empty in-memory Store.
 func NewMemStore() *MemStore {
 	return &MemStore{
-		chain:      chain.New(),
-		aumMeta:    map[chain.Hash]aumMeta{},
-		knownKeys:  map[chain.KeyID]chain.KeyDef{},
-		dirtyChain: true,
-		opSet:      oplog.NewSet(),
-		ops:        map[oplog.Hash]*opEntry{},
-		byAuthor:   map[authorInc]map[oplog.Hash]struct{}{},
-		dirtyOps:   true,
+		chain:          chain.New(),
+		aumMeta:        map[chain.Hash]aumMeta{},
+		knownKeys:      map[chain.KeyID]chain.KeyDef{},
+		dirtyChain:     true,
+		opSet:          oplog.NewSet(),
+		ops:            map[oplog.Hash]*opEntry{},
+		dirtyOpsDigest: true,
+		byAuthor:       map[authorInc]*authorState{},
+		dirtyAuthors:   map[authorInc]struct{}{},
+		frontierCache:  map[authorInc]AuthorFrontier{},
+		dirtyFrontiers: true,
 	}
+}
+
+func scanStoragePrefix(s env.Storage, prefix string, fn func(key string, val []byte) error) error {
+	if ps, ok := s.(env.PrefixScanner); ok {
+		return ps.ScanPrefix(prefix, fn)
+	}
+	for _, k := range s.Keys(prefix) {
+		raw, ok := s.Get(k)
+		if !ok {
+			continue
+		}
+		if err := fn(k, raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // OpenStorageStore creates a MemStore backed by s, loading any previously
@@ -235,35 +361,35 @@ func OpenStorageStore(s env.Storage) (*MemStore, error) {
 	}
 
 	// Load all AUMs and apply in topological order (parents before children).
-	aumKeys := s.Keys("aum/")
 	type loadedAUM struct {
 		raw     []byte
 		hash    chain.Hash
 		prev    chain.Hash
 		hasPrev bool
 	}
-	byHash := make(map[chain.Hash]loadedAUM, len(aumKeys))
+	byHash := make(map[chain.Hash]loadedAUM)
 	var hashes []chain.Hash
-	for _, k := range aumKeys {
-		raw, ok := s.Get(k)
-		if !ok {
-			continue
-		}
-		a, err := chain.Decode(raw)
+	err := scanStoragePrefix(s, "aum/", func(k string, raw []byte) error {
+		rawCopy := bytes.Clone(raw)
+		a, err := chain.Decode(rawCopy)
 		if err != nil {
-			return nil, fmt.Errorf("sync: load %s: %w", k, err)
+			return fmt.Errorf("sync: load %s: %w", k, err)
 		}
 		h, err := a.Hash()
 		if err != nil {
-			return nil, fmt.Errorf("sync: hash %s: %w", k, err)
+			return fmt.Errorf("sync: hash %s: %w", k, err)
 		}
-		la := loadedAUM{raw: raw, hash: h}
+		la := loadedAUM{raw: rawCopy, hash: h}
 		if len(a.Prev) == crypto.HashSize {
 			la.prev = chain.Hash(a.Prev)
 			la.hasPrev = true
 		}
 		byHash[h] = la
 		hashes = append(hashes, h)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	slices.SortFunc(hashes, func(a, b chain.Hash) int { return bytes.Compare(a[:], b[:]) })
 	applied := map[chain.Hash]bool{}
@@ -288,15 +414,15 @@ func OpenStorageStore(s env.Storage) (*MemStore, error) {
 		}
 	}
 
-	// Load all ops in key order.
-	for _, k := range s.Keys("op/") {
-		raw, ok := s.Get(k)
-		if !ok {
-			continue
-		}
+	// Load all ops in key order (using PrefixScanner when available).
+	err = scanStoragePrefix(s, "op/", func(k string, raw []byte) error {
 		if _, _, _, err := ms.putOpMemoryOnly(raw); err != nil {
-			return nil, fmt.Errorf("sync: load %s: %w", k, err)
+			return fmt.Errorf("sync: load %s: %w", k, err)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return ms, nil
 }
@@ -597,17 +723,20 @@ func extractAuthorSig(op *oplog.Op) (chain.KeyID, [crypto.SignatureSize]byte, bo
 	return kid, sig, false
 }
 
-func normalizeOpForAuthor(op *oplog.Op, kid chain.KeyID, sig [crypto.SignatureSize]byte) (*oplog.Op, []byte, error) {
+func normalizeOpForAuthor(op *oplog.Op, kid chain.KeyID, sig [crypto.SignatureSize]byte, raw []byte) (*oplog.Op, []byte, error) {
+	if len(raw) > 0 && len(op.Signatures) == 1 && bytes.Equal(op.Signatures[0].KeyID, kid[:]) && len(op.Signatures[0].Sig) == crypto.SignatureSize {
+		return op, raw, nil
+	}
 	norm := *op
 	norm.Signatures = []chain.Signature{{
 		KeyID: bytes.Clone(kid[:]),
 		Sig:   bytes.Clone(sig[:]),
 	}}
-	raw, err := norm.Encode()
+	enc, err := norm.Encode()
 	if err != nil {
 		return nil, nil, err
 	}
-	return &norm, raw, nil
+	return &norm, enc, nil
 }
 
 func opStorageKey(h oplog.Hash, raw []byte) string {
@@ -615,25 +744,20 @@ func opStorageKey(h oplog.Hash, raw []byte) string {
 	return "op/" + hex.EncodeToString(h[:]) + "/" + hex.EncodeToString(copyHash[:8])
 }
 
-func (s *MemStore) putNormalizedOpMemoryOnly(op *oplog.Op, h oplog.Hash, sig [crypto.SignatureSize]byte, normRaw []byte) (added bool, evicted string, err error) {
+func (s *MemStore) applyNormalizedOpLocked(op *oplog.Op, h oplog.Hash, sig [crypto.SignatureSize]byte, normRaw []byte) (added bool, evicted string, isNewOp bool) {
 	normStr := string(normRaw)
 	if e, ok := s.ops[h]; ok {
 		added, _ = e.planAddCopy(sig)
 		if !added {
-			return false, "", nil
+			return false, "", false
 		}
-		if _, err := s.opSet.Add(normRaw); err != nil {
-			return false, "", err
-		}
+		s.opSet.AddDecoded(op, h, normRaw)
 		added, evicted = e.applyAddCopy(sig, normStr)
-		s.dirtyOps = true
-		s.invalidateStateCacheLocked()
-		return added, evicted, nil
+		s.dirtyOpsDigest = true
+		return added, evicted, false
 	}
 
-	if _, err := s.opSet.Add(normRaw); err != nil {
-		return false, "", err
-	}
+	s.opSet.AddDecoded(op, h, normRaw)
 	var ak [32]byte
 	copy(ak[:], op.Author.Key)
 	e := &opEntry{
@@ -646,16 +770,37 @@ func (s *MemStore) putNormalizedOpMemoryOnly(op *oplog.Op, h oplog.Hash, sig [cr
 	}
 	e.recomputeCopiesHash()
 	s.ops[h] = e
-	ai := authorInc{key: ak, inc: op.Author.Incarnation}
-	set, ok := s.byAuthor[ai]
-	if !ok {
-		set = map[oplog.Hash]struct{}{}
-		s.byAuthor[ai] = set
+	if len(s.pendingNewOps) == 0 && (len(s.sortedOps) == 0 || compareOpByHash(s.sortedOps[len(s.sortedOps)-1], e) < 0) {
+		s.sortedOps = append(s.sortedOps, e)
+	} else {
+		s.pendingNewOps = append(s.pendingNewOps, e)
 	}
-	set[h] = struct{}{}
-	s.dirtyOps = true
-	s.invalidateStateCacheForNewOpLocked()
-	return true, "", nil
+	s.dirtyOpsDigest = true
+
+	ai := authorInc{key: ak, inc: op.Author.Incarnation}
+	as, ok := s.byAuthor[ai]
+	if !ok {
+		as = &authorState{}
+		s.byAuthor[ai] = as
+		s.dirtyAuthorsList = true
+	}
+	as.add(e)
+	s.dirtyAuthors[ai] = struct{}{}
+	s.dirtyFrontiers = true
+	return true, "", true
+}
+
+func (s *MemStore) putNormalizedOpMemoryOnly(op *oplog.Op, h oplog.Hash, sig [crypto.SignatureSize]byte, normRaw []byte) (added bool, evicted string, err error) {
+	added, evicted, isNewOp := s.applyNormalizedOpLocked(op, h, sig, normRaw)
+	if !added {
+		return false, "", nil
+	}
+	if isNewOp {
+		s.invalidateStateCacheForNewOpLocked()
+	} else {
+		s.invalidateStateCacheLocked()
+	}
+	return true, evicted, nil
 }
 
 func (s *MemStore) putOpMemoryOnly(raw []byte) (oplog.Hash, bool, string, error) {
@@ -674,7 +819,7 @@ func (s *MemStore) putOpMemoryOnly(raw []byte) (oplog.Hash, bool, string, error)
 	if !ok {
 		return oplog.Hash{}, false, "", ErrBadSignature
 	}
-	normOp, normRaw, err := normalizeOpForAuthor(op, kid, sig)
+	normOp, normRaw, err := normalizeOpForAuthor(op, kid, sig, raw)
 	if err != nil {
 		return oplog.Hash{}, false, "", err
 	}
@@ -702,7 +847,7 @@ func (s *MemStore) PutOp(raw []byte) (oplog.Hash, bool, error) {
 	if !ok {
 		return oplog.Hash{}, false, ErrBadSignature
 	}
-	normOp, normRaw, err := normalizeOpForAuthor(op, kid, sig)
+	normOp, normRaw, err := normalizeOpForAuthor(op, kid, sig, raw)
 	if err != nil {
 		return oplog.Hash{}, false, err
 	}
@@ -751,106 +896,160 @@ func (s *MemStore) GetOps(h oplog.Hash) ([][]byte, bool) {
 	return out, true
 }
 
-func (s *MemStore) refreshOpsCacheLocked() error {
-	if !s.dirtyOps {
+func (s *MemStore) refreshSortedOpsLocked() {
+	if len(s.pendingNewOps) == 0 {
+		return
+	}
+	s.sortedOps = mergeSortedOpEntries(s.sortedOps, s.pendingNewOps, compareOpByHash)
+	s.pendingNewOps = s.pendingNewOps[:0]
+}
+
+func (s *MemStore) refreshOpsDigestLocked() {
+	s.refreshSortedOpsLocked()
+	if !s.dirtyOpsDigest {
+		return
+	}
+	h := crypto.NewHasher()
+	h.Write(labelOpsSet)
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s.sortedOps)))
+	h.Write(lenBuf[:])
+	for _, e := range s.sortedOps {
+		h.Write(e.hash[:])
+		h.Write(e.copiesHash[:])
+	}
+	h.Sum(s.cachedOpsDig[:0])
+	s.dirtyOpsDigest = false
+}
+
+func (s *MemStore) refreshFrontiersLocked() error {
+	if !s.dirtyFrontiers {
 		return nil
 	}
-	hashes := make([]oplog.Hash, 0, len(s.ops))
-	for h := range s.ops {
-		hashes = append(hashes, h)
-	}
-	slices.SortFunc(hashes, func(a, b oplog.Hash) int {
-		return bytes.Compare(a[:], b[:])
-	})
-
-	entries := make([]OpDigestEntry, len(hashes))
-	for i, h := range hashes {
-		e := s.ops[h]
-		hc := h
-		cc := e.copiesHash
-		entries[i] = OpDigestEntry{
-			OpHash:     bytes.Clone(hc[:]),
-			CopiesHash: bytes.Clone(cc[:]),
+	for ai := range s.dirtyAuthors {
+		as := s.byAuthor[ai]
+		if as == nil {
+			continue
 		}
-	}
-	dig, err := OpsDigest(entries)
-	if err != nil {
-		return err
-	}
-
-	authors := make([]authorInc, 0, len(s.byAuthor))
-	for ai := range s.byAuthor {
-		authors = append(authors, ai)
-	}
-	slices.SortFunc(authors, compareAuthorInc)
-
-	frontiers := make([]AuthorFrontier, 0, len(authors))
-	for _, ai := range authors {
-		opSet := s.byAuthor[ai]
-		fOps := make([]FrontierOp, 0, len(opSet))
-		for h := range opSet {
-			e := s.ops[h]
-			fOps = append(fOps, FrontierOp{
-				Seq:    e.seq,
-				OpHash: e.hash,
-				HLC:    e.time,
-			})
-		}
-		af, err := FrontierHash(ai.key[:], ai.inc, fOps)
+		as.ensureSorted()
+		af, err := frontierFromSortedOps(ai.key, ai.inc, as.sortedOps)
 		if err != nil {
 			return err
 		}
-		frontiers = append(frontiers, af)
+		s.frontierCache[ai] = af
 	}
-
-	s.cachedHashes = hashes
-	s.cachedOpEntries = entries
-	s.cachedOpsDig = dig
+	clear(s.dirtyAuthors)
+	if s.dirtyAuthorsList {
+		authors := make([]authorInc, 0, len(s.byAuthor))
+		for ai := range s.byAuthor {
+			authors = append(authors, ai)
+		}
+		slices.SortFunc(authors, compareAuthorInc)
+		s.sortedAuthors = authors
+		s.dirtyAuthorsList = false
+	}
+	frontiers := make([]AuthorFrontier, len(s.sortedAuthors))
+	for i, ai := range s.sortedAuthors {
+		frontiers[i] = s.frontierCache[ai]
+	}
 	s.cachedFrontiers = frontiers
-	s.dirtyOps = false
+	s.dirtyFrontiers = false
 	return nil
 }
 
 // OpHashes returns all stored op_hashes in strictly ascending order.
 func (s *MemStore) OpHashes() []oplog.Hash {
+	s.mu.RLock()
+	if len(s.pendingNewOps) == 0 {
+		out := make([]oplog.Hash, len(s.sortedOps))
+		for i, e := range s.sortedOps {
+			out[i] = e.hash
+		}
+		s.mu.RUnlock()
+		return out
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.refreshOpsCacheLocked(); err != nil {
+	s.refreshSortedOpsLocked()
+	out := make([]oplog.Hash, len(s.sortedOps))
+	for i, e := range s.sortedOps {
+		out[i] = e.hash
+	}
+	return out
+}
+
+func entriesFromSortedOps(ops []*opEntry) []OpDigestEntry {
+	if len(ops) == 0 {
 		return nil
 	}
-	return slices.Clone(s.cachedHashes)
+	out := make([]OpDigestEntry, len(ops))
+	for i, e := range ops {
+		hc := e.hash
+		cc := e.copiesHash
+		out[i] = OpDigestEntry{
+			OpHash:     bytes.Clone(hc[:]),
+			CopiesHash: bytes.Clone(cc[:]),
+		}
+	}
+	return out
+}
+
+func (s *MemStore) entriesWithPrefixLocked(prefix []byte) []OpDigestEntry {
+	if len(prefix) == 0 {
+		return entriesFromSortedOps(s.sortedOps)
+	}
+	if len(prefix) > crypto.HashSize {
+		return nil
+	}
+	n := len(prefix)
+	lo, _ := slices.BinarySearchFunc(s.sortedOps, prefix, func(e *opEntry, p []byte) int {
+		if c := bytes.Compare(e.hash[:n], p); c != 0 {
+			return c
+		}
+		return 1
+	})
+	hi := lo
+	for hi < len(s.sortedOps) && bytes.HasPrefix(s.sortedOps[hi].hash[:], prefix) {
+		hi++
+	}
+	return entriesFromSortedOps(s.sortedOps[lo:hi])
 }
 
 // OpDigestEntries returns all (OpHash, CopiesHash) entries in strictly ascending OpHash order.
 func (s *MemStore) OpDigestEntries() ([]OpDigestEntry, error) {
+	s.mu.RLock()
+	if len(s.pendingNewOps) == 0 {
+		out := entriesFromSortedOps(s.sortedOps)
+		s.mu.RUnlock()
+		return out, nil
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.refreshOpsCacheLocked(); err != nil {
-		return nil, err
-	}
-	return cloneDigestEntries(s.cachedOpEntries), nil
+	s.refreshSortedOpsLocked()
+	return entriesFromSortedOps(s.sortedOps), nil
 }
 
 // OpDigestEntriesWithPrefix returns all (OpHash, CopiesHash) entries starting with prefix.
 func (s *MemStore) OpDigestEntriesWithPrefix(prefix []byte) ([]OpDigestEntry, error) {
+	if len(prefix) > crypto.HashSize {
+		return nil, nil
+	}
+	s.mu.RLock()
+	if len(s.pendingNewOps) == 0 {
+		out := s.entriesWithPrefixLocked(prefix)
+		s.mu.RUnlock()
+		return out, nil
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.refreshOpsCacheLocked(); err != nil {
-		return nil, err
-	}
-	if len(prefix) == 0 {
-		return cloneDigestEntries(s.cachedOpEntries), nil
-	}
-	var out []OpDigestEntry
-	for _, e := range s.cachedOpEntries {
-		if bytes.HasPrefix(e.OpHash, prefix) {
-			out = append(out, OpDigestEntry{
-				OpHash:     bytes.Clone(e.OpHash),
-				CopiesHash: bytes.Clone(e.CopiesHash),
-			})
-		}
-	}
-	return out, nil
+	s.refreshSortedOpsLocked()
+	return s.entriesWithPrefixLocked(prefix), nil
 }
 
 func cloneDigestEntries(src []OpDigestEntry) []OpDigestEntry {
@@ -877,7 +1076,7 @@ func (s *MemStore) OpCount() uint64 {
 // OpsDigest returns ops_digest over all stored (op_hash, copies_hash) entries.
 func (s *MemStore) OpsDigest() (crypto.Hash, error) {
 	s.mu.RLock()
-	if !s.dirtyOps {
+	if !s.dirtyOpsDigest {
 		dig := s.cachedOpsDig
 		s.mu.RUnlock()
 		return dig, nil
@@ -886,75 +1085,284 @@ func (s *MemStore) OpsDigest() (crypto.Hash, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.refreshOpsCacheLocked(); err != nil {
-		return crypto.Hash{}, err
-	}
+	s.refreshOpsDigestLocked()
 	return s.cachedOpsDig, nil
+}
+
+func cloneAuthorFrontier(f AuthorFrontier) AuthorFrontier {
+	return AuthorFrontier{
+		Key:           bytes.Clone(f.Key),
+		Incarnation:   f.Incarnation,
+		ContiguousSeq: f.ContiguousSeq,
+		MaxSeq:        f.MaxSeq,
+		MaxHLC:        f.MaxHLC,
+		FrontierHash:  bytes.Clone(f.FrontierHash),
+	}
 }
 
 // AuthorFrontiers returns all AuthorFrontiers sorted by (Key, Incarnation).
 func (s *MemStore) AuthorFrontiers() ([]AuthorFrontier, error) {
+	s.mu.RLock()
+	if !s.dirtyFrontiers {
+		out := make([]AuthorFrontier, len(s.cachedFrontiers))
+		for i, f := range s.cachedFrontiers {
+			out[i] = cloneAuthorFrontier(f)
+		}
+		s.mu.RUnlock()
+		return out, nil
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.refreshOpsCacheLocked(); err != nil {
+	if err := s.refreshFrontiersLocked(); err != nil {
 		return nil, err
 	}
 	out := make([]AuthorFrontier, len(s.cachedFrontiers))
 	for i, f := range s.cachedFrontiers {
-		out[i] = AuthorFrontier{
-			Key:           bytes.Clone(f.Key),
-			Incarnation:   f.Incarnation,
-			ContiguousSeq: f.ContiguousSeq,
-			MaxSeq:        f.MaxSeq,
-			MaxHLC:        f.MaxHLC,
-			FrontierHash:  bytes.Clone(f.FrontierHash),
-		}
+		out[i] = cloneAuthorFrontier(f)
 	}
 	return out, nil
 }
 
-// OpsByAuthorAfter returns all ops for (key, inc) with Seq > afterSeq (or,
-// if afterHash != nil, also ops with Seq == afterSeq && Hash > *afterHash),
-// ordered strictly by (Seq, Hash). Each StoredOp carries all stored copies of that op.
-func (s *MemStore) OpsByAuthorAfter(key [32]byte, inc uint64, afterSeq uint64, afterHash *oplog.Hash) []StoredOp {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	set, ok := s.byAuthor[authorInc{key: key, inc: inc}]
-	if !ok {
-		return nil
+// AuthorPrefixFrontier computes the AuthorFrontier and distinct op count for
+// (key, inc) restricted to ops with seq <= maxSeq. When maxSeq covers all
+// local ops of that author, the cached AuthorFrontier is reused directly.
+func (s *MemStore) AuthorPrefixFrontier(key [32]byte, inc uint64, maxSeq uint64) (AuthorFrontier, uint64, bool) {
+	if maxSeq == 0 {
+		return AuthorFrontier{}, 0, false
 	}
-	var entries []*opEntry
-	for h := range set {
-		e := s.ops[h]
-		if e.seq > afterSeq || (afterHash != nil && e.seq == afterSeq && bytes.Compare(e.hash[:], afterHash[:]) > 0) {
-			entries = append(entries, e)
+	ai := authorInc{key: key, inc: inc}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	as := s.byAuthor[ai]
+	if as == nil {
+		return AuthorFrontier{}, 0, false
+	}
+	as.ensureSorted()
+	if len(as.sortedOps) == 0 {
+		return AuthorFrontier{}, 0, false
+	}
+	if as.sortedOps[len(as.sortedOps)-1].seq <= maxSeq {
+		if _, dirty := s.dirtyAuthors[ai]; dirty {
+			af, err := frontierFromSortedOps(key, inc, as.sortedOps)
+			if err != nil {
+				return AuthorFrontier{}, 0, false
+			}
+			s.frontierCache[ai] = af
+			delete(s.dirtyAuthors, ai)
+		}
+		af, ok := s.frontierCache[ai]
+		if !ok {
+			var err error
+			af, err = frontierFromSortedOps(key, inc, as.sortedOps)
+			if err != nil {
+				return AuthorFrontier{}, 0, false
+			}
+			s.frontierCache[ai] = af
+		}
+		return cloneAuthorFrontier(af), uint64(len(as.sortedOps)), true
+	}
+	endIdx, _ := slices.BinarySearchFunc(as.sortedOps, maxSeq, func(e *opEntry, ms uint64) int {
+		if e.seq <= ms {
+			return -1
+		}
+		return 1
+	})
+	if endIdx == 0 {
+		return AuthorFrontier{}, 0, false
+	}
+	af, err := frontierFromSortedOps(key, inc, as.sortedOps[:endIdx])
+	if err != nil {
+		return AuthorFrontier{}, 0, false
+	}
+	return af, uint64(endIdx), true //nolint:gosec // G115: endIdx is a non-negative slice index
+}
+
+// PrefixOpsDigest computes ops_digest over the subset of stored ops whose
+// (author_key, incarnation) appears in limits with seq <= MaxSeq. Returns
+// ok=false if limits contains a zero MaxSeq or duplicate (Key, Incarnation).
+func (s *MemStore) PrefixOpsDigest(limits []AuthorPrefixLimit) (crypto.Hash, uint64, bool) {
+	var limitMap map[authorInc]uint64
+	if len(limits) > 8 {
+		limitMap = make(map[authorInc]uint64, len(limits))
+	}
+	for i, lim := range limits {
+		if lim.MaxSeq == 0 {
+			return crypto.Hash{}, 0, false
+		}
+		if limitMap != nil {
+			ai := authorInc{key: lim.Key, inc: lim.Incarnation}
+			if _, dup := limitMap[ai]; dup {
+				return crypto.Hash{}, 0, false
+			}
+			limitMap[ai] = lim.MaxSeq
+		} else {
+			for j := range i {
+				if limits[j].Key == lim.Key && limits[j].Incarnation == lim.Incarnation {
+					return crypto.Hash{}, 0, false
+				}
+			}
 		}
 	}
-	slices.SortFunc(entries, func(a, b *opEntry) int {
-		if a.seq != b.seq {
-			if a.seq < b.seq {
+
+	s.mu.RLock()
+	dig, cnt, ok, needWrite := s.prefixOpsDigestLocked(limits, limitMap, true)
+	s.mu.RUnlock()
+	if !needWrite {
+		return dig, cnt, ok
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dig, cnt, ok, _ = s.prefixOpsDigestLocked(limits, limitMap, false)
+	return dig, cnt, ok
+}
+
+func (s *MemStore) prefixOpsDigestLocked(limits []AuthorPrefixLimit, limitMap map[authorInc]uint64, readOnly bool) (crypto.Hash, uint64, bool, bool) {
+	if len(s.pendingNewOps) > 0 {
+		if readOnly {
+			return crypto.Hash{}, 0, false, true
+		}
+		s.refreshSortedOpsLocked()
+	}
+
+	var totalCount uint64
+	for _, lim := range limits {
+		as := s.byAuthor[authorInc{key: lim.Key, inc: lim.Incarnation}]
+		if as == nil {
+			continue
+		}
+		if as.dirtySort {
+			if readOnly {
+				return crypto.Hash{}, 0, false, true
+			}
+			as.ensureSorted()
+		}
+		n := len(as.sortedOps)
+		if n == 0 {
+			continue
+		}
+		if as.sortedOps[n-1].seq <= lim.MaxSeq {
+			totalCount += uint64(n)
+			continue
+		}
+		endIdx, _ := slices.BinarySearchFunc(as.sortedOps, lim.MaxSeq, func(e *opEntry, ms uint64) int {
+			if e.seq <= ms {
+				return -1
+			}
+			return 1
+		})
+		totalCount += uint64(endIdx) //nolint:gosec // G115: endIdx is a non-negative slice index
+	}
+
+	if totalCount == uint64(len(s.sortedOps)) && !s.dirtyOpsDigest {
+		return s.cachedOpsDig, totalCount, true, false
+	}
+
+	h := crypto.NewHasher()
+	h.Write(labelOpsSet)
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], totalCount)
+	h.Write(lenBuf[:])
+	if totalCount == 0 {
+		var out crypto.Hash
+		h.Sum(out[:0])
+		return out, 0, true, false
+	}
+
+	var matched uint64
+	if limitMap != nil {
+		for _, e := range s.sortedOps {
+			if maxSeq, ok := limitMap[authorInc{key: e.authorKey, inc: e.incarnation}]; ok && e.seq <= maxSeq {
+				h.Write(e.hash[:])
+				h.Write(e.copiesHash[:])
+				matched++
+			}
+		}
+	} else {
+		for _, e := range s.sortedOps {
+			for i := range limits {
+				if e.authorKey == limits[i].Key && e.incarnation == limits[i].Incarnation {
+					if e.seq <= limits[i].MaxSeq {
+						h.Write(e.hash[:])
+						h.Write(e.copiesHash[:])
+						matched++
+					}
+					break
+				}
+			}
+		}
+	}
+	if matched != totalCount {
+		return crypto.Hash{}, 0, false, false
+	}
+	var out crypto.Hash
+	h.Sum(out[:0])
+	return out, totalCount, true, false
+}
+
+func opsByAuthorAfterSlice(sorted []*opEntry, afterSeq uint64, afterHash *oplog.Hash) []StoredOp {
+	lo, _ := slices.BinarySearchFunc(sorted, afterSeq, func(e *opEntry, seq uint64) int {
+		if e.seq != seq {
+			if e.seq < seq {
 				return -1
 			}
 			return 1
 		}
-		return bytes.Compare(a.hash[:], b.hash[:])
-	})
-	out := make([]StoredOp, 0, len(entries))
-	for _, e := range entries {
-		copies := make([][]byte, len(e.copies))
-		for i, c := range e.copies {
-			copies[i] = []byte(c.raw)
+		if afterHash == nil || bytes.Compare(e.hash[:], afterHash[:]) <= 0 {
+			return -1
 		}
-		out = append(out, StoredOp{
+		return 1
+	})
+	matched := sorted[lo:]
+	if len(matched) == 0 {
+		return nil
+	}
+	out := make([]StoredOp, len(matched))
+	for i, e := range matched {
+		copies := make([][]byte, len(e.copies))
+		for j, c := range e.copies {
+			copies[j] = []byte(c.raw)
+		}
+		out[i] = StoredOp{
 			Hash:        e.hash,
 			AuthorKey:   e.authorKey,
 			Incarnation: e.incarnation,
 			Seq:         e.seq,
 			Time:        e.time,
 			Copies:      copies,
-		})
+		}
 	}
 	return out
+}
+
+// OpsByAuthorAfter returns all ops for (key, inc) with Seq > afterSeq (or,
+// if afterHash != nil, also ops with Seq == afterSeq && Hash > *afterHash),
+// ordered strictly by (Seq, Hash). Each StoredOp carries all stored copies of that op.
+func (s *MemStore) OpsByAuthorAfter(key [32]byte, inc uint64, afterSeq uint64, afterHash *oplog.Hash) []StoredOp {
+	ai := authorInc{key: key, inc: inc}
+	s.mu.RLock()
+	as := s.byAuthor[ai]
+	if as == nil {
+		s.mu.RUnlock()
+		return nil
+	}
+	if !as.dirtySort {
+		out := opsByAuthorAfterSlice(as.sortedOps, afterSeq, afterHash)
+		s.mu.RUnlock()
+		return out
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	as = s.byAuthor[ai]
+	if as == nil {
+		return nil
+	}
+	as.ensureSorted()
+	return opsByAuthorAfterSlice(as.sortedOps, afterSeq, afterHash)
 }
 
 func opHashOrZeros(rawOp []byte) oplog.Hash {
@@ -1008,7 +1416,7 @@ func checkStorageRule(expectedNet chain.Hash, keys map[chain.KeyID]chain.KeyDef,
 	if err != nil || !crypto.Verify(pk, oplog.SigMsg(opHash), crypto.Signature(authorSig)) {
 		return storageCheckOutcome{opHash: opHash, authorSig: authorSig, hasAuthorSig: hasSig, rejectReason: CodeBadSignature}
 	}
-	normOp, normRaw, err := normalizeOpForAuthor(op, kid, authorSig)
+	normOp, normRaw, err := normalizeOpForAuthor(op, kid, authorSig, rawOp)
 	if err != nil {
 		return storageCheckOutcome{decodeErr: err}
 	}
@@ -1209,6 +1617,183 @@ func (s *MemStore) IngestOp(expectedNet chain.Hash, rawOp []byte) (IngestResult,
 		HasCopiesSig: true,
 		Added:        true,
 	}, nil
+}
+
+// IngestOps validates a batch of incoming ops under the time-independent storage
+// rule (§4.1) without holding s.mu during decoding and signature verification,
+// then commits all accepted ops under a single write lock and storage Sync.
+func (s *MemStore) IngestOps(expectedNet chain.Hash, rawOps [][]byte) ([]IngestResult, error) {
+	if len(rawOps) == 0 {
+		return nil, nil
+	}
+	if len(rawOps) == 1 {
+		r, err := s.IngestOp(expectedNet, rawOps[0])
+		if err != nil {
+			return nil, err
+		}
+		return []IngestResult{r}, nil
+	}
+
+	// Phase 1: snapshot knownKeys under RLock and verify signatures without s.mu.
+	s.mu.RLock()
+	keysSnap := make(map[chain.KeyID]chain.KeyDef, len(s.knownKeys))
+	maps.Copy(keysSnap, s.knownKeys)
+	s.mu.RUnlock()
+
+	checks := make([]storageCheckOutcome, len(rawOps))
+	results := make([]IngestResult, len(rawOps))
+	for i, raw := range rawOps {
+		if len(raw) > MaxSingleOpBytes {
+			results[i] = IngestResult{RejectReason: CodePayloadTooLarge, DecodeErr: ErrPayloadTooLarge}
+			continue
+		}
+		checks[i] = checkStorageRule(expectedNet, keysSnap, raw)
+	}
+
+	// Phase 2: commit all accepted ops under one write lock and one storage Sync.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	keysGrew := len(s.knownKeys) != len(keysSnap)
+	type acceptedItem struct {
+		chk storageCheckOutcome
+	}
+	var accepted []acceptedItem
+	origCopies := make(map[oplog.Hash][]opCopyEntry)
+	stagedCopies := make(map[oplog.Hash][]opCopyEntry)
+
+	for i, raw := range rawOps {
+		if results[i].RejectReason != "" {
+			continue
+		}
+		chk := checks[i]
+		if chk.rejectReason == CodeUnknownAuthor && keysGrew {
+			chk = checkStorageRule(expectedNet, s.knownKeys, raw)
+		}
+		if chk.decodeErr != nil {
+			results[i] = IngestResult{RejectReason: CodeBadOp, DecodeErr: chk.decodeErr}
+			continue
+		}
+		var ch crypto.Hash
+		if chk.hasAuthorSig {
+			ch = hashNormCopies([][]byte{chk.authorSig[:]})
+		}
+		if chk.rejectReason != "" {
+			results[i] = IngestResult{
+				OpHash:       chk.opHash,
+				CopiesHash:   ch,
+				HasCopiesSig: chk.hasAuthorSig,
+				RejectReason: chk.rejectReason,
+			}
+			continue
+		}
+
+		// Stage copy additions/evictions to handle intra-batch duplicates and
+		// compute the minimal deterministic storage batch.
+		cur, seen := stagedCopies[chk.opHash]
+		if !seen {
+			if e, ok := s.ops[chk.opHash]; ok {
+				orig := slices.Clone(e.copies)
+				origCopies[chk.opHash] = orig
+				cur = slices.Clone(orig)
+			} else {
+				origCopies[chk.opHash] = nil
+			}
+		}
+		tmp := &opEntry{copies: cur}
+		added, _ := tmp.planAddCopy(chk.authorSig)
+		if !added {
+			results[i] = IngestResult{
+				OpHash:       chk.opHash,
+				CopiesHash:   ch,
+				HasCopiesSig: true,
+				Added:        false,
+			}
+			continue
+		}
+		normStr := string(chk.normRaw)
+		if len(tmp.copies) < MaxCopiesPerOp {
+			tmp.copies = append(tmp.copies, opCopyEntry{sig: chk.authorSig, raw: normStr})
+		} else {
+			tmp.copies[MaxCopiesPerOp-1] = opCopyEntry{sig: chk.authorSig, raw: normStr}
+		}
+		slices.SortFunc(tmp.copies, func(a, b opCopyEntry) int {
+			return bytes.Compare(a.sig[:], b.sig[:])
+		})
+		stagedCopies[chk.opHash] = tmp.copies
+		accepted = append(accepted, acceptedItem{chk: chk})
+		results[i] = IngestResult{
+			OpHash:       chk.opHash,
+			CopiesHash:   ch,
+			HasCopiesSig: true,
+			Added:        true,
+		}
+	}
+
+	if len(accepted) == 0 {
+		return results, nil
+	}
+
+	if s.storage != nil && len(stagedCopies) > 0 {
+		touched := make([]oplog.Hash, 0, len(stagedCopies))
+		for h := range stagedCopies {
+			touched = append(touched, h)
+		}
+		slices.SortFunc(touched, func(a, b oplog.Hash) int {
+			return bytes.Compare(a[:], b[:])
+		})
+		var b env.Batch
+		for _, h := range touched {
+			orig := origCopies[h]
+			cur := stagedCopies[h]
+			for _, c := range cur {
+				found := false
+				for _, o := range orig {
+					if o.raw == c.raw {
+						found = true
+						break
+					}
+				}
+				if !found {
+					b.Put(opStorageKey(h, []byte(c.raw)), []byte(c.raw))
+				}
+			}
+			for _, o := range orig {
+				found := false
+				for _, c := range cur {
+					if c.raw == o.raw {
+						found = true
+						break
+					}
+				}
+				if !found {
+					b.Delete(opStorageKey(h, []byte(o.raw)))
+				}
+			}
+		}
+		if b.Len() > 0 {
+			if err := s.storage.Apply(&b); err != nil {
+				return nil, err
+			}
+			if err := s.storage.Sync(); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	anyUpdatedExisting := false
+	for _, it := range accepted {
+		added, _, isNew := s.applyNormalizedOpLocked(it.chk.normOp, it.chk.opHash, it.chk.authorSig, it.chk.normRaw)
+		if added && !isNew {
+			anyUpdatedExisting = true
+		}
+	}
+	if anyUpdatedExisting {
+		s.invalidateStateCacheLocked()
+	} else {
+		s.invalidateStateCacheForNewOpLocked()
+	}
+	return results, nil
 }
 
 func (s *MemStore) invalidateStateCacheLocked() {

@@ -13,9 +13,9 @@ import (
 // State equals NewEvaluator(c, s, now).State().
 //
 // It keeps the verdict of every op and the merge accumulator. An op's verdict
-// depends on the head and pin, now (future ops and expiry), its own copies
-// and the ops named by Deps and PrevByAuthor. Old verdicts stand as long as
-// the head and pin are the same, now stays on the same side of every time
+// depends on the chain head, on now (future ops), on its own copies and on
+// the ops named by its Deps and PrevByAuthor, so old verdicts stand as long
+// as the head is the same, now stays on the same side of every future-op
 // boundary, and no added op is a copy of an evaluated op or is named by one.
 // Otherwise Update refuses and the caller starts a new Replay.
 //
@@ -29,8 +29,9 @@ type Replay struct {
 	refs map[Hash]bool
 	// seen is the number of set.added entries already evaluated.
 	seen int
-	// Inside [lo, hi] neither future nor key-expiry checks can change.
-	lo, hi hlc.Timestamp
+	// [lo, hi] is the range of physical now in which no op changes between
+	// "future" and not.
+	lo, hi int64
 }
 
 // NewReplay evaluates s in full and returns the Replay with its State. The
@@ -42,7 +43,7 @@ func NewReplay(c *chain.Chain, s *Set, now hlc.Timestamp) (*Replay, *State) {
 		acc:  map[EntityKey]*entityAcc{},
 		refs: map[Hash]bool{},
 		seen: len(s.added),
-		hi:   math.MaxUint64,
+		hi:   math.MaxInt64,
 	}
 	for _, h := range s.Hashes() {
 		if r.ev.Valid(h) {
@@ -64,25 +65,10 @@ func (r *Replay) note(h Hash) {
 		r.refs[Hash(d)] = true
 	}
 	threshold := hlc.FromUint64(op.Time).Physical() - MaxFutureMs
-	if threshold > 0 {
-		r.boundary(hlc.New(threshold, 0))
-	}
-	if r.ev.pinned {
-		if st, ok := r.ev.chain.State(chain.Hash(op.TrustHead)); ok {
-			k, _ := st.Key(chain.KeyID(op.Author.Key))
-			if k.NotAfter != 0 && k.NotAfter < math.MaxUint64 {
-				r.boundary(hlc.FromUint64(k.NotAfter + 1))
-			}
-		}
-	}
-}
-
-// boundary keeps the side of the transition containing the evaluation time.
-func (r *Replay) boundary(first hlc.Timestamp) {
-	if r.ev.now >= first {
-		r.lo = max(r.lo, first)
+	if r.ev.now.Physical() >= threshold {
+		r.lo = max(r.lo, threshold)
 	} else {
-		r.hi = min(r.hi, first-1)
+		r.hi = min(r.hi, threshold-1)
 	}
 }
 
@@ -95,10 +81,7 @@ func (r *Replay) Update(now hlc.Timestamp) (*State, bool) {
 	if head, _ := e.chain.Head(); head != e.head {
 		return nil, false
 	}
-	if pin, ok := e.chain.PinnedHead(); pin != e.pin || ok != e.pinned {
-		return nil, false
-	}
-	if now < r.lo || now > r.hi {
+	if p := now.Physical(); p < r.lo || p > r.hi {
 		return nil, false
 	}
 	added := e.set.added[r.seen:]

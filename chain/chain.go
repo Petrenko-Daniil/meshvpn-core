@@ -42,7 +42,7 @@ type entry struct {
 type Chain struct {
 	entries map[Hash]*entry
 	genesis *entry
-	pin     *TrustedCheckpoint
+	pin     *entry
 }
 
 // New returns an empty chain (no Genesis yet).
@@ -226,9 +226,9 @@ func better(x, y *entry) bool {
 }
 
 func (c *Chain) headEntry() *entry {
-	cur := c.genesis
-	if c.pin != nil {
-		cur = c.entries[c.pin.Head]
+	cur := c.pin
+	if cur == nil {
+		cur = c.genesis
 	}
 	for cur != nil && len(cur.kids) > 0 {
 		var best *entry
@@ -242,8 +242,8 @@ func (c *Chain) headEntry() *entry {
 	return cur
 }
 
-// Head follows the winning child at every fork starting at the trusted pin,
-// or Genesis in the unpinned draft. ok is false before Genesis.
+// Head follows the winning child at each fork from the pin or Genesis.
+// ok is false before Genesis.
 func (c *Chain) Head() (h Hash, ok bool) {
 	e := c.headEntry()
 	if e == nil {
@@ -303,7 +303,6 @@ type SignerStatus string
 const (
 	StatusValid            SignerStatus = "valid"
 	StatusRevokedFull      SignerStatus = "revoked_full"
-	StatusRevokedForward   SignerStatus = "revoked_forward"
 	StatusNotAuthorized    SignerStatus = "not_authorized"
 	StatusUnknownTrustHead SignerStatus = "unknown_trust_head"
 )
@@ -311,30 +310,17 @@ const (
 // SignerStatus implements signer_status(head, trust_head, key_id) for the
 // operation log (§3.7): revoked_full if kid is revoked in full mode at the
 // head; else valid if kid is active in the state at trustHead; else
-// not_authorized. With a trusted pin, an otherwise valid author since
-// removed forward returns revoked_forward so the caller must check exact
-// op coverage. trustHead must lie on the path from Genesis to the head,
+// not_authorized. trustHead must lie on the path from Genesis to the head,
 // otherwise the answer is unknown_trust_head.
 func (c *Chain) SignerStatus(trustHead Hash, kid KeyID) SignerStatus {
 	head := c.headEntry()
-	onPath := false
-	for e := head; e != nil; e = c.parent(e) {
-		if e.hash == trustHead {
-			onPath = true
-			break
-		}
-	}
-	if !onPath {
+	if !c.onPath(head, trustHead) {
 		return StatusUnknownTrustHead
 	}
-	mode := head.after.revoked[kid]
-	if mode == RevokeFull {
+	if m, ok := head.after.revoked[kid]; ok && m == RevokeFull {
 		return StatusRevokedFull
 	}
 	if _, ok := c.entries[trustHead].after.keys[kid]; ok {
-		if c.pin != nil && mode == RevokeForward {
-			return StatusRevokedForward
-		}
 		return StatusValid
 	}
 	return StatusNotAuthorized

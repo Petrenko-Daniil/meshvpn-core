@@ -673,24 +673,6 @@ func TestMemStoreOplogStateCacheInvalidateOnKeyNotAfter(t *testing.T) {
 	if st.stateEvalCount != 3 {
 		t.Fatalf("moving back across NotAfter should invalidate cache: stateEvalCount = %d, want 3", st.stateEvalCount)
 	}
-
-	if err := st.Pin(chain.TrustedCheckpoint{NetworkID: f.netID, Head: expHead}); err != nil {
-		t.Fatal(err)
-	}
-	for _, now := range []hlc.Timestamp{notAfter, notAfter + 1, notAfter} {
-		stored, err := st.OplogStateSnapshot(now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, visible := stored.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: "u-ok"}]
-		if visible != (now <= notAfter) {
-			t.Fatalf("pinned key at %v: visible = %v", now, visible)
-		}
-		_, want := uncachedEval(t, st, now)
-		if got, err := st.StateDigest(now); err != nil || got != want {
-			t.Fatalf("pinned state digest at %v: %x, %v, want %x", now, got, err, want)
-		}
-	}
 }
 
 func TestMemStoreOplogStateCacheEquivalence(t *testing.T) {

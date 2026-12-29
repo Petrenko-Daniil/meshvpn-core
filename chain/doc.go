@@ -8,7 +8,7 @@
 // resolves forks (larger chain weight, then RemoveKey, then smaller hash)
 // and answers signer_status queries for the operation log.
 //
-// Pin opts into the proposed trusted checkpoint rules. Fork choice then
+// Pin is an optional local rule outside the wire format. Fork choice then
 // starts at an independently provisioned AUM hash. Unpinned chains retain
 // the draft vector semantics, including reorganisation back to Genesis.
 //

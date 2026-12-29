@@ -95,35 +95,29 @@ func TestPinRequiresConsistentAdvance(t *testing.T) {
 	}
 	a, b := child(net, 1), child(net, 2)
 	next := child(a, 3)
-	h, other := Hash{1}, Hash{2}
-	p := TrustedCheckpoint{NetworkID: net, Head: a, CoveredOps: []Hash{h}}
+	p := TrustedCheckpoint{NetworkID: net, Head: a}
 	for range 2 {
 		if err := c.Pin(p); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p.CoveredOps[0] = other
 	for _, bad := range []TrustedCheckpoint{
-		{NetworkID: Hash{42}, Head: next, CoveredOps: []Hash{h}},
-		{NetworkID: net, Head: Hash{42}, CoveredOps: []Hash{h}},
-		{NetworkID: net, Head: net, CoveredOps: []Hash{h}},
-		{NetworkID: net, Head: b, CoveredOps: []Hash{h}},
-		{NetworkID: net, Head: a, CoveredOps: []Hash{h, other}},
-		{NetworkID: net, Head: next},
-		{NetworkID: net, Head: next, CoveredOps: []Hash{other, h}},
-		{NetworkID: net, Head: next, CoveredOps: []Hash{h, h}},
+		{NetworkID: Hash{42}, Head: next},
+		{NetworkID: net, Head: Hash{42}},
+		{NetworkID: net, Head: net},
+		{NetworkID: net, Head: b},
 	} {
 		if err := c.Pin(bad); err == nil {
 			t.Fatalf("accepted invalid checkpoint %+v", bad)
 		}
-		if got, ok := c.PinnedHead(); !ok || got != a || !c.CoversOp(h) || c.CoversOp(other) {
+		if got, ok := c.PinnedHead(); !ok || got != a {
 			t.Fatal("pin mutated")
 		}
 	}
-	if err := c.Pin(TrustedCheckpoint{NetworkID: net, Head: next, CoveredOps: []Hash{h, other}}); err != nil {
+	if err := c.Pin(TrustedCheckpoint{NetworkID: net, Head: next}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := c.PinnedHead(); got != next || !c.CoversOp(other) {
+	if got, _ := c.PinnedHead(); got != next {
 		t.Fatal("checkpoint did not advance")
 	}
 }

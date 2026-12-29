@@ -64,22 +64,6 @@ type Verified struct {
 // (anti-rollback) still has valid AUMs and ops; Verify reports the step 8
 // error and the caller may merge them from DecodeBundle(raw).
 func Verify(raw []byte, r Recipient, local *Local, now uint64) (*Verified, error) {
-	return verify(raw, r, local, now, chain.New(), nil)
-}
-
-// VerifyPinned additionally enforces an independently provisioned checkpoint
-// even on first import. Use the returned chain for oplog evaluation, including
-// AcceptAuthorityList, so the same policy applies to relayed records.
-func VerifyPinned(raw []byte, r Recipient, local *Local, now uint64, pin chain.TrustedCheckpoint) (*Verified, *chain.Chain, error) {
-	c := chain.New()
-	v, err := verify(raw, r, local, now, c, &pin)
-	if err != nil {
-		return nil, nil, err
-	}
-	return v, c, nil
-}
-
-func verify(raw []byte, r Recipient, local *Local, now uint64, c *chain.Chain, pin *chain.TrustedCheckpoint) (*Verified, error) {
 	// 1. decode and static checks.
 	b, err := DecodeBundle(raw)
 	if err != nil {
@@ -95,16 +79,9 @@ func verify(raw []byte, r Recipient, local *Local, now uint64, c *chain.Chain, p
 		return nil, fail(CodeWrongAudience)
 	}
 	// 4. chain.
-	state, path, err := checkChain(b, c)
+	state, path, err := checkChain(b)
 	if err != nil {
 		return nil, err
-	}
-	// checkChain requires a linear path, so finding the pin in c proves
-	// that the bundle's head descends from it.
-	if pin != nil {
-		if err := c.Pin(*pin); err != nil {
-			return nil, chainErr(ChainInvalidPin)
-		}
 	}
 	out := &Verified{Bundle: b, ChainPath: path, ChainHead: path[len(path)-1]}
 	// 5. issuer.
@@ -256,12 +233,13 @@ func verifySig(pub, msg, sig []byte) bool {
 
 func chainErr(detail string) error { return &Error{Code: CodeBadChain, ChainCode: detail} }
 
-// checkChain runs README §6 step 4 on an empty chain and returns the state
-// at ChainHead and the aum_hash path of Chain.
-func checkChain(b *NetworkBundle, c *chain.Chain) (*chain.State, []Hash, error) {
+// checkChain runs README §6 step 4 and returns the state at ChainHead and the
+// aum_hash path of Chain.
+func checkChain(b *NetworkBundle) (*chain.State, []Hash, error) {
 	if len(b.Chain) == 0 {
 		return nil, nil, chainErr(ChainEmpty)
 	}
+	c := chain.New()
 	path := make([]Hash, 0, len(b.Chain))
 	for i, raw := range b.Chain {
 		a, err := chain.Decode(raw)

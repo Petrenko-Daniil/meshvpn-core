@@ -65,6 +65,30 @@ func assertStateEqual(t testing.TB, got, want *oplog.State) {
 	}
 }
 
+func TestIngestOpSizeLimit(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+	// Keep the CBOR text length header the same width when sizing the signed op.
+	makeOp := func(n int) ([]byte, oplog.Hash) {
+		return f.makeOp(t, f.admin, 1, 1, nil, 1000, "u", string(bytes.Repeat([]byte{'a'}, n)))
+	}
+	probe, _ := makeOp(1024)
+	padding := MaxSingleOpBytes - (len(probe) - 1024)
+	atLimit, h := makeOp(padding)
+	over, overHash := makeOp(padding + 1)
+	if len(atLimit) != MaxSingleOpBytes || len(over) != MaxSingleOpBytes+1 {
+		t.Fatalf("unexpected signed sizes %d and %d", len(atLimit), len(over))
+	}
+	if res, err := st.IngestOp(f.netID, atLimit); err != nil || !res.Added || !st.HasOp(h) {
+		t.Fatalf("at limit: %+v, %v", res, err)
+	}
+	res, err := st.IngestOp(f.netID, over)
+	if err != nil || res.RejectReason != CodePayloadTooLarge || !errors.Is(res.DecodeErr, ErrPayloadTooLarge) ||
+		res.Added || st.HasOp(overHash) {
+		t.Fatalf("over limit: %+v, %v", res, err)
+	}
+}
+
 func TestMemStoreOplogStateCacheHitAndDigestReuse(t *testing.T) {
 	empty := NewMemStore()
 	if _, err := empty.OplogState(hlc.New(10_000, 0)); !errors.Is(err, ErrUnavailable) {

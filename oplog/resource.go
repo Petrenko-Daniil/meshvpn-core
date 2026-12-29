@@ -645,12 +645,22 @@ func hasScope(kd *chain.KeyDef, scope string) (ok, ownOnly bool) {
 	return false, false
 }
 
-// createScopeActions are the (Entity.Type, Action) pairs that the narrower
-// "users:create" scope may authorize instead of "users:write" (README §5.2,
-// §6 step 3, ADR-0041 addendum): Put of a User or a Device, nothing else.
-var createScopeActions = map[[2]uint8]bool{
-	{EntityUser, ActionPut}:   true,
-	{EntityDevice, ActionPut}: true,
+// allowsCreateScope checks the scope exception in README §5. User groups
+// and tags require users:write even on creation or when clearing a list.
+func allowsCreateScope(body OpBody) bool {
+	if body.Action != ActionPut {
+		return false
+	}
+	switch body.Entity.Type {
+	case EntityUser:
+		_, groups := body.Fields[UserGroups]
+		_, tags := body.Fields[UserTags]
+		return !groups && !tags
+	case EntityDevice:
+		return true
+	default:
+		return false
+	}
 }
 
 // createOK runs §6 step 8c for an author holding only the "users:create"

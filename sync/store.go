@@ -1151,9 +1151,13 @@ func (s *MemStore) SubmitAndCommitOp(expectedNet chain.Hash, aums [][]byte, rawO
 	}, nil
 }
 
-// IngestOp checks rawOp against the single time-independent storage rule (§4.1)
-// and stores the normalized copy if valid.
+// IngestOp enforces the same per-op size limit as SubmitOp before decoding
+// and stores the normalized copy if it passes the storage rule (§4.1).
 func (s *MemStore) IngestOp(expectedNet chain.Hash, rawOp []byte) (IngestResult, error) {
+	if len(rawOp) > MaxSingleOpBytes {
+		// No op hash is available for peer reconciliation before decoding.
+		return IngestResult{RejectReason: CodePayloadTooLarge, DecodeErr: ErrPayloadTooLarge}, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

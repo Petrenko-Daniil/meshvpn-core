@@ -222,7 +222,8 @@ func TestCreateScope(t *testing.T) {
 	dnonce := rid(8)
 	did := CreatorID(LabelDeviceID, webKey, dnonce)
 	createDevice := f.op(t, f.webkey, EntityDevice, did, ActionPut,
-		map[uint64]any{DeviceUser: uid, DeviceKind: uint64(1), DeviceCreatorKey: webKey, DeviceIDNonce: dnonce},
+		map[uint64]any{DeviceUser: uid, DeviceKind: uint64(1), DeviceSlot: uint64(1), DeviceSlotGen: uint64(1),
+			DeviceCreatorKey: webKey, DeviceIDNonce: dnonce},
 		1, createUser.h)
 	deviceNoDep := f.op(t, f.webkey, EntityDevice,
 		CreatorID(LabelDeviceID, webKey, rid(9)), ActionPut,
@@ -253,6 +254,36 @@ func TestCreateScope(t *testing.T) {
 	wantStatus(t, st, tombOwn, "no_scope")
 	wantStatus(t, st, revokeDevice, "no_scope")
 	wantStatus(t, st, groupPut, "no_scope")
+}
+
+func TestCreateScopeUserFields(t *testing.T) {
+	f := newResFixture(t)
+	key, nonce := keyIDOf(f.webkey), rid(7)
+	uid := CreatorID(LabelUserID, key, nonce)
+	for _, tc := range []struct {
+		name  string
+		field uint64
+		value any
+	}{
+		{"groups", UserGroups, [][]byte{rid(1)}},
+		{"tags", UserTags, []string{"vip"}},
+		{"clear groups", UserGroups, [][]byte{}},
+		{"clear tags", UserTags, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[uint64]any{UserCreatorKey: key, UserIDNonce: nonce, tc.field: tc.value}
+			create := f.op(t, f.webkey, EntityUser, uid, ActionPut, fields, 1)
+			admin := f.op(t, f.owner, EntityUser, uid, ActionPut, fields, 2)
+			edit := f.op(t, f.webkey, EntityUser, uid, ActionPut, fields, 3, admin.h)
+			e, st := f.eval(t, 100, create, admin, edit)
+			wantStatus(t, st, admin, StatusOK)
+			wantStatus(t, st, create, "no_scope")
+			wantStatus(t, st, edit, "no_scope")
+			if e.State().Winners[EntityKey{EntityUser, string(uid)}][tc.field].OpHash != admin.h {
+				t.Fatal("only users:write may set or clear the field")
+			}
+		})
+	}
 }
 
 func TestSingleAllocator(t *testing.T) {

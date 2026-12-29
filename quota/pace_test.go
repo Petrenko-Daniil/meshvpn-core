@@ -373,3 +373,24 @@ func TestNowOutsidePeriod(t *testing.T) {
 		t.Fatalf("before start: %v", d.Mode)
 	}
 }
+
+func TestReserveBypassesIdleNonLendingPool(t *testing.T) {
+	in := baseInput()
+	in.End = in.Now + 3600
+	in.QuotaBytes, in.ProviderUsed = 1000, 950
+	in.Pools = []Pool{
+		{ID: "general", GuaranteedPPM: 800000, NoLendSlack: true},
+		{ID: "vip", GuaranteedPPM: 200000},
+	}
+	for _, demand := range []uint64{100, 10} {
+		in.Consumers = []Consumer{
+			{ID: "a", Pool: "general", Used: 700, History: hourly(1000)},
+			{ID: "b", Pool: "vip", Used: 250, Beneficiary: true, History: hourly(demand)},
+		}
+		d := mustPace(t, in)
+		if d.Mode != ModeReserve || d.Pools[0].Entitlement != 0 || d.Pools[1].Entitlement != 50 ||
+			d.Consumers[0].Limit != 0 || d.Consumers[1].Alloc != min(50, demand) {
+			t.Fatalf("reserve with demand %d: %+v", demand, d)
+		}
+	}
+}

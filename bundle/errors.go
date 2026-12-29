@@ -50,6 +50,7 @@ const (
 	ChainEmpty           = "empty"
 	ChainGenesisMismatch = "genesis_mismatch"
 	ChainNotLinear       = "not_linear"
+	ChainInvalidPin      = "invalid_pin"
 )
 
 // Error is a verification failure with a stable code of README §6. For

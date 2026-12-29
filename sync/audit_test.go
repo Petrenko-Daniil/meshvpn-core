@@ -517,3 +517,45 @@ func TestAuthoritySyncOpsEnforcesLimitsOnCursor(t *testing.T) {
 		t.Fatalf("expected payload_too_large for oversized cursor, got %v", err)
 	}
 }
+
+func TestNodeRefusesToRestartWithoutInstalledPin(t *testing.T) {
+	f := newTestFixture(t)
+	s := sim.New(42)
+	node := NewNode(NodeConfig{NetworkID: f.netID, InitialAUMs: f.aumRaw})
+	s.AddNode("A", func(env.NodeID) sim.Node { return node })
+	s.Schedule(sim.Epoch+1, func() {
+		e := node.env
+		pin := pinBytes(t, f.netID, f.head)
+		e.Storage.Put(ChainPinKey, pin)
+		node.Start(e)
+		if got, ok := node.Store().PinnedHead(); !ok || got != f.head {
+			t.Fatal("pin not installed")
+		}
+		e.Storage.Delete(ChainPinKey)
+		node.Start(e)
+		if node.StartError() == nil || node.Authority() != nil || node.Store() != nil || node.Endpoint() != nil || node.syncTimer != nil {
+			t.Fatal("started an unpinned authority after losing the pin")
+		}
+		node.TriggerSync()
+		if _, err := node.SubmitLocal(nil, nil); err == nil {
+			t.Fatal("accepted a submission after startup failure")
+		}
+		e.Storage.Put(ChainPinKey, pin)
+		node.Start(e)
+		if got, ok := node.Store().PinnedHead(); !ok || got != f.head {
+			t.Fatal("could not restart with restored pin")
+		}
+	})
+	s.RunFor(100)
+}
+
+func TestNodeRejectsWrongBootstrapNetwork(t *testing.T) {
+	f := newTestFixture(t)
+	node := NewNode(NodeConfig{NetworkID: chain.Hash{1}, InitialAUMs: f.aumRaw})
+	s := sim.New(42)
+	s.AddNode("A", func(env.NodeID) sim.Node { return node })
+	s.RunFor(1)
+	if node.StartError() != ErrWrongNetwork || node.Store() != nil || len(node.env.Storage.Keys("aum/")) != 0 {
+		t.Fatal("installed bootstrap for another network")
+	}
+}

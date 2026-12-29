@@ -141,3 +141,18 @@ func TestPinRestoreAndAdvance(t *testing.T) {
 	empty.Put(ChainPinKey, pin)
 	refuseReplica(t, empty)
 }
+
+func TestReloadCannotSkipUnreadableRecord(t *testing.T) {
+	db := newTestMemStorage()
+	db.Put("op/unreadable", nil)
+	refuseReplica(t, unreadableOp{db})
+}
+
+type unreadableOp struct{ env.Storage }
+
+func (s unreadableOp) Get(key string) ([]byte, bool) {
+	if key == "op/unreadable" {
+		return nil, false
+	}
+	return s.Storage.Get(key)
+}

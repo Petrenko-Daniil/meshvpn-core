@@ -342,7 +342,7 @@ func scanStoragePrefix(s env.Storage, prefix string, fn func(key string, val []b
 	for _, k := range s.Keys(prefix) {
 		raw, ok := s.Get(k)
 		if !ok {
-			continue
+			return fmt.Errorf("sync: cannot load listed record %s", k)
 		}
 		if err := fn(k, raw); err != nil {
 			return err

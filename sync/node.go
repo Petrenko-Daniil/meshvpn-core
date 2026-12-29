@@ -55,6 +55,7 @@ type Node struct {
 	negCache  *NegativeCache
 	syncTimer env.Timer
 	stopped   bool
+	startErr  error
 }
 
 // NewNode constructs an authority Node with the given config. Call Start(e)
@@ -79,21 +80,23 @@ func NewNode(cfg NodeConfig) *Node {
 }
 
 // Start initializes storage, RPC handlers, and the periodic anti-entropy loop.
+// A failed load leaves the node offline. See StartError for the cause.
 func (n *Node) Start(e env.Env) {
-	if n.syncTimer != nil {
-		n.syncTimer.Stop()
-		n.syncTimer = nil
+	n.Stop()
+	if n.ep != nil {
+		n.env.Network.Handle(nil)
 	}
-	n.stopped = false
 	n.env = e
 	n.inFlight = map[env.NodeID]bool{}
-	st, err := OpenStorageStore(e.Storage)
+	n.auth, n.store, n.ep, n.negCache = nil, nil, nil, nil
+	// Falling back to an empty store would discard both revocations and
+	// the operator's pin, including on a failed restart.
+	st, err := n.openStore(e.Storage)
+	n.startErr = err
 	if err != nil {
-		st = NewMemStore()
+		return
 	}
-	for _, raw := range n.cfg.InitialAUMs {
-		_, _, _ = st.AddAUM(raw)
-	}
+	n.stopped = false
 	n.store = st
 	n.negCache = NewNegativeCache(DefaultNegativeCacheCap)
 	n.hlc = hlc.NewClock(e.Clock.Now)
@@ -116,6 +119,36 @@ func (n *Node) Start(e env.Env) {
 	n.scheduleNextSync()
 }
 
+func (n *Node) openStore(storage env.Storage) (*MemStore, error) {
+	st, err := OpenStorageStore(storage)
+	if err != nil {
+		return nil, err
+	}
+	id, ok := st.NetworkID()
+	if !ok && len(n.cfg.InitialAUMs) > 0 {
+		// Check the bootstrap Genesis before writing it to a fresh store.
+		genesis, err := chain.Decode(n.cfg.InitialAUMs[0])
+		if err != nil {
+			return nil, err
+		}
+		id, err = genesis.Hash()
+		if err != nil {
+			return nil, err
+		}
+		ok = true
+	}
+	if ok && id != n.cfg.NetworkID {
+		return nil, ErrWrongNetwork
+	}
+	if _, err := st.AddAUMsAtomic(n.cfg.InitialAUMs); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// StartError reports the most recent startup failure, or nil on success.
+func (n *Node) StartError() error { return n.startErr }
+
 // Authority returns the node's Authority handler.
 func (n *Node) Authority() *Authority { return n.auth }
 
@@ -134,6 +167,9 @@ func (n *Node) NegativeCache() *NegativeCache { return n.negCache }
 // SubmitLocal submits a signed Op (and optional AUMs) directly to this node's
 // Authority as an admin caller, triggering peer sync notification on accept.
 func (n *Node) SubmitLocal(op []byte, aums [][]byte) (*SubmitOpResponse, error) {
+	if n.auth == nil {
+		return nil, ErrUnavailable
+	}
 	req := &SubmitOpRequest{
 		Version:   ProtocolVersion,
 		NetworkID: bytes.Clone(n.cfg.NetworkID[:]),
@@ -252,6 +288,10 @@ func unframeRPCResponse(raw []byte) (int, []byte, error) {
 type nodeTransport Node
 
 func (t *nodeTransport) SyncDigest(peer env.NodeID, req *SyncDigestRequest, cb func(*SyncDigestResponse, error)) {
+	if t.ep == nil {
+		cb(nil, ErrUnavailable)
+		return
+	}
 	raw, err := req.Encode()
 	if err != nil {
 		cb(nil, err)
@@ -280,6 +320,10 @@ func (t *nodeTransport) SyncDigest(peer env.NodeID, req *SyncDigestRequest, cb f
 }
 
 func (t *nodeTransport) SyncOps(peer env.NodeID, req *SyncOpsRequest, cb func(*SyncOpsResponse, error)) {
+	if t.ep == nil {
+		cb(nil, ErrUnavailable)
+		return
+	}
 	raw, err := req.Encode()
 	if err != nil {
 		cb(nil, err)

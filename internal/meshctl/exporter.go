@@ -352,20 +352,12 @@ func filterNodeOps(set *oplog.Set) [][]byte {
 		if err != nil {
 			continue
 		}
-		if op.Body.Entity.Type == oplog.EntityUser || op.Body.Entity.Type == oplog.EntityDevice {
-			continue
+		// Nodes receive pseudonymous slots separately. Default to excluding
+		// new authority-only entities, including resources and seat leases.
+		switch op.Body.Entity.Type {
+		case oplog.EntityNetwork, oplog.EntityNode, oplog.EntityTransportProfile:
+			out = append(out, copies[0])
 		}
-		// Node bundles carry no AwgLease history (issue #27): a node gets its
-		// AWG addresses through NodeSlots, not through lease ops.
-		if op.Body.Entity.Type == oplog.EntityAwgLease {
-			continue
-		}
-		// The AuthorityList op never travels in Ops, and a node bundle in a
-		// file carries no list at all: it would be unsealed (ADR-0042).
-		if op.Body.Entity.Type == oplog.EntityAuthorityList {
-			continue
-		}
-		out = append(out, copies[0])
 	}
 	return out
 }

@@ -353,6 +353,7 @@ func scanStoragePrefix(s env.Storage, prefix string, fn func(key string, val []b
 
 // OpenStorageStore creates a MemStore backed by s, loading any previously
 // persisted AUMs and ops in deterministic topological/sorted order.
+// A configured ChainPinKey must verify before the store becomes usable.
 func OpenStorageStore(s env.Storage) (*MemStore, error) {
 	ms := NewMemStore()
 	ms.storage = s
@@ -422,6 +423,9 @@ func OpenStorageStore(s env.Storage) (*MemStore, error) {
 		return nil
 	})
 	if err != nil {
+		return nil, err
+	}
+	if err := ms.loadPin(); err != nil {
 		return nil, err
 	}
 	return ms, nil

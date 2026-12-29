@@ -42,6 +42,7 @@ type entry struct {
 type Chain struct {
 	entries map[Hash]*entry
 	genesis *entry
+	pin     *entry
 }
 
 // New returns an empty chain (no Genesis yet).
@@ -225,7 +226,10 @@ func better(x, y *entry) bool {
 }
 
 func (c *Chain) headEntry() *entry {
-	cur := c.genesis
+	cur := c.pin
+	if cur == nil {
+		cur = c.genesis
+	}
 	for cur != nil && len(cur.kids) > 0 {
 		var best *entry
 		for _, k := range cur.kids {
@@ -238,8 +242,8 @@ func (c *Chain) headEntry() *entry {
 	return cur
 }
 
-// Head returns the current head: descending from Genesis, the winning child
-// at every fork. ok is false before Genesis.
+// Head follows the winning child at each fork from the pin or Genesis.
+// ok is false before Genesis.
 func (c *Chain) Head() (h Hash, ok bool) {
 	e := c.headEntry()
 	if e == nil {
@@ -310,14 +314,7 @@ const (
 // otherwise the answer is unknown_trust_head.
 func (c *Chain) SignerStatus(trustHead Hash, kid KeyID) SignerStatus {
 	head := c.headEntry()
-	onPath := false
-	for e := head; e != nil; e = c.parent(e) {
-		if e.hash == trustHead {
-			onPath = true
-			break
-		}
-	}
-	if !onPath {
+	if !c.onPath(head, trustHead) {
 		return StatusUnknownTrustHead
 	}
 	if m, ok := head.after.revoked[kid]; ok && m == RevokeFull {

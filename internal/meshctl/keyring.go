@@ -330,6 +330,11 @@ func LoadOwnerSecrets(dir string, passphrase []byte, warn io.Writer) (*OwnerSecr
 	if err != nil {
 		return nil, fmt.Errorf("read owner key: %w", err)
 	}
+	defer zeroBytes(raw)
+	return decodeOwnerSecrets(path, raw, passphrase, warn)
+}
+
+func decodeOwnerSecrets(path string, raw, passphrase []byte, warn io.Writer) (*OwnerSecrets, error) {
 	pt, encrypted, err := openEnvelope(raw, passphrase)
 	if err != nil {
 		return nil, err
@@ -406,6 +411,11 @@ func LoadAdminKey(dir, keyIDHex string, passphrase []byte, warn io.Writer) (*Adm
 	if err != nil {
 		return nil, fmt.Errorf("read admin key: %w", err)
 	}
+	defer zeroBytes(raw)
+	return decodeAdminKey(keyIDHex, raw, passphrase, warn)
+}
+
+func decodeAdminKey(keyIDHex string, raw, passphrase []byte, warn io.Writer) (*AdminKeyRecord, error) {
 	pt, _, err := openEnvelope(raw, passphrase)
 	if err != nil {
 		return nil, err

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,7 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/sync"
 )
 
 const maxBackupSize = 256 << 20
@@ -28,6 +33,7 @@ func BackupState(dir, output string, rnd io.Reader, passphrase []byte) error {
 		return fmt.Errorf("resolve backup state directory: %w", err)
 	}
 	var payload bytes.Buffer
+	defer func() { zeroBytes(payload.Bytes()) }()
 	tw := tar.NewWriter(&payload)
 	err = filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -89,12 +95,10 @@ func BackupState(dir, output string, rnd io.Reader, passphrase []byte) error {
 	if err != nil {
 		return fmt.Errorf("backup verification failed: %w", err)
 	}
-	stage, err := stageBackupPayload(filepath.Dir(output), plain, passphrase, io.Discard)
-	zeroBytes(plain)
-	if err != nil {
-		return err
+	defer zeroBytes(plain)
+	if err := verifyBackupPayload(plain, passphrase); err != nil {
+		return fmt.Errorf("backup verification failed: %w", err)
 	}
-	_ = os.RemoveAll(stage)
 	return writeFile0600Exclusive(output, sealed)
 }
 
@@ -120,8 +124,8 @@ func unsealBackup(raw, passphrase []byte) ([]byte, error) {
 // stageBackupPayload extracts a decrypted backup payload into a new staging
 // directory created inside parent, then verifies it: the workspace must open,
 // owner.key must decrypt with passphrase, and every admin key must decrypt
-// with passphrase. This is the single verification shared by backup and
-// restore. The caller owns the returned directory and must remove it.
+// with passphrase. Only restore stages plaintext on disk. The caller owns
+// the returned directory and must remove it.
 func stageBackupPayload(parent string, plain []byte, passphrase []byte, warn io.Writer) (string, error) {
 	stage, err := os.MkdirTemp(parent, ".meshctl-restore-*")
 	if err != nil {
@@ -138,7 +142,8 @@ func stageBackupPayload(parent string, plain []byte, passphrase []byte, warn io.
 	return stage, nil
 }
 
-func extractBackupPayload(stage string, plain []byte) error {
+// walkBackup checks entry names and sizes identically for verification and restore.
+func walkBackup(plain []byte, visit func(string, int64, io.Reader) error) error {
 	tr := tar.NewReader(bytes.NewReader(plain))
 	seen := map[string]bool{}
 	for {
@@ -150,10 +155,18 @@ func extractBackupPayload(stage string, plain []byte) error {
 			return err
 		}
 		name := filepath.ToSlash(filepath.Clean(filepath.FromSlash(h.Name)))
-		if name == "." || strings.HasPrefix(name, "../") || filepath.IsAbs(name) || name != h.Name || seen[name] || h.Typeflag != tar.TypeReg || h.Size < 0 || h.Size > maxBackupSize {
+		if name == "." || !filepath.IsLocal(name) || name != h.Name || seen[name] || h.Typeflag != tar.TypeReg || h.Size < 0 || h.Size > maxBackupSize {
 			return fmt.Errorf("invalid backup entry %q", h.Name)
 		}
 		seen[name] = true
+		if err := visit(name, h.Size, tr); err != nil {
+			return err
+		}
+	}
+}
+
+func extractBackupPayload(stage string, plain []byte) error {
+	return walkBackup(plain, func(name string, size int64, tr io.Reader) error {
 		p := filepath.Join(stage, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(p), dirMode); err != nil { //nolint:gosec // p is validated above to stay inside the staging directory
 			return err
@@ -162,15 +175,100 @@ func extractBackupPayload(stage string, plain []byte) error {
 		if err != nil {
 			return err
 		}
-		_, cpErr := io.CopyN(f, tr, h.Size)
+		_, cpErr := io.CopyN(f, tr, size)
 		closeErr := f.Close()
 		if cpErr != nil {
 			return cpErr
 		}
-		if closeErr != nil {
-			return closeErr
+		return closeErr
+	})
+}
+
+// backupStore lets the normal replica loader check the archived log in memory.
+type backupStore map[string][]byte
+
+func (s backupStore) Get(key string) ([]byte, bool) {
+	v, ok := s[key]
+	return bytes.Clone(v), ok
+}
+func (s backupStore) Keys(prefix string) []string {
+	var keys []string
+	for k := range s {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
 		}
 	}
+	slices.Sort(keys)
+	return keys
+}
+func (s backupStore) Put(key string, v []byte) { s[key] = bytes.Clone(v) }
+func (s backupStore) Delete(key string)        { delete(s, key) }
+func (s backupStore) Sync() error              { return nil }
+func (s backupStore) Apply(b *env.Batch) error {
+	if b != nil {
+		for _, op := range b.Ops {
+			if op.Delete {
+				s.Delete(op.Key)
+			} else {
+				s.Put(op.Key, op.Val)
+			}
+		}
+	}
+	return nil
+}
+
+// verifyBackupPayload uses only the authenticated archive. The destination
+// directory may be on removable storage or watched by a sync client.
+func verifyBackupPayload(plain, passphrase []byte) error {
+	store := backupStore{}
+	var config, owner bool
+	err := walkBackup(plain, func(name string, _ int64, r io.Reader) error {
+		if strings.HasPrefix(name, "store/") {
+			data, err := io.ReadAll(r)
+			if err != nil {
+				return err
+			}
+			store[strings.TrimPrefix(name, "store/")] = data
+			return nil
+		}
+		if name != "config.json" && name != "owner.key" && !(strings.HasPrefix(name, "keys/") && strings.HasSuffix(name, ".key")) {
+			return nil
+		}
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		defer zeroBytes(raw)
+		switch name {
+		case "config.json":
+			_, err = decodeConfig(raw)
+			config = err == nil
+		case "owner.key":
+			o, openErr := decodeOwnerSecrets(name, raw, passphrase, nil)
+			zeroOwnerSecrets(o)
+			owner = openErr == nil
+			return openErr
+		default:
+			id := strings.TrimSuffix(strings.TrimPrefix(name, "keys/"), ".key")
+			if _, err := hex.DecodeString(id); len(id) != 64 || err != nil || id != strings.ToLower(id) {
+				return fmt.Errorf("invalid admin key filename %q", name)
+			}
+			rec, openErr := decodeAdminKey(id, raw, passphrase, nil)
+			if openErr != nil {
+				return fmt.Errorf("admin key %s: %w", id, openErr)
+			}
+			zeroBytes(rec.Seed)
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if !config || !owner {
+		return errors.New("missing config.json or owner.key")
+	}
+	_, err = sync.OpenStorageStore(store)
+	return err
 }
 
 // verifyStateKeys checks that a state directory can be used with passphrase:
@@ -179,17 +277,21 @@ func verifyStateKeys(dir string, passphrase []byte, warn io.Writer) error {
 	if _, err := OpenWorkspace(dir, nil, nil); err != nil {
 		return fmt.Errorf("backup verification failed: %w", err)
 	}
-	if _, err := LoadOwnerSecrets(dir, passphrase, warn); err != nil {
+	owner, err := LoadOwnerSecrets(dir, passphrase, warn)
+	if err != nil {
 		return fmt.Errorf("backup verification failed: %w", err)
 	}
+	zeroOwnerSecrets(owner)
 	ids, err := ListAdminKeys(dir)
 	if err != nil {
 		return fmt.Errorf("backup verification failed: %w", err)
 	}
 	for _, id := range ids {
-		if _, err := LoadAdminKey(dir, id, passphrase, warn); err != nil {
+		rec, err := LoadAdminKey(dir, id, passphrase, warn)
+		if err != nil {
 			return fmt.Errorf("backup verification failed: admin key %s: %w", id, err)
 		}
+		zeroBytes(rec.Seed)
 	}
 	return nil
 }

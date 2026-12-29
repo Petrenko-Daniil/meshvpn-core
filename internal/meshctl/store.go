@@ -101,6 +101,31 @@ func OpenWorkspace(dir string, nowFn func() int64, rnd io.Reader) (*Workspace, e
 		}
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+	cfg, err := decodeConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	fst := newFileStorage(filepath.Join(dir, "store"))
+	st, err := sync.OpenStorageStore(fst)
+	if err != nil {
+		return nil, fmt.Errorf("open replica store: %w", err)
+	}
+	var clockOpts []hlc.Option
+	if cfg.LastHLC != 0 {
+		clockOpts = append(clockOpts, hlc.WithStart(hlc.FromUint64(cfg.LastHLC)))
+	}
+	return &Workspace{
+		Dir:    dir,
+		Config: cfg,
+		FS:     fst,
+		Store:  st,
+		HLC:    hlc.NewClock(nowFn, clockOpts...),
+		Now:    nowFn,
+		Rand:   rnd,
+	}, nil
+}
+
+func decodeConfig(raw []byte) (*Config, error) {
 	var cfg Config
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
@@ -117,24 +142,7 @@ func OpenWorkspace(dir string, nowFn func() int64, rnd io.Reader) (*Workspace, e
 	if cfg.BundleSeq == nil {
 		cfg.BundleSeq = map[string]uint64{}
 	}
-	fst := newFileStorage(filepath.Join(dir, "store"))
-	st, err := sync.OpenStorageStore(fst)
-	if err != nil {
-		return nil, fmt.Errorf("open replica store: %w", err)
-	}
-	var clockOpts []hlc.Option
-	if cfg.LastHLC != 0 {
-		clockOpts = append(clockOpts, hlc.WithStart(hlc.FromUint64(cfg.LastHLC)))
-	}
-	return &Workspace{
-		Dir:    dir,
-		Config: &cfg,
-		FS:     fst,
-		Store:  st,
-		HLC:    hlc.NewClock(nowFn, clockOpts...),
-		Now:    nowFn,
-		Rand:   rnd,
-	}, nil
+	return &cfg, nil
 }
 
 // CreateWorkspace initializes a brand-new workspace at dir. It fails if config.json already exists.

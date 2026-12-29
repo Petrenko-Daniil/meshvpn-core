@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	fxcbor "github.com/fxamacker/cbor/v2"
+
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/extsub"
@@ -1056,13 +1058,18 @@ func TestRotationKeepsPreviousKeyForInactiveSeatProfiles(t *testing.T) {
 			}
 
 			// Only the profile uses generation zero. The source already uses one.
-			run("res", "import", "--label", "test", "--file", writeTempSubFile(t, sampleFakeSubContent()), "--secret-gen", "1")
+			run("res", "import", "--label", "test", "--file", writeTempSubFile(t, sampleFakeSubContent()), "--secret-gen", "1", "--capacity", "5")
 			seat := "0"
 			if reason == "over capacity" {
-				seat = "4" // unknown capacity defaults to four seats
+				seat = "4"
 			}
 			now += 1000
 			run("res", "assign", "--res", "test", "--seat", seat, "--user", user, "--not-after", "1700000020")
+			if reason == "over capacity" {
+				// The seat is shed once the capacity drops below it.
+				now += 1000
+				lowerResourceCapacity(t, state, now, 4)
+			}
 			run("authority", "secrets", "rotate")
 			now = 1_700_000_019_999
 			check()
@@ -1182,5 +1189,63 @@ func TestBackupThroughStateDirSymlink(t *testing.T) {
 	}
 	if err := RestoreState(backup, filepath.Join(dir, "restored"), pass, nil); err != nil {
 		t.Fatalf("restore from linked state directory: %v", err)
+	}
+}
+
+// lowerResourceCapacity signs a capacity change of the only resource of state.
+func lowerResourceCapacity(t *testing.T, state string, now int64, capacity uint64) {
+	t.Helper()
+	w, err := OpenWorkspace(state, func() int64 { return now }, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID, err := w.NetworkID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminRec, err := w.ResolveAdminKey("", nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := adminRec.PrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := priv.Public()
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+	ch, set, st, err := w.EvalState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id []byte
+	for k := range st.Entities {
+		if k.Type == oplog.EntityResource {
+			id = []byte(k.ID)
+		}
+	}
+	raw, err := marshalField(capacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc, seq, prev, err := w.NextAuthorSeq(kid, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _ := ch.Head()
+	ts := hlc.New(now, 0)
+	body := oplog.OpBody{
+		Entity: oplog.EntityRef{Type: oplog.EntityResource, ID: id},
+		Action: oplog.ActionPut,
+		Fields: map[uint64]fxcbor.RawMessage{oplog.ResourceCapacity: raw},
+	}
+	_, rawOp, opHash, err := SignAndValidateOp(ch, set, netID, adminRec, inc, seq, prev, head, ts, body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.Store.PutOp(rawOp); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.RecordAuthorOp(kid, inc, seq, opHash, ts.Uint64()); err != nil {
+		t.Fatal(err)
 	}
 }

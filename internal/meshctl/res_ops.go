@@ -541,10 +541,16 @@ func PlanSeatAssign(ev *oplog.Evaluator, st *oplog.State, set *oplog.Set, resour
 		return nil, fmt.Errorf("resource %x is not an ext_sub resource", resourceID)
 	}
 	capMode := fieldUintOr(resFields, oplog.ResourceCapacityMode, ResourceCapacityUnknown)
-	if capMode == ResourceCapacityFixed {
-		capacity := fieldUintOr(resFields, oplog.ResourceCapacity, 0)
+	// A seat at or past the capacity would be shed, never compiled (spec/oplog
+	// §5.4); the defaults match that projection.
+	if capMode == ResourceCapacityFixed || capMode == ResourceCapacityUnknown {
+		var def uint64
+		if capMode == ResourceCapacityUnknown {
+			def = 4
+		}
+		capacity := fieldUintOr(resFields, oplog.ResourceCapacity, def)
 		if seatIdx >= capacity {
-			return nil, fmt.Errorf("seat %d exceeds resource fixed capacity %d", seatIdx, capacity)
+			return nil, fmt.Errorf("seat %d exceeds resource capacity %d", seatIdx, capacity)
 		}
 	}
 

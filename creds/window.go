@@ -71,8 +71,9 @@ func (st WindowState) check() error {
 	return checkInt(st.G, st.C, st.CD)
 }
 
-// within reports now < at + grace without overflow (all non-negative).
-func within(now, at, grace int64) bool { return now < at || now-at < grace }
+// Zero grace revokes immediately, even when the writer clock is ahead.
+// Subtract to avoid overflow on a positive grace interval.
+func within(now, at, grace int64) bool { return grace > 0 && (now < at || now-at < grace) }
 
 func (st WindowState) prevGenOpen() bool {
 	return st.G >= 1 && within(st.Now, st.GRotatedAt, st.GGrace)

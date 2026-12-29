@@ -1442,3 +1442,43 @@ func BenchmarkOpenStorageStore10kScanner(b *testing.B) {
 		}
 	}
 }
+
+func TestSessionReportsLocalWriteFailure(t *testing.T) {
+	f := newTestFixture(t)
+	ops, _ := makeChainOps(t, f, f.admin, 1, 1, nil, 3, "write")
+	peer := f.loadStore(t)
+	if _, err := peer.IngestOps(f.netID, ops); err != nil {
+		t.Fatal(err)
+	}
+	tr := &directTransport{peers: map[env.NodeID]*Authority{
+		"B": NewAuthority(AuthorityConfig{NetworkID: f.netID, Store: peer}),
+	}}
+	for _, mode := range []string{"range", "hashes", "single"} {
+		t.Run(mode, func(t *testing.T) {
+			db := &failingStorage{countingStorage: newCountingStorage()}
+			local := openReplica(t, db)
+			if _, err := local.AddAUMsAtomic(f.aumRaw); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "hashes" {
+				// A gap forces exact hash reconciliation.
+				if _, _, err := local.PutOp(ops[2]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db.failApply = true
+			var store Store = local
+			if mode == "single" {
+				store = struct{ Store }{local}
+			}
+			r := syncRound(f, store, nil, tr, "B")
+			if r.Err == nil || r.Converged || len(r.WithheldIDs) != 0 {
+				t.Fatalf("failed local write reported as %+v", r)
+			}
+			db.failApply = false
+			if r := syncRound(f, store, nil, tr, "B"); r.Err != nil || !r.Converged {
+				t.Fatalf("retry failed: %+v", r)
+			}
+		})
+	}
+}

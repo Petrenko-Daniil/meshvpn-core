@@ -219,7 +219,9 @@ func (ps *PeerSession) finish(err error) {
 		ps.state = SessionDone
 		treeDig, _ := ps.store.ChainTreeDigest()
 		opsDig, _ := ps.store.OpsDigest()
-		ps.result.Converged = treeDig == ps.peerTreeDig && opsDig == ps.peerOpsDig
+		// A local pin can change fork choice without changing either digest.
+		head, ok := ps.store.ChainHead()
+		ps.result.Converged = ok && head == ps.peerHead && treeDig == ps.peerTreeDig && opsDig == ps.peerOpsDig
 	}
 	if ps.onDone != nil {
 		ps.onDone(ps.result)
@@ -603,7 +605,10 @@ func (ps *PeerSession) pullRanges(remaining []AuthorRange, cursor []byte) {
 			ps.finish(ErrWrongNetwork)
 			return
 		}
-		ps.ingestOps(resp.Ops)
+		if _, err := ps.ingestOps(resp.Ops); err != nil {
+			ps.finish(err)
+			return
+		}
 		if ps.overLimit(0) {
 			return
 		}
@@ -827,7 +832,11 @@ func (ps *PeerSession) pullNextOpBatch(cursor []byte) {
 			ps.finish(ErrWrongNetwork)
 			return
 		}
-		gotHashes := ps.ingestOps(resp.Ops)
+		gotHashes, err := ps.ingestOps(resp.Ops)
+		if err != nil {
+			ps.finish(err)
+			return
+		}
 		for _, mid := range resp.MissingIDs {
 			ps.result.WithheldIDs = append(ps.result.WithheldIDs, bytes.Clone(mid))
 		}
@@ -875,27 +884,31 @@ func (ps *PeerSession) removeSatisfiedPending(gotHashes map[oplog.Hash]bool, mis
 	ps.pendingOpReqIDs = rem
 }
 
-func (ps *PeerSession) ingestOps(rawOps [][]byte) map[oplog.Hash]bool {
+func (ps *PeerSession) ingestOps(rawOps [][]byte) (map[oplog.Hash]bool, error) {
 	got := make(map[oplog.Hash]bool, len(rawOps))
 	treeDig, _ := ps.store.ChainTreeDigest()
 	failedPeerKind := make(map[oplog.Hash]NegKind)
 	decodeFailures := 0
 	var results []IngestResult
-	var batchErr error
 	if bi, ok := ps.store.(BatchIngester); ok {
-		results, batchErr = bi.IngestOps(ps.netID, rawOps)
+		var err error
+		results, err = bi.IngestOps(ps.netID, rawOps)
+		if err != nil {
+			return nil, err
+		}
+		if len(results) != len(rawOps) {
+			return nil, errors.New("sync: wrong number of batch ingest results")
+		}
 	}
 	for i, raw := range rawOps {
 		var res IngestResult
-		var err error
 		if results != nil {
 			res = results[i]
-		} else if batchErr != nil {
-			continue
 		} else {
+			var err error
 			res, err = ps.store.IngestOp(ps.netID, raw)
 			if err != nil {
-				continue
+				return nil, err
 			}
 		}
 		if res.DecodeErr != nil {
@@ -936,7 +949,7 @@ func (ps *PeerSession) ingestOps(rawOps [][]byte) map[oplog.Hash]bool {
 			}
 		}
 	}
-	return got
+	return got, nil
 }
 
 // AuthorityDigest is a point-in-time digest snapshot from one authority,

@@ -42,6 +42,7 @@ type entry struct {
 type Chain struct {
 	entries map[Hash]*entry
 	genesis *entry
+	pin     *TrustedCheckpoint
 }
 
 // New returns an empty chain (no Genesis yet).
@@ -226,6 +227,9 @@ func better(x, y *entry) bool {
 
 func (c *Chain) headEntry() *entry {
 	cur := c.genesis
+	if c.pin != nil {
+		cur = c.entries[c.pin.Head]
+	}
 	for cur != nil && len(cur.kids) > 0 {
 		var best *entry
 		for _, k := range cur.kids {
@@ -238,8 +242,8 @@ func (c *Chain) headEntry() *entry {
 	return cur
 }
 
-// Head returns the current head: descending from Genesis, the winning child
-// at every fork. ok is false before Genesis.
+// Head follows the winning child at every fork starting at the trusted pin,
+// or Genesis in the unpinned draft. ok is false before Genesis.
 func (c *Chain) Head() (h Hash, ok bool) {
 	e := c.headEntry()
 	if e == nil {

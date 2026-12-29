@@ -8,6 +8,10 @@
 // resolves forks (larger chain weight, then RemoveKey, then smaller hash)
 // and answers signer_status queries for the operation log.
 //
+// Pin opts into the proposed trusted checkpoint rules. Fork choice then
+// starts at an independently provisioned AUM hash. Unpinned chains retain
+// the draft vector semantics, including reorganisation back to Genesis.
+//
 // Byte layout (ADR-0021):
 //
 //	key_id   = BLAKE2b-256(L("key-id") || u64(type) || lp(public))

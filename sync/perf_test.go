@@ -993,22 +993,37 @@ func TestCanSkipBucketSyncGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	peerDig, err := stPeer.OpsDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	ps := NewPeerSession(f.netID, "peer", stLocal, nil)
 	ps.peerOpCount = stPeer.OpCount()
+	ps.peerOpsDig = peerDig
 	ps.peerAuthors = peerAF
 
-	// Strict superset with matching prefix frontier: must skip bucket sync.
-	if skip, err := ps.canSkipBucketSync(); err != nil || !skip {
-		t.Fatalf("expected skip=true for strict superset, got (%v, %v)", skip, err)
+	// Strict superset with matching prefix frontier and subset ops_digest: must skip bucket sync.
+	if !ps.canSkipBucketSync() {
+		t.Fatal("expected skip=true for strict superset with matching copies")
+	}
+
+	// Matching frontiers but differing peerOpsDig (e.g. asymmetric copies_hash): must not skip.
+	psDiffDig := NewPeerSession(f.netID, "peer", stLocal, nil)
+	psDiffDig.peerOpCount = stPeer.OpCount()
+	psDiffDig.peerOpsDig = crypto.Hash{0xde, 0xad}
+	psDiffDig.peerAuthors = peerAF
+	if psDiffDig.canSkipBucketSync() {
+		t.Fatal("expected skip=false when peerOpsDig differs")
 	}
 
 	// Duplicate author entry in summary must not spoof coveredOps.
 	psDup := NewPeerSession(f.netID, "peer", stLocal, nil)
 	psDup.peerOpCount = stPeer.OpCount()
+	psDup.peerOpsDig = peerDig
 	psDup.peerAuthors = append(slices.Clone(peerAF), peerAF[0])
-	if skip, err := psDup.canSkipBucketSync(); err != nil || skip {
-		t.Fatalf("expected skip=false for duplicate peer author, got (%v, %v)", skip, err)
+	if psDup.canSkipBucketSync() {
+		t.Fatal("expected skip=false for duplicate peer author")
 	}
 
 	// Equivocated frontier hash must not skip.
@@ -1021,17 +1036,332 @@ func TestCanSkipBucketSyncGuards(t *testing.T) {
 	}}
 	psBad := NewPeerSession(f.netID, "peer", stLocal, nil)
 	psBad.peerOpCount = stPeer.OpCount()
+	psBad.peerOpsDig = peerDig
 	psBad.peerAuthors = badAF
-	if skip, err := psBad.canSkipBucketSync(); err != nil || skip {
-		t.Fatalf("expected skip=false for mismatched frontier hash, got (%v, %v)", skip, err)
+	if psBad.canSkipBucketSync() {
+		t.Fatal("expected skip=false for mismatched frontier hash")
 	}
 
 	// Equal op counts must not skip (copies_hash may differ).
 	psEq := NewPeerSession(f.netID, "peer", stPeer, nil)
 	psEq.peerOpCount = stPeer.OpCount()
+	psEq.peerOpsDig = peerDig
 	psEq.peerAuthors = peerAF
-	if skip, err := psEq.canSkipBucketSync(); err != nil || skip {
-		t.Fatalf("expected skip=false for equal op counts, got (%v, %v)", skip, err)
+	if psEq.canSkipBucketSync() {
+		t.Fatal("expected skip=false for equal op counts")
+	}
+}
+
+func TestMultiMasterContinuousWritesCopiesConvergence(t *testing.T) {
+	f := newTestFixture(t)
+	clk := &fakeClock{now: 500_000}
+
+	// > directHashes (1024) shared ops; op[10] holds distinct valid author signatures on A vs B.
+	baseOps, baseLast := makeChainOps(t, f, f.admin, 1, 1, nil, 1_200, "mm")
+	opTarget, err := oplog.Decode(baseOps[10])
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetHash, err := opTarget.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigAOp := makeOpCopy(t, baseOps[10], f.admin, "sig-A")
+	sigBOp := makeOpCopy(t, baseOps[10], f.admin, "sig-B")
+
+	stA := f.loadStore(t)
+	stB := f.loadStore(t)
+	for i, raw := range baseOps {
+		if i == 10 {
+			if _, _, _, err := stA.putOpMemoryOnly(sigAOp); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := stB.putOpMemoryOnly(sigBOp); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if _, _, _, err := stA.putOpMemoryOnly(raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := stB.putOpMemoryOnly(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Expected converged copies_hash once both sigA and sigB are present.
+	stRef := f.loadStore(t)
+	if _, _, _, err := stRef.putOpMemoryOnly(sigAOp); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := stRef.putOpMemoryOnly(sigBOp); err != nil {
+		t.Fatal(err)
+	}
+	wantCH, ok := stRef.CopiesHash(targetHash)
+	if !ok {
+		t.Fatal("missing target op in reference store")
+	}
+
+	authA := NewAuthority(AuthorityConfig{NetworkID: f.netID, AuthorityID: [32]byte{1}, Store: stA, Clock: clk})
+	authB := NewAuthority(AuthorityConfig{NetworkID: f.netID, AuthorityID: [32]byte{2}, Store: stB, Clock: clk})
+	ct := &perfTransport{
+		peers:  map[env.NodeID]*Authority{"A": authA, "B": authB},
+		caller: Caller{Role: CallerPeerAuthority, ID: "peer"},
+	}
+
+	seqA := uint64(1_201)
+	prevA := baseLast
+	seqB := uint64(1)
+	var prevB []byte
+
+	writeA := func() {
+		raw, h := f.makeOp(t, f.admin, 1, seqA, prevA, 600_000+int64(seqA), fmt.Sprintf("a-%d", seqA), "v") //nolint:gosec // G115: test seq fits in int64
+		if _, _, err := stA.PutOp(raw); err != nil {
+			t.Fatal(err)
+		}
+		hc := h
+		prevA = hc[:]
+		seqA++
+	}
+	writeB := func() {
+		raw, h := f.makeOp(t, f.admin2, 1, seqB, prevB, 600_000+int64(seqB), fmt.Sprintf("b-%d", seqB), "v") //nolint:gosec // G115: test seq fits in int64
+		if _, _, err := stB.PutOp(raw); err != nil {
+			t.Fatal(err)
+		}
+		hc := h
+		prevB = hc[:]
+		seqB++
+	}
+	syncOnce := func(target env.NodeID, local *MemStore) Result {
+		var res Result
+		NewPeerSession(f.netID, target, local, ct).Start(func(r Result) { res = r })
+		if res.Err != nil {
+			t.Fatalf("sync against %s failed: %v", target, res.Err)
+		}
+		return res
+	}
+
+	// Run continuous interleaved writes: before every pull, both nodes hold local ops
+	// the peer has not seen yet so localOpCount > peerOpCount after pullRanges.
+	for round := range 4 {
+		writeA()
+		writeB()
+		bBefore := ct.bucketCalls
+		hBefore := ct.hashesCalls
+
+		syncOnce("B", stA)
+		// Write another op on B before B pulls from A so B also has localOpCount > peerOpCount.
+		writeB()
+		syncOnce("A", stB)
+
+		if round == 0 {
+			chA, _ := stA.CopiesHash(targetHash)
+			chB, _ := stB.CopiesHash(targetHash)
+			if chA != wantCH || chB != wantCH {
+				t.Fatalf("round 0 copies did not converge under continuous writes: A=%x B=%x want=%x", chA[:4], chB[:4], wantCH[:4])
+			}
+			cA, _ := stA.GetOps(targetHash)
+			cB, _ := stB.GetOps(targetHash)
+			if len(cA) != 2 || len(cB) != 2 {
+				t.Fatalf("expected 2 copies on both authorities, got lenA=%d lenB=%d", len(cA), len(cB))
+			}
+		} else if ct.bucketCalls != bBefore || ct.hashesCalls != hBefore {
+			t.Fatalf("round %d ran bucket/hash scan after copies already converged: buckets=%d hashes=%d",
+				round, ct.bucketCalls-bBefore, ct.hashesCalls-hBefore)
+		}
+	}
+
+	// Stop writes for a final catch-up round and verify full convergence.
+	syncOnce("B", stA)
+	syncOnce("A", stB)
+	dA, _ := stA.OpsDigest()
+	dB, _ := stB.OpsDigest()
+	if dA != dB || !equalStoreOpSets(stA, stB) {
+		t.Fatalf("stores did not converge after writes stopped: dA=%x dB=%x counts=(%d,%d)",
+			dA[:4], dB[:4], stA.OpCount(), stB.OpCount())
+	}
+}
+
+func TestOneWayPullLaggingPeerAsymmetricCopy(t *testing.T) {
+	f := newTestFixture(t)
+	clk := &fakeClock{now: 500_000}
+
+	baseOps, baseLast := makeChainOps(t, f, f.admin, 1, 1, nil, 1_200, "ow")
+	extraOps, _ := makeChainOps(t, f, f.admin, 1, 1_201, baseLast, 300, "ow")
+	opTarget, err := oplog.Decode(baseOps[42])
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetHash, err := opTarget.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigAOp := makeOpCopy(t, baseOps[42], f.admin, "oneway-A")
+	sigBOp := makeOpCopy(t, baseOps[42], f.admin, "oneway-B")
+
+	stA := f.loadStore(t)
+	stB := f.loadStore(t)
+	stC := f.loadStore(t)
+	for i, raw := range baseOps {
+		if i == 42 {
+			if _, _, _, err := stA.putOpMemoryOnly(sigAOp); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := stB.putOpMemoryOnly(sigBOp); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := stC.putOpMemoryOnly(sigAOp); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		for _, st := range []*MemStore{stA, stB, stC} {
+			if _, _, _, err := st.putOpMemoryOnly(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, raw := range extraOps {
+		if _, _, _, err := stA.putOpMemoryOnly(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	authB := NewAuthority(AuthorityConfig{NetworkID: f.netID, AuthorityID: [32]byte{2}, Store: stB, Clock: clk})
+	authC := NewAuthority(AuthorityConfig{NetworkID: f.netID, AuthorityID: [32]byte{3}, Store: stC, Clock: clk})
+	ct := &perfTransport{
+		peers:  map[env.NodeID]*Authority{"B": authB, "C": authC},
+		caller: Caller{Role: CallerPeerAuthority, ID: "peer"},
+	}
+
+	// Clean lagging peer C (identical copies_hash on all 1200 ops): bucket sync is skipped.
+	var resC Result
+	NewPeerSession(f.netID, "C", stA, ct).Start(func(r Result) { resC = r })
+	if resC.Err != nil {
+		t.Fatalf("one-way sync with C failed: %v", resC.Err)
+	}
+	if ct.bucketCalls != 0 || ct.hashesCalls != 0 || ct.opsCalls != 0 {
+		t.Fatalf("expected clean superset pull from C to skip bucket/hash/ops, got buckets=%d hashes=%d ops=%d",
+			ct.bucketCalls, ct.hashesCalls, ct.opsCalls)
+	}
+
+	// Lagging peer B (1200 ops, strict op_hash subset, but sigB on targetHash): must reconcile sigB.
+	var resB Result
+	NewPeerSession(f.netID, "B", stA, ct).Start(func(r Result) { resB = r })
+	if resB.Err != nil {
+		t.Fatalf("one-way sync with B failed: %v", resB.Err)
+	}
+	if resB.OpsAdded != 1 {
+		t.Fatalf("expected OpsAdded=1 for missing sigB copy, got %d", resB.OpsAdded)
+	}
+	copies, ok := stA.GetOps(targetHash)
+	if !ok || len(copies) != 2 {
+		t.Fatalf("expected 2 copies of target op on A after one-way pull from B, got ok=%v len=%d", ok, len(copies))
+	}
+	if !stA.HasExactOp(targetHash, sigAOp) || !stA.HasExactOp(targetHash, sigBOp) {
+		t.Fatal("A missing expected sigA or sigB copy after one-way pull from B")
+	}
+}
+
+func TestPrefixOpsDigestSliceAndMapPaths(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+
+	// Add 10 distinct incarnations (> 8 to exercise the map lookup path as well as slice path).
+	pub := f.admin.Public()
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+	const numInc = 10
+	for inc := uint64(1); inc <= numInc; inc++ {
+		rawOps, _ := makeChainOps(t, f, f.admin, inc, 1, nil, 5, fmt.Sprintf("inc%d", inc))
+		for _, raw := range rawOps {
+			if _, _, err := st.PutOp(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Duplicate limit and zero MaxSeq must return ok=false.
+	if _, _, ok := st.PrefixOpsDigest([]AuthorPrefixLimit{{Key: kid, Incarnation: 1, MaxSeq: 0}}); ok {
+		t.Fatal("expected ok=false for MaxSeq=0")
+	}
+	if _, _, ok := st.PrefixOpsDigest([]AuthorPrefixLimit{
+		{Key: kid, Incarnation: 1, MaxSeq: 3},
+		{Key: kid, Incarnation: 1, MaxSeq: 4},
+	}); ok {
+		t.Fatal("expected ok=false for duplicate (Key, Incarnation)")
+	}
+
+	// Check both slice path (3 authors) and map path (10 authors) against reference OpsDigest.
+	for _, countInc := range []int{3, numInc} {
+		var limits []AuthorPrefixLimit
+		var refEntries []OpDigestEntry
+		for inc := uint64(1); inc <= uint64(countInc); inc++ { //nolint:gosec // G115: countInc is positive
+			maxSeq := uint64(3)
+			limits = append(limits, AuthorPrefixLimit{Key: kid, Incarnation: inc, MaxSeq: maxSeq})
+			for _, sop := range st.OpsByAuthorAfter(kid, inc, 0, nil) {
+				if sop.Seq <= maxSeq {
+					ch, _ := st.CopiesHash(sop.Hash)
+					hc := sop.Hash
+					refEntries = append(refEntries, OpDigestEntry{
+						OpHash:     bytes.Clone(hc[:]),
+						CopiesHash: bytes.Clone(ch[:]),
+					})
+				}
+			}
+		}
+		wantDig, err := OpsDigest(refEntries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotDig, gotCnt, ok := st.PrefixOpsDigest(limits)
+		if !ok || gotCnt != uint64(len(refEntries)) || gotDig != wantDig {
+			t.Fatalf("countInc=%d: got=(%x, %d, %v) want=(%x, %d, true)",
+				countInc, gotDig[:4], gotCnt, ok, wantDig[:4], len(refEntries))
+		}
+	}
+}
+
+func TestOpDigestEntriesWithPrefixLongPrefix(t *testing.T) {
+	f := newTestFixture(t)
+	empty := f.loadStore(t)
+	for _, p := range [][]byte{make([]byte, 32), make([]byte, 33), make([]byte, 64)} {
+		got, err := empty.OpDigestEntriesWithPrefix(p)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("empty store prefix len %d: got=(%d, %v), want (0, nil)", len(p), len(got), err)
+		}
+	}
+
+	st := f.loadStore(t)
+	rawOps, _ := makeChainOps(t, f, f.admin, 1, 1, nil, 10, "lp")
+	// Insert in reverse order to leave pendingNewOps non-empty before first query.
+	for i := len(rawOps) - 1; i >= 0; i-- {
+		if _, _, err := st.PutOp(rawOps[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Test with dirty pendingNewOps first, then clean sortedOps.
+	for _, phase := range []string{"pending-dirty", "sorted-clean"} {
+		for _, pLen := range []int{33, 40, 64} {
+			got, err := st.OpDigestEntriesWithPrefix(make([]byte, pLen))
+			if err != nil || len(got) != 0 {
+				t.Fatalf("%s len %d: got=(%d, %v), want (0, nil)", phase, pLen, len(got), err)
+			}
+		}
+		all, err := st.OpDigestEntriesWithPrefix(nil)
+		if err != nil || len(all) != 10 {
+			t.Fatalf("%s nil prefix: got=(%d, %v), want (10, nil)", phase, len(all), err)
+		}
+		exact := all[0].OpHash
+		gotExact, err := st.OpDigestEntriesWithPrefix(exact)
+		if err != nil || len(gotExact) != 1 || !bytes.Equal(gotExact[0].OpHash, exact) {
+			t.Fatalf("%s exact 32-byte prefix: got=(%d, %v)", phase, len(gotExact), err)
+		}
+		tooLong := append(bytes.Clone(exact), 0x00)
+		gotTooLong, err := st.OpDigestEntriesWithPrefix(tooLong)
+		if err != nil || len(gotTooLong) != 0 {
+			t.Fatalf("%s 33-byte matching prefix: got=(%d, %v), want (0, nil)", phase, len(gotTooLong), err)
+		}
 	}
 }
 

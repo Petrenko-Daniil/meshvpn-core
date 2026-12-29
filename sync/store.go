@@ -105,6 +105,21 @@ type FrontierPrefixHasher interface {
 	AuthorPrefixFrontier(key [32]byte, inc uint64, maxSeq uint64) (af AuthorFrontier, opCount uint64, ok bool)
 }
 
+// AuthorPrefixLimit identifies an author incarnation and maximum inclusive
+// sequence number for subset digest calculations.
+type AuthorPrefixLimit struct {
+	Key         [32]byte
+	Incarnation uint64
+	MaxSeq      uint64
+}
+
+// PrefixOpsDigester is optionally implemented by Store implementations to
+// compute ops_digest over the subset of stored ops matching one of the given
+// (Key, Incarnation) pairs with seq <= MaxSeq.
+type PrefixOpsDigester interface {
+	PrefixOpsDigest(limits []AuthorPrefixLimit) (digest crypto.Hash, opCount uint64, ok bool)
+}
+
 type aumMeta struct {
 	prev        chain.Hash
 	hasPrev     bool
@@ -985,6 +1000,9 @@ func (s *MemStore) entriesWithPrefixLocked(prefix []byte) []OpDigestEntry {
 	if len(prefix) == 0 {
 		return entriesFromSortedOps(s.sortedOps)
 	}
+	if len(prefix) > crypto.HashSize {
+		return nil
+	}
 	n := len(prefix)
 	lo, _ := slices.BinarySearchFunc(s.sortedOps, prefix, func(e *opEntry, p []byte) int {
 		if c := bytes.Compare(e.hash[:n], p); c != 0 {
@@ -1017,6 +1035,9 @@ func (s *MemStore) OpDigestEntries() ([]OpDigestEntry, error) {
 
 // OpDigestEntriesWithPrefix returns all (OpHash, CopiesHash) entries starting with prefix.
 func (s *MemStore) OpDigestEntriesWithPrefix(prefix []byte) ([]OpDigestEntry, error) {
+	if len(prefix) > crypto.HashSize {
+		return nil, nil
+	}
 	s.mu.RLock()
 	if len(s.pendingNewOps) == 0 {
 		out := s.entriesWithPrefixLocked(prefix)
@@ -1133,7 +1154,8 @@ func (s *MemStore) AuthorPrefixFrontier(key [32]byte, inc uint64, maxSeq uint64)
 		}
 		af, ok := s.frontierCache[ai]
 		if !ok {
-			af, err := frontierFromSortedOps(key, inc, as.sortedOps)
+			var err error
+			af, err = frontierFromSortedOps(key, inc, as.sortedOps)
 			if err != nil {
 				return AuthorFrontier{}, 0, false
 			}
@@ -1155,6 +1177,129 @@ func (s *MemStore) AuthorPrefixFrontier(key [32]byte, inc uint64, maxSeq uint64)
 		return AuthorFrontier{}, 0, false
 	}
 	return af, uint64(endIdx), true //nolint:gosec // G115: endIdx is a non-negative slice index
+}
+
+// PrefixOpsDigest computes ops_digest over the subset of stored ops whose
+// (author_key, incarnation) appears in limits with seq <= MaxSeq. Returns
+// ok=false if limits contains a zero MaxSeq or duplicate (Key, Incarnation).
+func (s *MemStore) PrefixOpsDigest(limits []AuthorPrefixLimit) (crypto.Hash, uint64, bool) {
+	var limitMap map[authorInc]uint64
+	if len(limits) > 8 {
+		limitMap = make(map[authorInc]uint64, len(limits))
+	}
+	for i, lim := range limits {
+		if lim.MaxSeq == 0 {
+			return crypto.Hash{}, 0, false
+		}
+		if limitMap != nil {
+			ai := authorInc{key: lim.Key, inc: lim.Incarnation}
+			if _, dup := limitMap[ai]; dup {
+				return crypto.Hash{}, 0, false
+			}
+			limitMap[ai] = lim.MaxSeq
+		} else {
+			for j := range i {
+				if limits[j].Key == lim.Key && limits[j].Incarnation == lim.Incarnation {
+					return crypto.Hash{}, 0, false
+				}
+			}
+		}
+	}
+
+	s.mu.RLock()
+	dig, cnt, ok, needWrite := s.prefixOpsDigestLocked(limits, limitMap, true)
+	s.mu.RUnlock()
+	if !needWrite {
+		return dig, cnt, ok
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dig, cnt, ok, _ = s.prefixOpsDigestLocked(limits, limitMap, false)
+	return dig, cnt, ok
+}
+
+func (s *MemStore) prefixOpsDigestLocked(limits []AuthorPrefixLimit, limitMap map[authorInc]uint64, readOnly bool) (crypto.Hash, uint64, bool, bool) {
+	if len(s.pendingNewOps) > 0 {
+		if readOnly {
+			return crypto.Hash{}, 0, false, true
+		}
+		s.refreshSortedOpsLocked()
+	}
+
+	var totalCount uint64
+	for _, lim := range limits {
+		as := s.byAuthor[authorInc{key: lim.Key, inc: lim.Incarnation}]
+		if as == nil {
+			continue
+		}
+		if as.dirtySort {
+			if readOnly {
+				return crypto.Hash{}, 0, false, true
+			}
+			as.ensureSorted()
+		}
+		n := len(as.sortedOps)
+		if n == 0 {
+			continue
+		}
+		if as.sortedOps[n-1].seq <= lim.MaxSeq {
+			totalCount += uint64(n)
+			continue
+		}
+		endIdx, _ := slices.BinarySearchFunc(as.sortedOps, lim.MaxSeq, func(e *opEntry, ms uint64) int {
+			if e.seq <= ms {
+				return -1
+			}
+			return 1
+		})
+		totalCount += uint64(endIdx) //nolint:gosec // G115: endIdx is a non-negative slice index
+	}
+
+	if totalCount == uint64(len(s.sortedOps)) && !s.dirtyOpsDigest {
+		return s.cachedOpsDig, totalCount, true, false
+	}
+
+	h := crypto.NewHasher()
+	h.Write(labelOpsSet)
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], totalCount)
+	h.Write(lenBuf[:])
+	if totalCount == 0 {
+		var out crypto.Hash
+		h.Sum(out[:0])
+		return out, 0, true, false
+	}
+
+	var matched uint64
+	if limitMap != nil {
+		for _, e := range s.sortedOps {
+			if maxSeq, ok := limitMap[authorInc{key: e.authorKey, inc: e.incarnation}]; ok && e.seq <= maxSeq {
+				h.Write(e.hash[:])
+				h.Write(e.copiesHash[:])
+				matched++
+			}
+		}
+	} else {
+		for _, e := range s.sortedOps {
+			for i := range limits {
+				if e.authorKey == limits[i].Key && e.incarnation == limits[i].Incarnation {
+					if e.seq <= limits[i].MaxSeq {
+						h.Write(e.hash[:])
+						h.Write(e.copiesHash[:])
+						matched++
+					}
+					break
+				}
+			}
+		}
+	}
+	if matched != totalCount {
+		return crypto.Hash{}, 0, false, false
+	}
+	var out crypto.Hash
+	h.Sum(out[:0])
+	return out, totalCount, true, false
 }
 
 func opsByAuthorAfterSlice(sorted []*opEntry, afterSeq uint64, afterHash *oplog.Hash) []StoredOp {

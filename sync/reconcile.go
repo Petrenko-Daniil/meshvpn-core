@@ -449,10 +449,7 @@ func (ps *PeerSession) startOpSync() {
 			return
 		}
 	}
-	if skip, err := ps.canSkipBucketSync(); err != nil {
-		ps.finish(err)
-		return
-	} else if skip {
+	if ps.canSkipBucketSync() {
 		ps.finish(nil)
 		return
 	}
@@ -460,78 +457,61 @@ func (ps *PeerSession) startOpSync() {
 }
 
 // canSkipBucketSync reports whether the local store is a strict superset of
-// the peer's op set (by distinct op_hash), verified against every contiguous
-// AuthorFrontier advertised by the peer. It avoids a 256-bucket scan storm in
-// multi-master sync when local holds extra ops the peer has not pulled yet.
+// the peer's exact op set (including copies_hash for every peer op), verified
+// against every contiguous AuthorFrontier and OpsDigest advertised by the peer.
+// It avoids a 256-bucket scan storm in multi-master sync when local holds extra
+// ops the peer has not pulled yet.
 //
-// When the peer fits in a single DigestHashes page (<= directHashes) or has
-// equal/greater op count, exact bucket/hash sync still runs so asymmetric
-// signature copies (copies_hash), gaps, and withholding are reconciled.
-func (ps *PeerSession) canSkipBucketSync() (bool, error) {
+// When the peer fits in a single DigestHashes page (<= directHashes), has
+// equal/greater op count, or differs in any op_hash or copies_hash within the
+// advertised author prefixes, exact bucket/hash sync still runs.
+func (ps *PeerSession) canSkipBucketSync() bool {
 	if ps.peerOpCount <= ps.directHashes {
-		return false, nil
+		return false
 	}
 	if ps.store.OpCount() <= ps.peerOpCount {
-		return false, nil
+		return false
 	}
 	if len(ps.peerAuthors) == 0 {
-		return false, nil
+		return false
 	}
-	localFrontiers, err := ps.store.AuthorFrontiers()
-	if err != nil {
-		return false, err
+	prefixHasher, hasPrefixHasher := ps.store.(FrontierPrefixHasher)
+	prefixDigester, hasPrefixDigester := ps.store.(PrefixOpsDigester)
+	if !hasPrefixHasher || !hasPrefixDigester {
+		return false
 	}
 	type keyInc struct {
 		key [32]byte
 		inc uint64
 	}
-	localMap := make(map[keyInc]AuthorFrontier, len(localFrontiers))
-	for _, lf := range localFrontiers {
-		if len(lf.Key) == crypto.HashSize {
-			localMap[keyInc{key: [32]byte(lf.Key), inc: lf.Incarnation}] = lf
-		}
-	}
-	prefixHasher, hasPrefixHasher := ps.store.(FrontierPrefixHasher)
 	seen := make(map[keyInc]bool, len(ps.peerAuthors))
+	limits := make([]AuthorPrefixLimit, 0, len(ps.peerAuthors))
 	var coveredOps uint64
 	for _, pf := range ps.peerAuthors {
-		if pf.ContiguousSeq != pf.MaxSeq || len(pf.Key) != crypto.HashSize {
-			return false, nil
+		if pf.ContiguousSeq != pf.MaxSeq || pf.MaxSeq == 0 || len(pf.Key) != crypto.HashSize {
+			return false
 		}
 		ki := keyInc{key: [32]byte(pf.Key), inc: pf.Incarnation}
 		if seen[ki] {
-			return false, nil
+			return false
 		}
 		seen[ki] = true
-		lf, ok := localMap[ki]
-		if !ok || lf.ContiguousSeq < pf.MaxSeq {
-			return false, nil
-		}
-		if lf.MaxSeq == pf.MaxSeq {
-			if !bytes.Equal(lf.FrontierHash, pf.FrontierHash) {
-				return false, nil
-			}
-			if hasPrefixHasher {
-				_, cnt, ok := prefixHasher.AuthorPrefixFrontier(ki.key, ki.inc, pf.MaxSeq)
-				if !ok {
-					return false, nil
-				}
-				coveredOps += cnt
-			} else {
-				coveredOps += pf.MaxSeq
-			}
-			continue
-		}
-		if !hasPrefixHasher {
-			return false, nil
-		}
 		paf, cnt, ok := prefixHasher.AuthorPrefixFrontier(ki.key, ki.inc, pf.MaxSeq)
 		if !ok || paf.ContiguousSeq != pf.MaxSeq || !bytes.Equal(paf.FrontierHash, pf.FrontierHash) {
-			return false, nil
+			return false
 		}
 		coveredOps += cnt
+		limits = append(limits, AuthorPrefixLimit{
+			Key:         ki.key,
+			Incarnation: ki.inc,
+			MaxSeq:      pf.MaxSeq,
+		})
 	}
-	return coveredOps >= ps.peerOpCount, nil
+	if coveredOps != ps.peerOpCount {
+		return false
+	}
+	subDig, subCount, ok := prefixDigester.PrefixOpsDigest(limits)
+	return ok && subCount == ps.peerOpCount && subDig == ps.peerOpsDig
 }
 
 func (ps *PeerSession) computeFastPathRanges() ([]AuthorRange, error) {
@@ -596,10 +576,7 @@ func (ps *PeerSession) pullRanges(remaining []AuthorRange, cursor []byte) {
 				ps.finish(nil)
 				return
 			}
-			if skip, err := ps.canSkipBucketSync(); err != nil {
-				ps.finish(err)
-				return
-			} else if skip {
+			if ps.canSkipBucketSync() {
 				ps.finish(nil)
 				return
 			}

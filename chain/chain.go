@@ -303,6 +303,7 @@ type SignerStatus string
 const (
 	StatusValid            SignerStatus = "valid"
 	StatusRevokedFull      SignerStatus = "revoked_full"
+	StatusRevokedForward   SignerStatus = "revoked_forward"
 	StatusNotAuthorized    SignerStatus = "not_authorized"
 	StatusUnknownTrustHead SignerStatus = "unknown_trust_head"
 )
@@ -310,7 +311,9 @@ const (
 // SignerStatus implements signer_status(head, trust_head, key_id) for the
 // operation log (§3.7): revoked_full if kid is revoked in full mode at the
 // head; else valid if kid is active in the state at trustHead; else
-// not_authorized. trustHead must lie on the path from Genesis to the head,
+// not_authorized. With a trusted pin, an otherwise valid author since
+// removed forward returns revoked_forward so the caller must check exact
+// op coverage. trustHead must lie on the path from Genesis to the head,
 // otherwise the answer is unknown_trust_head.
 func (c *Chain) SignerStatus(trustHead Hash, kid KeyID) SignerStatus {
 	head := c.headEntry()
@@ -324,10 +327,14 @@ func (c *Chain) SignerStatus(trustHead Hash, kid KeyID) SignerStatus {
 	if !onPath {
 		return StatusUnknownTrustHead
 	}
-	if m, ok := head.after.revoked[kid]; ok && m == RevokeFull {
+	mode := head.after.revoked[kid]
+	if mode == RevokeFull {
 		return StatusRevokedFull
 	}
 	if _, ok := c.entries[trustHead].after.keys[kid]; ok {
+		if c.pin != nil && mode == RevokeForward {
+			return StatusRevokedForward
+		}
 		return StatusValid
 	}
 	return StatusNotAuthorized

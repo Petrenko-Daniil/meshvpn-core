@@ -109,7 +109,8 @@ func newAuthorityList(raw []byte, op *Op, h Hash) (*AuthorityList, error) {
 // rejected list leaves the stored one in place and does not affect the bundle.
 //
 // The stored list sets a version floor unless its author is revoked in full
-// mode in c; it stays usable either way until a valid list arrives.
+// mode or, on a pinned chain, no longer passes the signer checks. It stays
+// usable either way until a valid list arrives.
 func AcceptAuthorityList(c *chain.Chain, raw, stored []byte, now hlc.Timestamp) (*AuthorityList, string, error) {
 	op, h, err := decodeListOp(raw)
 	if err != nil {
@@ -145,19 +146,23 @@ func AcceptAuthorityList(c *chain.Chain, raw, stored []byte, now hlc.Timestamp) 
 	if oldHash == h {
 		return l, ListUnchanged, nil
 	}
-	if !e.revokedFull(chain.KeyID(old.Author.Key)) && op.orderKey(h).compare(old.orderKey(oldHash)) <= 0 {
+	if op.orderKey(h).compare(old.orderKey(oldHash)) <= 0 && e.setsListFloor(old, oldHash) {
 		return nil, "", fail("stale_list")
 	}
 	return l, ListAccepted, nil
 }
 
-func (e *Evaluator) revokedFull(kid chain.KeyID) bool {
+func (e *Evaluator) setsListFloor(old *Op, h Hash) bool {
+	if e.pinned {
+		_, _, _, code := e.checkSigner(old, h)
+		return code == StatusOK
+	}
 	st, ok := e.chain.State(e.head)
 	if !ok {
-		return false
+		return true
 	}
-	mode, revoked := st.Revoked(kid)
-	return revoked && mode == chain.RevokeFull
+	mode, revoked := st.Revoked(chain.KeyID(old.Author.Key))
+	return !revoked || mode != chain.RevokeFull
 }
 
 // UsableAuthorityEntries drops the entries whose node has no active issuer key

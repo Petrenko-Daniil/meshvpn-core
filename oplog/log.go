@@ -126,17 +126,20 @@ func (s *Set) Len() int { return len(s.ops) }
 // (README §6) and computes the state (README §7). It is a pure function of
 // its inputs; build a new one when any of them changes.
 type Evaluator struct {
-	chain *chain.Chain
-	set   *Set
-	now   hlc.Timestamp
-	head  chain.Hash
-	valid map[Hash]bool
+	chain  *chain.Chain
+	set    *Set
+	now    hlc.Timestamp
+	head   chain.Hash
+	pin    chain.Hash
+	pinned bool
+	valid  map[Hash]bool
 }
 
 // NewEvaluator returns an evaluator over c, s and now. c must have a head.
 func NewEvaluator(c *chain.Chain, s *Set, now hlc.Timestamp) *Evaluator {
 	head, _ := c.Head()
-	return &Evaluator{chain: c, set: s, now: now, head: head, valid: map[Hash]bool{}}
+	pin, pinned := c.PinnedHead()
+	return &Evaluator{chain: c, set: s, now: now, head: head, pin: pin, pinned: pinned, valid: map[Hash]bool{}}
 }
 
 // Valid reports whether op h is in the set and one of its copies is ok.
@@ -227,10 +230,13 @@ func (e *Evaluator) checkSigner(op *Op, h Hash) (kd chain.KeyDef, ownOnly, creat
 	if !e.signed(op, h, kid, kd) {
 		return kd, false, false, "bad_signature"
 	}
-	if status == chain.StatusRevokedFull {
+	// The signer controls both TrustHead and Time. In the pinned prototype
+	// only independently approved content can survive retirement or expiry.
+	if status == chain.StatusRevokedFull || (status == chain.StatusRevokedForward && !e.chain.CoversOp(h)) {
 		return kd, false, false, "author_revoked"
 	}
-	if kd.NotAfter != 0 && op.Time > kd.NotAfter {
+	if kd.NotAfter != 0 && (op.Time > kd.NotAfter ||
+		(e.pinned && e.now.Uint64() > kd.NotAfter && !e.chain.CoversOp(h))) {
 		return kd, false, false, "key_expired"
 	}
 	action := [2]uint8{op.Body.Entity.Type, op.Body.Action}

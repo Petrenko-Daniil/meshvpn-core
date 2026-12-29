@@ -203,8 +203,8 @@ func exportDeviceBundle(
 			return nil, fmt.Errorf("bundle export: decode device user: %w", err)
 		}
 	}
-	if len(boxPubRaw) != crypto.BoxKeySize {
-		return nil, fmt.Errorf("bundle export: device %x has no valid 32-byte box_key (manual device?)", devID)
+	if len(boxPubRaw) != crypto.BoxKeySize || !compState.HasNativeSlot(devID) {
+		return nil, fmt.Errorf("bundle export: device %x needs an active native slot and a valid box_key", devID)
 	}
 	var boxPK crypto.BoxPublicKey
 	copy(boxPK[:], boxPubRaw)

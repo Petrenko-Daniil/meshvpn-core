@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"meshvpn.local/core/creds"
+	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/spec/vectors"
 )
@@ -202,4 +203,51 @@ func decodeInviteURI(t *testing.T, uri string) string {
 		t.Fatalf("decode %q: %v", uri, err)
 	}
 	return string(raw)
+}
+
+func TestInviteRequiresDeliverableSlot(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	const now = 1_700_000_000_000
+	_, _, uidHex, didHex, _ := setupExportTestNetwork(t, dir, now)
+	w, err := OpenWorkspace(dir, func() int64 { return now + 10_000 }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, st, err := w.EvalState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, _ := hex.DecodeString(uidHex)
+	did, _ := hex.DecodeString(didHex)
+	in := DeviceInviteInput{State: st, NetworkID: st.Network, DeviceID: did, SubSecret: make([]byte, 32),
+		Authorities: []InviteAuthority{{URL: "https://auth.example.net", WebPKI: true}}}
+	check := func(want bool) {
+		t.Helper()
+		invite, _, err := BuildDeviceInvite(in)
+		if (err == nil) != want || (invite != nil) != want {
+			t.Errorf("invite issued = %v, want %v (err %v)", invite != nil, want, err)
+		}
+	}
+	check(true)
+	// Older writers could reuse a revoked device's coordinates.
+	st.RetiredSlots["old"] = []oplog.RetiredSlot{{User: string(uid), Slot: 0, SlotGen: 0}}
+	check(false)
+	fields := st.Entities[oplog.EntityKey{Type: oplog.EntityDevice, ID: string(did)}]
+	fields[oplog.DeviceSlotGen], _ = marshalField(uint64(1))
+	check(true)
+	// A partial update to manual leaves the old box key in its register.
+	fields[oplog.DeviceManual], _ = marshalField(true)
+	check(false)
+
+	// A stale key must not receive the new credentials via offline export either.
+	run := func(args ...string) error {
+		_, _, err := runCLI(t, now+20_000, nil, append([]string{"--state-dir", dir, "--offline"}, args...)...)
+		return err
+	}
+	if err := run("device", "add", "--user", uidHex, "--id", didHex, "--manual", "--slot", "0", "--slot-gen", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("bundle", "export", "--audience", "device", "--id", didHex); err == nil || !strings.Contains(err.Error(), "native slot") {
+		t.Fatalf("export for a manual device with stale box key: %v", err)
+	}
 }

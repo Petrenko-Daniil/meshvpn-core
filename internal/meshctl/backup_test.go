@@ -173,3 +173,54 @@ func TestBackupVerifiesBeforeCreatingDestination(t *testing.T) {
 	}
 	assertMode0600(t, out)
 }
+
+func TestBackupReplicaIdentity(t *testing.T) {
+	for _, tc := range []string{"missing log", "missing op", "wrong owner", "wrong config", "interrupted write"} {
+		t.Run(tc, func(t *testing.T) {
+			dir, _ := initKeysTestState(t)
+			w, err := OpenWorkspace(dir, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc {
+			case "missing log":
+				err = os.RemoveAll(filepath.Join(dir, "store"))
+			case "missing op":
+				err = os.RemoveAll(filepath.Join(dir, "store", "op"))
+			case "wrong owner":
+				other, _ := initKeysTestState(t)
+				var data []byte
+				data, err = os.ReadFile(filepath.Join(other, "owner.key"))
+				if err == nil {
+					err = writeFile0600(filepath.Join(dir, "owner.key"), data)
+				}
+			case "wrong config":
+				w.Config.NetworkID = strings.Repeat("12", 32)
+				err = w.SaveConfig()
+			case "interrupted write":
+				err = writeFile0600(filepath.Join(dir, "store", "aum", ".tmp-leftover"), []byte{1})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(t.TempDir(), "backup")
+			pass := []byte("example")
+			err = BackupState(dir, dest, bytes.NewReader(bytes.Repeat([]byte{7}, 64)), pass)
+			if tc == "interrupted write" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := RestoreState(dest, filepath.Join(t.TempDir(), "restored"), pass, nil); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil {
+				t.Error("verified an inconsistent backup")
+			}
+			if err := verifyStateKeys(dir, pass, nil); err == nil {
+				t.Error("restore accepted an inconsistent workspace")
+			}
+		})
+	}
+}

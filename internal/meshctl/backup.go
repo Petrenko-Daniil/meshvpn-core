@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"meshvpn.local/core/env"
+	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
 
@@ -221,9 +222,14 @@ func (s backupStore) Apply(b *env.Batch) error {
 // directory may be on removable storage or watched by a sync client.
 func verifyBackupPayload(plain, passphrase []byte) error {
 	store := backupStore{}
-	var config, owner bool
+	var config *Config
+	var ownerID string
 	err := walkBackup(plain, func(name string, _ int64, r io.Reader) error {
 		if strings.HasPrefix(name, "store/") {
+			// Match fileStorage.Keys after an interrupted atomic write.
+			if strings.HasPrefix(filepath.Base(name), ".tmp-") {
+				return nil
+			}
 			data, err := io.ReadAll(r)
 			if err != nil {
 				return err
@@ -241,13 +247,14 @@ func verifyBackupPayload(plain, passphrase []byte) error {
 		defer zeroBytes(raw)
 		switch name {
 		case "config.json":
-			_, err = decodeConfig(raw)
-			config = err == nil
+			config, err = decodeConfig(raw)
 		case "owner.key":
 			o, openErr := decodeOwnerSecrets(name, raw, passphrase, nil)
+			if openErr != nil {
+				return openErr
+			}
+			ownerID = o.NetworkID
 			zeroOwnerSecrets(o)
-			owner = openErr == nil
-			return openErr
 		default:
 			id := strings.TrimSuffix(strings.TrimPrefix(name, "keys/"), ".key")
 			if _, err := hex.DecodeString(id); len(id) != 64 || err != nil || id != strings.ToLower(id) {
@@ -264,17 +271,40 @@ func verifyBackupPayload(plain, passphrase []byte) error {
 	if err != nil {
 		return err
 	}
-	if !config || !owner {
+	if config == nil || ownerID == "" {
 		return errors.New("missing config.json or owner.key")
 	}
-	_, err = sync.OpenStorageStore(store)
-	return err
+	replica, err := sync.OpenStorageStore(store)
+	if err != nil {
+		return err
+	}
+	return verifyBackupReplica(replica, config, ownerID)
+}
+
+// Opening a fresh, empty replica succeeds. A backup must instead recover
+// the operator's network and the signed tips tracked by its config.
+func verifyBackupReplica(replica *sync.MemStore, cfg *Config, ownerID string) error {
+	id, ok := replica.NetworkID()
+	if !ok || !strings.EqualFold(cfg.NetworkID, id.String()) || !strings.EqualFold(ownerID, id.String()) {
+		return errors.New("missing Genesis or inconsistent backup network IDs")
+	}
+	for _, author := range cfg.Authors {
+		if author.Seq == 0 {
+			continue
+		}
+		h, err := hex.DecodeString(author.LastOpHash)
+		if err != nil || len(h) != len(oplog.Hash{}) || !replica.HasOp(oplog.Hash(h)) {
+			return errors.New("backup is missing a recorded author operation")
+		}
+	}
+	return nil
 }
 
 // verifyStateKeys checks that a state directory can be used with passphrase:
 // the workspace opens, owner.key decrypts, and all admin keys decrypt.
 func verifyStateKeys(dir string, passphrase []byte, warn io.Writer) error {
-	if _, err := OpenWorkspace(dir, nil, nil); err != nil {
+	w, err := OpenWorkspace(dir, nil, nil)
+	if err != nil {
 		return fmt.Errorf("backup verification failed: %w", err)
 	}
 	owner, err := LoadOwnerSecrets(dir, passphrase, warn)
@@ -282,6 +312,9 @@ func verifyStateKeys(dir string, passphrase []byte, warn io.Writer) error {
 		return fmt.Errorf("backup verification failed: %w", err)
 	}
 	zeroOwnerSecrets(owner)
+	if err := verifyBackupReplica(w.Store, w.Config, owner.NetworkID); err != nil {
+		return fmt.Errorf("backup verification failed: %w", err)
+	}
 	ids, err := ListAdminKeys(dir)
 	if err != nil {
 		return fmt.Errorf("backup verification failed: %w", err)

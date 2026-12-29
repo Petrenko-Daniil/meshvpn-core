@@ -75,7 +75,7 @@ func (t *tree) computeSubtree(pc *pacer) {
 		n.used, n.demand = 0, 0
 		for _, i := range n.members {
 			n.used = addSat(n.used, pc.cons[i].Used)
-			n.demand = addSat(n.demand, pc.demand[i])
+			n.demand = addSat(n.demand, pc.want(t, i))
 		}
 		for _, c := range n.children {
 			walk(c)

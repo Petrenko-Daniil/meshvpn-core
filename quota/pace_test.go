@@ -394,3 +394,21 @@ func TestReserveBypassesIdleNonLendingPool(t *testing.T) {
 		}
 	}
 }
+
+func TestMemberCapLimitsPoolNeed(t *testing.T) {
+	in := baseInput()
+	in.End = in.Now + 3600
+	in.QuotaBytes, in.ProviderUsed = 10000, 100
+	in.Pools = []Pool{
+		{ID: "a", GuaranteedPPM: 100000, MemberCapBytes: 100},
+		{ID: "b", GuaranteedPPM: 100000},
+	}
+	in.Consumers = []Consumer{
+		{ID: "a1", Pool: "a", Used: 100, History: hourly(100000)},
+		{ID: "b1", Pool: "b", History: hourly(100000)},
+	}
+	d := mustPace(t, in)
+	if d.Pools[0].Need != 0 || d.Consumers[0].Alloc != 0 || d.Pools[1].Entitlement <= d.Pools[0].Entitlement {
+		t.Fatalf("capped pool borrowed slack: %+v", d)
+	}
+}

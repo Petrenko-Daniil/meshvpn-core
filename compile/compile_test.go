@@ -109,7 +109,16 @@ func TestFixtureWindows(t *testing.T) {
 // TestClientCredsAcceptedByNode: every credential issued to a device is in
 // the installed set of its slot on the entry node.
 func TestClientCredsAcceptedByNode(t *testing.T) {
+	testClientCredsAcceptedByNode(t, Plan{})
+}
+
+func TestTimerPlanClientCredsAcceptedByNode(t *testing.T) {
+	testClientCredsAcceptedByNode(t, Plan{Interval: 86400})
+}
+
+func testClientCredsAcceptedByNode(t *testing.T, plan Plan) {
 	f := newFixture(t)
+	f.meta.Plans = map[string]Plan{string(userU1): plan}
 	st := f.state(t, f.ops)
 	for _, now := range []int64{tNow, tLater} {
 		out := compileAll(t, f, st, now)

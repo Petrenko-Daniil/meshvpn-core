@@ -254,7 +254,11 @@ func (bc *BundleCompiler) compileSlot(deviceID []byte, slot slotRec, m *bundle.M
 		if err != nil {
 			return nil, nil, fmt.Errorf("compile: uid: %w", err)
 		}
-		raw, err := creds.Cred(kn, uid, slot.dev.Slot, slot.user.CredGen, slot.dev.SlotGen, s)
+		timerSlot := s
+		if proto == creds.AWG {
+			timerSlot = 0 // AWG peers rotate only on events (ADR-0030).
+		}
+		raw, err := creds.Cred(kn, uid, slot.dev.Slot, slot.user.CredGen, slot.dev.SlotGen, timerSlot)
 		if err != nil {
 			return nil, nil, fmt.Errorf("compile: cred: %w", err)
 		}

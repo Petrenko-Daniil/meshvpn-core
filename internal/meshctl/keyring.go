@@ -4,6 +4,7 @@
 package meshctl
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -254,7 +255,10 @@ func openEnvelope(raw []byte, passphrase []byte) (plaintext []byte, encrypted bo
 	if env.KDF != "argon2id" || env.Cipher != "xchacha20-poly1305" {
 		return nil, true, fmt.Errorf("unsupported key encryption %q/%q", env.KDF, env.Cipher)
 	}
-	if len(env.Salt) < 8 || len(env.Nonce) != chacha20poly1305.NonceSizeX || env.Time == 0 || env.Memory == 0 || env.Threads == 0 {
+	// The header is unauthenticated until Open. Only accept the Argon2id
+	// profile written by this version before allocating memory or CPU time.
+	if len(env.Salt) != argonSaltLen || len(env.Nonce) != chacha20poly1305.NonceSizeX ||
+		env.Time != argonTime || env.Memory != argonMemory || env.Threads != argonThreads {
 		return nil, true, errors.New("malformed encrypted key parameters")
 	}
 	key := argon2.IDKey(passphrase, env.Salt, env.Time, env.Memory, env.Threads, chacha20poly1305.KeySize)
@@ -327,6 +331,11 @@ func LoadOwnerSecrets(dir string, passphrase []byte, warn io.Writer) (*OwnerSecr
 	if err != nil {
 		return nil, fmt.Errorf("read owner key: %w", err)
 	}
+	defer zeroBytes(raw)
+	return decodeOwnerSecrets(path, raw, passphrase, warn)
+}
+
+func decodeOwnerSecrets(path string, raw, passphrase []byte, warn io.Writer) (*OwnerSecrets, error) {
 	pt, encrypted, err := openEnvelope(raw, passphrase)
 	if err != nil {
 		return nil, err
@@ -344,6 +353,13 @@ func LoadOwnerSecrets(dir string, passphrase []byte, warn io.Writer) (*OwnerSecr
 		return nil, errors.New("corrupt owner key file: bad secret length")
 	}
 	return &owner, nil
+}
+
+// warnPlainAdminKey reports an admin or root key just saved without a passphrase.
+func warnPlainAdminKey(warn io.Writer, path string, passphrase []byte) {
+	if len(passphrase) == 0 && warn != nil {
+		_, _ = fmt.Fprintf(warn, "WARNING: admin key stored unencrypted at %s (mode 0600); encrypt with --passphrase-file or MESHCTL_PASSPHRASE in production\n", path)
+	}
 }
 
 // SaveAdminKey writes an admin/service key record to <dir>/keys/<key_id>.key
@@ -403,7 +419,12 @@ func LoadAdminKey(dir, keyIDHex string, passphrase []byte, warn io.Writer) (*Adm
 	if err != nil {
 		return nil, fmt.Errorf("read admin key: %w", err)
 	}
-	pt, _, err := openEnvelope(raw, passphrase)
+	defer zeroBytes(raw)
+	return decodeAdminKey(keyIDHex, raw, passphrase, warn)
+}
+
+func decodeAdminKey(keyIDHex string, raw, passphrase []byte, warn io.Writer) (*AdminKeyRecord, error) {
+	pt, encrypted, err := openEnvelope(raw, passphrase)
 	if err != nil {
 		return nil, err
 	}
@@ -415,6 +436,23 @@ func LoadAdminKey(dir, keyIDHex string, passphrase []byte, warn io.Writer) (*Adm
 	}
 	if len(rec.Seed) != crypto.SeedSize || len(rec.Public) != crypto.PublicKeySize {
 		return nil, errors.New("corrupt admin key file")
+	}
+	// The file name selects the signing key: a file copied over another one
+	// decrypts under the same passphrase and AAD, so bind seed, public key and
+	// both key_ids together.
+	priv, err := crypto.NewKeyFromSeed(rec.Seed)
+	if err != nil {
+		return nil, fmt.Errorf("corrupt admin key file: %w", err)
+	}
+	pub := priv.Public()
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+	id := hex.EncodeToString(kid[:])
+	if !bytes.Equal(pub[:], rec.Public) || !strings.EqualFold(rec.KeyID, id) || !strings.EqualFold(keyIDHex, id) {
+		zeroBytes(rec.Seed)
+		return nil, fmt.Errorf("corrupt admin key file: it does not hold key %s", keyIDHex)
+	}
+	if !encrypted && warn != nil {
+		_, _ = fmt.Fprintf(warn, "WARNING: admin key %s is stored unencrypted\n", id)
 	}
 	return &rec, nil
 }

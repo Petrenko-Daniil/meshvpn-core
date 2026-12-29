@@ -602,3 +602,26 @@ func TestPropAWGResolveDetails(t *testing.T) {
 		}
 	})
 }
+
+func TestZeroGraceWithWriterClockAhead(t *testing.T) {
+	st := WindowState{Now: 100, G: 1, C: 1, CD: 1, GRotatedAt: 160, CChangedAt: 160, CDChangedAt: 160}
+	for prev, reason := range map[Tuple]Reason{
+		{C: 1, CD: 1}: ReasonSecretGen,
+		{G: 1, CD: 1}: ReasonCredGen,
+		{G: 1, C: 1}:  ReasonSlotGen,
+	} {
+		if got := ok(Accept(st, prev)); got != reason {
+			t.Errorf("%+v: %s, want %s", prev, got, reason)
+		}
+	}
+	for _, p := range Protocols {
+		ws := ok(InstalledSet(st, p))
+		if ws.HasNext || !slices.Equal(ws.Tuples, []Tuple{{G: 1, C: 1, CD: 1}}) {
+			t.Errorf("%s window: %+v", p, ws)
+		}
+	}
+	st.CDGrace = 1
+	if got := ok(InstalledSet(st, AWG)); len(got.Tuples) != 2 || got.NextChangeAt != 161 {
+		t.Errorf("positive grace: %+v", got)
+	}
+}

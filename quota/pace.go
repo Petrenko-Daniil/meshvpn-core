@@ -47,15 +47,16 @@ func demand(history []uint64, bucketSec, now int64, pr profile) uint64 {
 
 // pacer carries the per-evaluation state shared by the steps.
 type pacer struct {
-	in     Input
-	p      Params
-	prof   profile
-	now    int64
-	mass   uint64 // profile mass of [now, End)
-	hNow   uint64 // profile weight of the current hour × 3600
-	cons   []Consumer
-	demand []uint64
-	out    []ConsumerBudget
+	in      Input
+	p       Params
+	prof    profile
+	now     int64
+	mass    uint64 // profile mass of [now, End)
+	hNow    uint64 // profile weight of the current hour × 3600
+	cons    []Consumer
+	demand  []uint64
+	reserve bool // only beneficiary demand may consume the emergency reserve
+	out     []ConsumerBudget
 }
 
 // forecast converts a demand rate at the current hour into the bytes it
@@ -178,6 +179,7 @@ func Pace(in Input) (Decision, error) {
 		if d.Mode == ModeReserve {
 			total = q
 			d.NoPathOnly = true
+			pc.reserve = true
 		}
 		unattributed := subSat(d.Used, attributed)
 		d.Remaining = subSat(total, d.Used)
@@ -237,6 +239,12 @@ func (pc *pacer) capRate(t *tree, i int) uint64 {
 	return pc.rate(subSat(c, pc.cons[i].Used))
 }
 
+// want is the demand of consumer i that its member cap still lets it use.
+// Pools must not borrow slack for demand fillMembers would refuse.
+func (pc *pacer) want(t *tree, i int) uint64 {
+	return min(pc.demand[i], pc.capRate(t, i))
+}
+
 // unshaped fills the budget of consumer i in free and share modes: no
 // shaping, only member caps.
 func (pc *pacer) unshaped(t *tree, i int) {
@@ -286,7 +294,7 @@ func (pc *pacer) allocNode(t *tree, n *poolNode, total uint64, acc []PoolBudget)
 			w = 1
 		}
 		slots = append(slots, slot{node: c, g: g, ceil: max(ceil, g), weight: w,
-			lend: !c.pool.NoLendSlack, used: c.used, need: pc.forecast(c.demand)})
+			lend: pc.reserve || !c.pool.NoLendSlack, used: c.used, need: pc.forecast(c.demand)})
 	}
 	if len(n.members) > 0 {
 		var g uint64
@@ -296,7 +304,7 @@ func (pc *pacer) allocNode(t *tree, n *poolNode, total uint64, acc []PoolBudget)
 		var used, dem uint64
 		for _, i := range n.members {
 			used = addSat(used, pc.cons[i].Used)
-			dem = addSat(dem, pc.demand[i])
+			dem = addSat(dem, pc.want(t, i))
 		}
 		slots = append(slots, slot{g: g, ceil: PPMScale, weight: 1, lend: true,
 			used: used, need: pc.forecast(dem)})
@@ -332,6 +340,10 @@ func (pc *pacer) allocNode(t *tree, n *poolNode, total uint64, acc []PoolBudget)
 	// (c) Slack nobody needs returns to all children up to their ceiling, so
 	// lent entitlement is never lost.
 	for k, s := range slots {
+		if pc.reserve && s.need == 0 {
+			borrow[k] = fillItem{weight: s.weight}
+			continue
+		}
 		borrow[k] = fillItem{cap: subSat(s.ceilRem, alloc[k]), weight: s.weight}
 	}
 	for k, a := range waterFill(pool, borrow).alloc {
@@ -362,7 +374,7 @@ func (pc *pacer) fillMembers(t *tree, members []int, remaining uint64) {
 			w = 1
 		}
 		caps[k] = pc.capRate(t, i)
-		items[k] = fillItem{cap: min(pc.demand[i], caps[k]), weight: w}
+		items[k] = fillItem{cap: pc.want(t, i), weight: w}
 	}
 	r := waterFill(budget, items)
 	for k, i := range members {

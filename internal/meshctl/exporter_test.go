@@ -85,6 +85,15 @@ func TestFilterNodeOpsDropsAwgLease(t *testing.T) {
 		}
 	}
 
+	for _, typ := range []uint8{
+		oplog.EntityUser, oplog.EntityDevice, oplog.EntityAuthorityList,
+		oplog.EntitySeatLease, oplog.EntityResource, oplog.EntityResourcePolicy,
+		oplog.EntityQuotaPool, oplog.EntityGroup, 255,
+	} {
+		if _, err := set.Add(raw(typ, uid, map[uint64]any{1: uid})); err != nil {
+			t.Fatalf("add type %d: %v", typ, err)
+		}
+	}
 	got := filterNodeOps(set)
 	if len(got) != 1 {
 		t.Fatalf("expected only the Node op, got %d ops", len(got))

@@ -1957,11 +1957,16 @@ func cloneOplogState(src *oplog.State) *oplog.State {
 		}
 		winners[ek] = wCopy
 	}
+	retired := make(map[string][]oplog.RetiredSlot, len(src.RetiredSlots))
+	for id, slots := range src.RetiredSlots {
+		retired[id] = slices.Clone(slots)
+	}
 	return &oplog.State{
-		Network:  bytes.Clone(src.Network),
-		Entities: entities,
-		Revoked:  revoked,
-		Winners:  winners,
+		RetiredSlots: retired,
+		Network:      bytes.Clone(src.Network),
+		Entities:     entities,
+		Revoked:      revoked,
+		Winners:      winners,
 	}
 }
 

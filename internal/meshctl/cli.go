@@ -454,6 +454,7 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	warnPlainAdminKey(a.Stderr, adminPath, pass)
 	localInitDone = true
 	unlock()
 
@@ -768,6 +769,7 @@ func (a *App) cmdKeyAdd(ctx context.Context, g *globalOpts, args []string) error
 		if err != nil {
 			return err
 		}
+		warnPlainAdminKey(a.Stderr, keyFile, pass)
 	}
 	if _, _, err := w.Store.AddAUM(aumRaw); err != nil {
 		if keyFile != "" {
@@ -1928,7 +1930,7 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	}
 	defer release()
 
-	if *slotFlag == "" {
+	{
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1937,7 +1939,12 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return err
 		}
-		slot = NextUserDeviceSlot(st, userID)
+		if *slotFlag == "" {
+			slot = NextUserDeviceSlot(st, userID)
+		}
+		if err := CheckUserDeviceSlot(st, userID, deviceID, slot, *slotGen, *slotGrace); err != nil {
+			return &exitCodeError{code: 2, msg: "device add: " + err.Error()}
+		}
 	}
 
 	body, err := BuildDevicePutBody(DeviceSpec{

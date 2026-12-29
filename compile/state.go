@@ -27,8 +27,9 @@ const (
 )
 
 // State is the typed view of an oplog State that compile works on. Every
-// list is sorted by ID; revoked and tombstoned entities are absent. Build it
-// with FromOplog, or directly in tests and tools.
+// list is sorted by ID; revoked and tombstoned entities are absent, and so
+// are devices on the slot generation of a revoked or tombstoned device
+// (retireSlots). Build it with FromOplog, or directly in tests and tools.
 type State struct {
 	NetworkID     []byte
 	OverlayPrefix netip.Prefix // Network.overlay_prefix, zero when absent
@@ -98,7 +99,7 @@ type Profile struct {
 // its plan parameters.
 type User struct {
 	ID         []byte
-	Status     uint64 // 0 (absent) counts as active
+	Status     uint64 // credentials require an explicit active status
 	CredGen    uint64
 	CChangedAt uint64 // Unix seconds
 	CGrace     uint64 // seconds
@@ -107,7 +108,7 @@ type User struct {
 }
 
 // Active reports whether u may hold credentials.
-func (u *User) Active() bool { return u.Status != UserSuspended }
+func (u *User) Active() bool { return u.Status == UserActive }
 
 // Device is a decoded Device entity with the metadata of its slot_gen
 // winner.
@@ -329,6 +330,10 @@ func FromOplog(st *oplog.State, meta Meta) (*State, error) {
 			}
 			out.Profiles = append(out.Profiles, p)
 		case oplog.EntityUser:
+			// A partial Put after a tombstone must not reset c to zero.
+			if fs[oplog.UserCredGen] == nil {
+				continue
+			}
 			u := User{ID: []byte(k.ID)}
 			if _, err = fs.get(oplog.UserStatus, &u.Status); err == nil {
 				_, err = fs.get(oplog.UserCredGen, &u.CredGen)
@@ -341,7 +346,10 @@ func FromOplog(st *oplog.State, meta Meta) (*State, error) {
 		case oplog.EntityDevice:
 			var d Device
 			d, err = decodeDevice([]byte(k.ID), fs, meta)
-			out.Devices = append(out.Devices, d)
+			if len(d.User) != 0 && fs[oplog.DeviceSlot] != nil && fs[oplog.DeviceSlotGen] != nil &&
+				(d.Manual || fs[oplog.DeviceBoxKey] != nil) {
+				out.Devices = append(out.Devices, d)
+			}
 		case oplog.EntityAwgLease:
 			var l Lease
 			var ok bool
@@ -355,7 +363,37 @@ func FromOplog(st *oplog.State, meta Meta) (*State, error) {
 		}
 	}
 	markAnchored(out)
+	retireSlots(out, st)
 	return out, nil
+}
+
+// Credentials omit device_id. Refuse generations held by a removed device
+// and close any grace window that would reinstall the last such generation.
+func retireSlots(out *State, st *oplog.State) {
+	type userSlot struct {
+		user string
+		slot uint64
+	}
+	maxGen := map[userSlot]uint64{}
+	for _, slots := range st.RetiredSlots {
+		for _, d := range slots {
+			us := userSlot{d.User, d.Slot}
+			maxGen[us] = max(maxGen[us], d.SlotGen)
+		}
+	}
+	if len(maxGen) == 0 {
+		return
+	}
+	out.Devices = slices.DeleteFunc(out.Devices, func(d Device) bool {
+		g, ok := maxGen[userSlot{string(d.User), d.Slot}]
+		return ok && d.SlotGen <= g
+	})
+	for i := range out.Devices {
+		d := &out.Devices[i]
+		if g, ok := maxGen[userSlot{string(d.User), d.Slot}]; ok && d.SlotGen == g+1 {
+			d.CdGrace = 0
+		}
+	}
 }
 
 // markAnchored sets Lease.Anchored (spec/oplog §5.1): the winning ipv4 op

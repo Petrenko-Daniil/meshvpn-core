@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -147,4 +148,28 @@ func TestBackupEncryptedSuccessRoundTripsThroughRestore(t *testing.T) {
 			t.Fatalf("unexpected leftover %s", e.Name())
 		}
 	}
+}
+
+func TestBackupVerifiesBeforeCreatingDestination(t *testing.T) {
+	source, _ := initKeysTestState(t)
+	dir := filepath.Join(t.TempDir(), "new")
+	out := filepath.Join(dir, "encrypted.bak")
+	backup := func() error {
+		return BackupState(source, out, bytes.NewReader(bytes.Repeat([]byte{7}, 64)), []byte("example"))
+	}
+	bad := filepath.Join(source, "store", "aum", "bad")
+	if err := os.WriteFile(bad, []byte("bad record"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := backup(); err == nil || !strings.Contains(err.Error(), "aum/bad") {
+		t.Fatalf("invalid archived log: %v", err)
+	}
+	assertNoBackupFile(t, dir)
+	if err := os.Remove(bad); err != nil {
+		t.Fatal(err)
+	}
+	if err := backup(); err != nil {
+		t.Fatal(err)
+	}
+	assertMode0600(t, out)
 }

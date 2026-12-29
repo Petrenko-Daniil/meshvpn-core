@@ -864,7 +864,7 @@ func TestResCommandsEndToEnd(t *testing.T) {
 		{
 			name:    "assign beyond fixed capacity rejected",
 			args:    []string{"res", "assign", "--res", gwResID, "--seat", "2", "--user", aliceID},
-			wantErr: "fixed capacity",
+			wantErr: "resource capacity",
 		},
 		{
 			name: "assign gateway seat 0 to alice (pushed to authority)",

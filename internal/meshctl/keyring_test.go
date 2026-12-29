@@ -231,6 +231,11 @@ func TestOpenEnvelopeRejectsMalformedInput(t *testing.T) {
 		{"short salt", mutate(func(e *keyEnvelope) { e.Salt = []byte{1, 2} }), pass, "malformed encrypted key parameters"},
 		{"bad nonce length", mutate(func(e *keyEnvelope) { e.Nonce = []byte{1} }), pass, "malformed encrypted key parameters"},
 		{"zero time cost", mutate(func(e *keyEnvelope) { e.Time = 0 }), pass, "malformed encrypted key parameters"},
+		{"long salt", mutate(func(e *keyEnvelope) { e.Salt = make([]byte, argonSaltLen+1) }), pass, "malformed encrypted key parameters"},
+		{"excess time", mutate(func(e *keyEnvelope) { e.Time++ }), pass, "malformed encrypted key parameters"},
+		{"excess memory", mutate(func(e *keyEnvelope) { e.Memory++ }), pass, "malformed encrypted key parameters"},
+		{"excess threads", mutate(func(e *keyEnvelope) { e.Threads++ }), pass, "malformed encrypted key parameters"},
+		{"low memory", mutate(func(e *keyEnvelope) { e.Memory = 1 }), pass, "malformed encrypted key parameters"},
 		{"tampered ciphertext", mutate(func(e *keyEnvelope) { e.Ciphertext[0] ^= 0xff }), pass, "authentication failed"},
 		{"wrong passphrase", enc, []byte("nope"), "authentication failed"},
 		{"missing passphrase", enc, nil, "passphrase required"},
@@ -536,5 +541,38 @@ func TestEqualBytesAndRedaction(t *testing.T) {
 		if strings.Contains(s, "supersecret") || !strings.Contains(s, "REDACTED") {
 			t.Fatalf("admin key not redacted: %s", s)
 		}
+	}
+}
+
+func TestLoadAdminKeyBindsKeyID(t *testing.T) {
+	dir := t.TempDir()
+	save := func() (string, string) {
+		priv, kid, err := GenerateEd25519Key(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub := priv.Public()
+		rec := &AdminKeyRecord{Version: 1, KeyID: hex.EncodeToString(kid[:]), Role: 1, Public: pub[:], Seed: priv.Seed()}
+		path, err := SaveAdminKey(dir, rand.Reader, rec, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec.KeyID, path
+	}
+	idA, pathA := save()
+	idB, pathB := save()
+	var warn strings.Builder
+	if _, err := LoadAdminKey(dir, idA, nil, &warn); err != nil || !strings.Contains(warn.String(), "unencrypted") {
+		t.Fatalf("own key: err=%v warn=%q", err, warn.String())
+	}
+	raw, err := os.ReadFile(pathA) //nolint:gosec // G304: test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAdminKey(dir, idB, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "does not hold key") {
+		t.Fatalf("copied key file: %v", err)
 	}
 }

@@ -100,7 +100,8 @@ func Verify(raw []byte, r Recipient, local *Local, now uint64) (*Verified, error
 		}
 		kid := chain.KeyID(s.KeyID)
 		kd, ok := state.Key(kid)
-		if !ok || !kd.HasScope(ScopeBundleIssue) {
+		if !ok || !kd.HasScope(ScopeBundleIssue) ||
+			(kd.NotAfter != 0 && (now > kd.NotAfter || b.Created > kd.NotAfter)) {
 			continue
 		}
 		if !verifySig(kd.Public, msg, s.Sig) {

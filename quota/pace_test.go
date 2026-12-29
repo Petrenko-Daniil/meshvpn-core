@@ -373,3 +373,42 @@ func TestNowOutsidePeriod(t *testing.T) {
 		t.Fatalf("before start: %v", d.Mode)
 	}
 }
+
+func TestReserveBypassesIdleNonLendingPool(t *testing.T) {
+	in := baseInput()
+	in.End = in.Now + 3600
+	in.QuotaBytes, in.ProviderUsed = 1000, 950
+	in.Pools = []Pool{
+		{ID: "general", GuaranteedPPM: 800000, NoLendSlack: true},
+		{ID: "vip", GuaranteedPPM: 200000},
+	}
+	for _, demand := range []uint64{100, 10} {
+		in.Consumers = []Consumer{
+			{ID: "a", Pool: "general", Used: 700, History: hourly(1000)},
+			{ID: "b", Pool: "vip", Used: 250, Beneficiary: true, History: hourly(demand)},
+		}
+		d := mustPace(t, in)
+		if d.Mode != ModeReserve || d.Pools[0].Entitlement != 0 || d.Pools[1].Entitlement != 50 ||
+			d.Consumers[0].Limit != 0 || d.Consumers[1].Alloc != min(50, demand) {
+			t.Fatalf("reserve with demand %d: %+v", demand, d)
+		}
+	}
+}
+
+func TestMemberCapLimitsPoolNeed(t *testing.T) {
+	in := baseInput()
+	in.End = in.Now + 3600
+	in.QuotaBytes, in.ProviderUsed = 10000, 100
+	in.Pools = []Pool{
+		{ID: "a", GuaranteedPPM: 100000, MemberCapBytes: 100},
+		{ID: "b", GuaranteedPPM: 100000},
+	}
+	in.Consumers = []Consumer{
+		{ID: "a1", Pool: "a", Used: 100, History: hourly(100000)},
+		{ID: "b1", Pool: "b", History: hourly(100000)},
+	}
+	d := mustPace(t, in)
+	if d.Pools[0].Need != 0 || d.Consumers[0].Alloc != 0 || d.Pools[1].Entitlement <= d.Pools[0].Entitlement {
+		t.Fatalf("capped pool borrowed slack: %+v", d)
+	}
+}

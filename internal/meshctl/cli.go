@@ -1827,6 +1827,26 @@ func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
 	}
 	defer release()
 
+	if *idHex != "" {
+		w, err := OpenWorkspace(dir, a.Now, a.Rand)
+		if err != nil {
+			return err
+		}
+		_, _, st, err := w.EvalState()
+		if err != nil {
+			return err
+		}
+		if current := st.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: string(userID)}]; current != nil {
+			flags := visitedFlags(fs)
+			if !flags["status"] {
+				delete(body.Fields, oplog.UserStatus)
+			}
+			if err := guardGenerationEdit(body, current, oplog.UserCredGen, "cred-gen", flags["cred-gen"], *credGrace); err != nil {
+				return err
+			}
+		}
+	}
+
 	if err := a.signAndSubmit(ctx, g, pass, body, nil, map[string]any{
 		"entity":  "user",
 		"user_id": hex.EncodeToString(userID),
@@ -1933,21 +1953,16 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	}
 	defer release()
 
-	{
-		w, err := OpenWorkspace(dir, a.Now, a.Rand)
-		if err != nil {
-			return err
-		}
-		_, _, st, err := w.EvalState()
-		if err != nil {
-			return err
-		}
-		if *slotFlag == "" {
-			slot = NextUserDeviceSlot(st, userID)
-		}
-		if err := CheckUserDeviceSlot(st, userID, deviceID, slot, *slotGen, *slotGrace); err != nil {
-			return &exitCodeError{code: 2, msg: "device add: " + err.Error()}
-		}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	_, _, st, err := w.EvalState()
+	if err != nil {
+		return err
+	}
+	if *slotFlag == "" {
+		slot = NextUserDeviceSlot(st, userID)
 	}
 
 	body, err := BuildDevicePutBody(DeviceSpec{
@@ -1963,6 +1978,19 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	})
 	if err != nil {
 		return err
+	}
+	current := st.Entities[oplog.EntityKey{Type: oplog.EntityDevice, ID: string(deviceID)}]
+	effectiveGen := *slotGen
+	if bytes.Equal(fieldBytesOr(current, oplog.DeviceUser), userID) && fieldUintOr(current, oplog.DeviceSlot, 0) == slot {
+		if err := guardGenerationEdit(body, current, oplog.DeviceSlotGen, "slot-gen", visitedFlags(fs)["slot-gen"], *slotGrace); err != nil {
+			return err
+		}
+		if body.Fields[oplog.DeviceSlotGen] == nil {
+			effectiveGen = fieldUintOr(current, oplog.DeviceSlotGen, 0)
+		}
+	}
+	if err := CheckUserDeviceSlot(st, userID, deviceID, slot, effectiveGen, *slotGrace); err != nil {
+		return &exitCodeError{code: 2, msg: "device add: " + err.Error()}
 	}
 	if err := a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":    "device",

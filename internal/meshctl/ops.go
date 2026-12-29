@@ -1181,3 +1181,21 @@ func validateScalarMap(m map[string]any) error {
 	}
 	return nil
 }
+
+// On an existing user or slot the initial generation default must not
+// undo a rotation. Even writing the same value again would move the start
+// of its grace window (spec/oplog §5).
+func guardGenerationEdit(body oplog.OpBody, current map[uint64]cbor.RawMessage, field uint64, flag string, explicit bool, grace uint64) error {
+	old := fieldUintOr(current, field, 0)
+	next := fieldUintOr(body.Fields, field, 0)
+	if explicit && next < old {
+		return fmt.Errorf("--%s cannot decrease from %d to %d", flag, old, next)
+	}
+	if !explicit || (current[field] != nil && next == old) {
+		if grace != 0 {
+			return fmt.Errorf("grace requires increasing --%s", flag)
+		}
+		delete(body.Fields, field)
+	}
+	return nil
+}

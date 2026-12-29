@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/oplog"
 )
 
 // TestDeviceAddNeverReusesRetiredSlot: credentials do not depend on
@@ -55,5 +56,56 @@ func TestDeviceAddNeverReusesRetiredSlot(t *testing.T) {
 	}
 	if _, err := add("--slot", "0", "--slot-gen", "2"); err == nil || !strings.Contains(err.Error(), "already used") {
 		t.Fatalf("--slot of a live device: %v", err)
+	}
+}
+
+func TestEditsPreserveSuspensionAndGeneration(t *testing.T) {
+	now := int64(1_700_000_000_000)
+	dir := filepath.Join(t.TempDir(), "state")
+	_, _, user, device, _ := setupExportTestNetwork(t, dir, now)
+	now += 10_000
+	run := func(args ...string) error {
+		now += 1000
+		_, _, err := runCLI(t, now, nil, append([]string{"--state-dir", dir, "--offline"}, args...)...)
+		return err
+	}
+	userArgs := []string{"user", "add", "--id", user, "--name", "edited"}
+	deviceArgs := []string{"device", "add", "--id", device, "--user", user, "--slot", "0", "--manual"}
+	if err := run(append(userArgs, "--status", "suspended", "--cred-gen", "2")...); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(append(deviceArgs, "--slot-gen", "3")...); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(userArgs...); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(deviceArgs...); err != nil {
+		t.Fatal(err)
+	}
+	w, err := OpenWorkspace(dir, func() int64 { return now }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, state, err := w.EvalState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, _ := hex.DecodeString(user)
+	did, _ := hex.DecodeString(device)
+	u := state.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: string(uid)}]
+	d := state.Entities[oplog.EntityKey{Type: oplog.EntityDevice, ID: string(did)}]
+	if fieldUintOr(u, oplog.UserStatus, 0) != UserStatusSuspended || fieldUintOr(u, oplog.UserCredGen, 0) != 2 || fieldUintOr(d, oplog.DeviceSlotGen, 0) != 3 {
+		t.Error("metadata edit rolled back access controls")
+	}
+	for _, args := range [][]string{
+		append(userArgs, "--cred-gen", "1"),
+		append(userArgs, "--cred-gen", "2", "--cred-grace", "600"),
+		append(deviceArgs, "--slot-gen", "0"),
+		append(deviceArgs, "--slot-gen", "3", "--slot-grace", "600"),
+	} {
+		if err := run(args...); err == nil {
+			t.Errorf("allowed credential rollback or grace restart: %v", args)
+		}
 	}
 }

@@ -89,6 +89,15 @@ type Storage interface {
 	Sync() error
 }
 
+// PrefixScanner is an optional interface implemented by Storage backends that
+// iterate all entries matching a key prefix in ascending key order using a
+// single scan (avoiding N+1 Keys + Get calls). Callers must treat val as valid
+// only during fn and copy it if retained. Scanning stops on the first non-nil
+// error returned by fn, which ScanPrefix returns.
+type PrefixScanner interface {
+	ScanPrefix(prefix string, fn func(key string, val []byte) error) error
+}
+
 // Op is one operation of a Batch.
 type Op struct {
 	Key    string

@@ -99,7 +99,7 @@ type Profile struct {
 // its plan parameters.
 type User struct {
 	ID         []byte
-	Status     uint64 // 0 (absent) counts as active
+	Status     uint64 // credentials require an explicit active status
 	CredGen    uint64
 	CChangedAt uint64 // Unix seconds
 	CGrace     uint64 // seconds
@@ -108,7 +108,7 @@ type User struct {
 }
 
 // Active reports whether u may hold credentials.
-func (u *User) Active() bool { return u.Status != UserSuspended }
+func (u *User) Active() bool { return u.Status == UserActive }
 
 // Device is a decoded Device entity with the metadata of its slot_gen
 // winner.
@@ -330,6 +330,10 @@ func FromOplog(st *oplog.State, meta Meta) (*State, error) {
 			}
 			out.Profiles = append(out.Profiles, p)
 		case oplog.EntityUser:
+			// A partial Put after a tombstone must not reset c to zero.
+			if fs[oplog.UserCredGen] == nil {
+				continue
+			}
 			u := User{ID: []byte(k.ID)}
 			if _, err = fs.get(oplog.UserStatus, &u.Status); err == nil {
 				_, err = fs.get(oplog.UserCredGen, &u.CredGen)
@@ -342,7 +346,10 @@ func FromOplog(st *oplog.State, meta Meta) (*State, error) {
 		case oplog.EntityDevice:
 			var d Device
 			d, err = decodeDevice([]byte(k.ID), fs, meta)
-			out.Devices = append(out.Devices, d)
+			if len(d.User) != 0 && fs[oplog.DeviceSlot] != nil && fs[oplog.DeviceSlotGen] != nil &&
+				(d.Manual || fs[oplog.DeviceBoxKey] != nil) {
+				out.Devices = append(out.Devices, d)
+			}
 		case oplog.EntityAwgLease:
 			var l Lease
 			var ok bool

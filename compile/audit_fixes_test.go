@@ -112,3 +112,35 @@ func TestRetiredSlotReplay(t *testing.T) {
 		t.Fatal("replay mutated prior snapshots")
 	}
 }
+
+func TestIncompletePutDoesNotRestoreAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		typ    uint8
+		id     []byte
+		fields map[uint64]any
+	}{
+		{"display name only", oplog.EntityUser, userU1, map[uint64]any{1: "rename"}},
+		{"missing status", oplog.EntityUser, userU1, map[uint64]any{3: uint64(1)}},
+		{"missing cred_gen", oplog.EntityUser, userU1, map[uint64]any{2: uint64(UserActive)}},
+		{"owner only", oplog.EntityDevice, devA, map[uint64]any{1: userU1}},
+		{"missing slot", oplog.EntityDevice, devA, map[uint64]any{1: userU1, 2: rep(0x55), 6: uint64(1)}},
+		{"missing slot_gen", oplog.EntityDevice, devA, map[uint64]any{1: userU1, 2: rep(0x55), 5: uint64(4)}},
+		{"missing box key", oplog.EntityDevice, devA, map[uint64]any{1: userU1, 5: uint64(4), 6: uint64(1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.op(t, tc.typ, tc.id, oplog.ActionTombstone, tChange+1, nil)
+			f.put(t, tc.typ, tc.id, tChange+2, tc.fields)
+			st := f.state(t, f.ops)
+			if _, _, err := DeviceBundle(st, f.sec, devA, fixtureView(), tNow); !errors.Is(err, ErrNoDevice) {
+				t.Fatalf("device received credentials: %v", err)
+			}
+			ns := must(NodeSlots(st, f.sec, nodeE, tNow))
+			uid := f.uid(t, nodeE, userU1)
+			if nodeSlot(ns, uid, 0) != nil || nodeSlot(ns, uid, 4) != nil {
+				t.Fatal("node installed incomplete credentials")
+			}
+		})
+	}
+}

@@ -272,7 +272,7 @@ func TestPlanLeasesTwoAuthoritiesConverge(t *testing.T) {
 	u5 := collidingUser(t, f, nodeE, target)
 	devG := []byte("dev-G")
 	extra := [][]byte{
-		f.op(t, oplog.EntityUser, u5, oplog.ActionPut, tChange, map[uint64]any{1: "u5", 2: uint64(1)}),
+		f.op(t, oplog.EntityUser, u5, oplog.ActionPut, tChange, map[uint64]any{1: "u5", 2: uint64(1), 3: uint64(0)}),
 		f.op(t, oplog.EntityDevice, devG, oplog.ActionPut, tChange, map[uint64]any{1: u5, 2: rep(0x5a), 3: uint64(3), 5: uint64(0), 6: uint64(0)}),
 	}
 	// View A lacks u5; view B lacks dev-A (u1 slot 0).

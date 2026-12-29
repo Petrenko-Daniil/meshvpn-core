@@ -213,6 +213,9 @@ func BuildDeviceInvite(in DeviceInviteInput) (*Invite, []byte, error) {
 	if !ok || in.State.Revoked[uk] {
 		return nil, nil, fmt.Errorf("device %x: user %x not found", in.DeviceID, userID)
 	}
+	if fields[oplog.DeviceSlot] == nil || fields[oplog.DeviceSlotGen] == nil || ufields[oplog.UserCredGen] == nil {
+		return nil, nil, errors.New("incomplete user or device credentials")
+	}
 	if raw, has := ufields[oplog.UserStatus]; has {
 		var status uint64
 		if err := cbor.Unmarshal(raw, &status); err != nil {
@@ -221,6 +224,8 @@ func BuildDeviceInvite(in DeviceInviteInput) (*Invite, []byte, error) {
 		if status != UserStatusActive {
 			return nil, nil, fmt.Errorf("user %x is not active: the authority rejects its bundle_token", userID)
 		}
+	} else {
+		return nil, nil, fmt.Errorf("user %x has no active status", userID)
 	}
 	_, token, err := sync.BundleToken(in.SubSecret, userID, in.DeviceID)
 	if err != nil {

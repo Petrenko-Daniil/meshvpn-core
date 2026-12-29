@@ -205,8 +205,8 @@ func newFixture(t testing.TB) *fixture {
 	f.put(t, oplog.EntityUser, userU2, t0, map[uint64]any{1: "u2", 2: uint64(1)})
 	f.put(t, oplog.EntityUser, userU2, tChange, map[uint64]any{3: uint64(1), 4: uint64(3600)})
 	f.meta.CredGen[string(userU2)] = Change{At: tChange, Grace: 3600}
-	f.put(t, oplog.EntityUser, userU3, t0, map[uint64]any{1: "u3", 2: uint64(2)})
-	f.put(t, oplog.EntityUser, userU4, t0, map[uint64]any{1: "u4"})
+	f.put(t, oplog.EntityUser, userU3, t0, map[uint64]any{1: "u3", 2: uint64(2), 3: uint64(0)})
+	f.put(t, oplog.EntityUser, userU4, t0, map[uint64]any{1: "u4", 2: uint64(1), 3: uint64(0)})
 	// Devices.
 	dev := func(id, user []byte, slot uint64, manual bool) {
 		fl := map[uint64]any{1: user, 3: uint64(3), 5: slot, 6: uint64(0)}

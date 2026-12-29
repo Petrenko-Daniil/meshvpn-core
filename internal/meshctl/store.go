@@ -278,21 +278,11 @@ func (w *Workspace) OpSet() (*oplog.Set, error) {
 	return s, nil
 }
 
-// EvalState evaluates the materialized oplog.State at the current HLC.
+// EvalState evaluates local and replicated operations at the later of
+// the last local HLC and the injected wall clock, without ticking the HLC.
 func (w *Workspace) EvalState() (*chain.Chain, *oplog.Set, *oplog.State, error) {
-	ch, err := w.Chain()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	set, err := w.OpSet()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if _, ok := ch.Head(); !ok {
-		return ch, set, nil, errors.New("local chain has no Genesis")
-	}
-	ev := oplog.NewEvaluator(ch, set, w.HLC.Last())
-	return ch, set, ev.State(), nil
+	ch, set, _, st, err := w.EvalAtNow()
+	return ch, set, st, err
 }
 
 // EvalAtNow evaluates the log at max(HLC.Last(), Now()), returning the

@@ -226,7 +226,8 @@ func NewMemStore() *MemStore {
 }
 
 // OpenStorageStore creates a MemStore backed by s, loading any previously
-// persisted AUMs and ops in deterministic topological/sorted order.
+// persisted AUMs and ops in deterministic topological/sorted order. A local
+// checkpoint, if provisioned, must verify before the store becomes usable.
 func OpenStorageStore(s env.Storage) (*MemStore, error) {
 	ms := NewMemStore()
 	ms.storage = s
@@ -285,6 +286,16 @@ func OpenStorageStore(s env.Storage) (*MemStore, error) {
 		}
 		if !progressed {
 			return nil, fmt.Errorf("sync: unresolvable AUM parent cycle in storage")
+		}
+	}
+
+	if raw, ok := s.Get(localPinKey); ok {
+		p, err := decodeLocalPin(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := ms.chain.Pin(p); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1238,10 +1249,8 @@ func (s *MemStore) stateCacheHitLocked(now hlc.Timestamp) bool {
 // future-op window boundary (op.Time - oplog.MaxFutureMs) or KeyDef.NotAfter
 // boundary.
 //
-// The bounds are conservative over-invalidation: the evaluator compares
-// op.Time and KeyDef.NotAfter with now only through the physical part, so an
-// interval that is narrower than necessary can only cause extra recomputation,
-// never a stale result. Seat expiry is outside this cache: State() does not
+// The future window compares physical time. Pinned key expiry compares the
+// complete HLC. Seat expiry is outside this cache: State() does not
 // call Seats(), so seat expiry never feeds into the cached OplogState.
 func tightenOpTimeBound(opTime uint64, nowPhys int64, minValid, maxValid *hlc.Timestamp) {
 	threshold := hlc.FromUint64(opTime).Physical() - oplog.MaxFutureMs
@@ -1275,9 +1284,8 @@ func (s *MemStore) computeStateValidityBoundsLocked(now hlc.Timestamp) (hlc.Time
 		tightenOpTimeBound(e.time, nowPhys, &minValid, &maxValid)
 	}
 
-	// KeyDef.NotAfter: the evaluator compares op.Time to NotAfter, not now; only
-	// the future-timestamp window above depends on now. The bounds derived here
-	// are therefore conservative over-invalidation, never stale results.
+	// A pinned key expires one logical tick after NotAfter. Including all
+	// keys is conservative for unpinned chains, losing forks and covered ops.
 	for _, h := range s.aumOrder {
 		naRaw := s.aumMeta[h].keyNotAfter
 		if naRaw == 0 {
@@ -1303,7 +1311,7 @@ func (s *MemStore) computeStateValidityBoundsLocked(now hlc.Timestamp) (hlc.Time
 // evaluates only the newly added ops when oplog.Replay can prove that the
 // result equals a full replay, and replays everything otherwise (chain
 // change, new copy of a known op, an added op that an evaluated op refers to,
-// or now leaving the future-op window).
+// or now crossing a future-op or expiry boundary).
 func (s *MemStore) ensureOplogStateLocked(now hlc.Timestamp) error {
 	head, ok := s.chain.Head()
 	if !ok {

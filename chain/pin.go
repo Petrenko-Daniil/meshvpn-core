@@ -11,10 +11,11 @@ import (
 // Head is any validated AUM hash at or after the change to protect. CoveredOps
 // lists exact approved op hashes in strictly increasing byte order. Neither
 // a Checkpoint AUM nor a peer's advertised head establishes this trust.
+// The CBOR tags are for local persistence only.
 type TrustedCheckpoint struct {
-	NetworkID  Hash
-	Head       Hash
-	CoveredOps []Hash
+	NetworkID  Hash   `cbor:"1,keyasint"`
+	Head       Hash   `cbor:"2,keyasint"`
+	CoveredOps []Hash `cbor:"3,keyasint,omitempty"`
 }
 
 // ErrInvalidPin indicates a missing or inconsistent trusted checkpoint.

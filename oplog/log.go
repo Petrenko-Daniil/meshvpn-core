@@ -284,7 +284,13 @@ type register struct {
 	winner FieldWinner
 }
 
+type slotEvent struct {
+	key orderKey
+	op  *Op
+}
+
 type entityAcc struct {
+	slots   []slotEvent
 	revoked bool
 	tomb    *orderKey
 	fields  map[uint64]register
@@ -311,6 +317,58 @@ type State struct {
 	// Winners maps visible fields to the winning Put op's metadata.
 	// Populated by Evaluator.State; ignored by Encode and Digest.
 	Winners map[EntityKey]map[uint64]FieldWinner
+	// RetiredSlots records previous credential coordinates by device ID.
+	// Like Winners this is derived from valid ops, outside Encode and Digest.
+	RetiredSlots map[string][]RetiredSlot
+}
+
+// RetiredSlot identifies a slot and its highest generation before removal.
+type RetiredSlot struct {
+	User          string
+	Slot, SlotGen uint64
+}
+
+// Replay the device's valid changes in register order. Looking only at LWW
+// winners loses the old slot when a later Put overwrites it, including
+// after a tombstone or a permanent revoke.
+func (a *entityAcc) retiredSlots() []RetiredSlot {
+	slices.SortFunc(a.slots, func(x, y slotEvent) int { return x.key.compare(y.key) })
+	var retired []RetiredSlot
+	var cur RetiredSlot
+	var peak uint64
+	retire := func() {
+		if cur.User != "" {
+			retired = append(retired, RetiredSlot{cur.User, cur.Slot, peak})
+		}
+		peak = 0
+	}
+	for _, event := range a.slots {
+		op := event.op
+		if op.Body.Action == ActionTombstone {
+			retire()
+			cur = RetiredSlot{}
+			continue
+		}
+		next := cur
+		if u := fieldBytes(op, DeviceUser); u != nil {
+			next.User = string(u)
+		}
+		if slot, ok := fieldUint(op, DeviceSlot); ok {
+			next.Slot = slot
+		}
+		if g, ok := fieldUint(op, DeviceSlotGen); ok {
+			next.SlotGen = g
+		}
+		if next.User != cur.User || next.Slot != cur.Slot {
+			retire()
+		}
+		cur = next
+		peak = max(peak, cur.SlotGen)
+	}
+	if a.revoked {
+		retire()
+	}
+	return retired
 }
 
 // State computes the state from the valid ops of the set.
@@ -336,6 +394,9 @@ func (e *Evaluator) fold(acc map[EntityKey]*entityAcc, h Hash) EntityKey {
 		acc[k] = a
 	}
 	ok := op.orderKey(h)
+	if k.Type == EntityDevice && op.Body.Action != ActionRevoke {
+		a.slots = append(a.slots, slotEvent{ok, op})
+	}
 	switch op.Body.Action {
 	case ActionRevoke:
 		a.revoked = true
@@ -369,10 +430,11 @@ func (e *Evaluator) fold(acc map[EntityKey]*entityAcc, h Hash) EntityKey {
 func (e *Evaluator) materialize(acc map[EntityKey]*entityAcc) *State {
 	netID, _ := e.chain.NetworkID()
 	st := &State{
-		Network:  netID[:],
-		Entities: map[EntityKey]map[uint64]cbor.RawMessage{},
-		Revoked:  map[EntityKey]bool{},
-		Winners:  map[EntityKey]map[uint64]FieldWinner{},
+		Network:      netID[:],
+		Entities:     map[EntityKey]map[uint64]cbor.RawMessage{},
+		Revoked:      map[EntityKey]bool{},
+		Winners:      map[EntityKey]map[uint64]FieldWinner{},
+		RetiredSlots: map[string][]RetiredSlot{},
 	}
 	for k, a := range acc {
 		a.publish(st, k)
@@ -383,6 +445,11 @@ func (e *Evaluator) materialize(acc map[EntityKey]*entityAcc) *State {
 // publish writes the visible part of entity k into st, which must not hold
 // Entities or Winners entries for k yet.
 func (a *entityAcc) publish(st *State, k EntityKey) {
+	if len(a.slots) > 1 || (a.revoked && len(a.slots) > 0) {
+		if retired := a.retiredSlots(); len(retired) != 0 {
+			st.RetiredSlots[k.ID] = retired
+		}
+	}
 	if a.revoked {
 		st.Revoked[k] = true
 		return

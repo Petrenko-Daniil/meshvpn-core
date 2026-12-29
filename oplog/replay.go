@@ -118,14 +118,18 @@ func (r *Replay) Update(now hlc.Timestamp) (*State, bool) {
 	}
 
 	next := &State{
-		Network:  r.state.Network,
-		Entities: maps.Clone(r.state.Entities),
-		Revoked:  maps.Clone(r.state.Revoked),
-		Winners:  maps.Clone(r.state.Winners),
+		Network:      r.state.Network,
+		Entities:     maps.Clone(r.state.Entities),
+		Revoked:      maps.Clone(r.state.Revoked),
+		Winners:      maps.Clone(r.state.Winners),
+		RetiredSlots: maps.Clone(r.state.RetiredSlots),
 	}
 	for k := range touched {
 		delete(next.Entities, k)
 		delete(next.Winners, k)
+		if k.Type == EntityDevice {
+			delete(next.RetiredSlots, k.ID)
+		}
 		r.acc[k].publish(next, k)
 	}
 	r.state = next

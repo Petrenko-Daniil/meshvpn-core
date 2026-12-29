@@ -1928,7 +1928,7 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	}
 	defer release()
 
-	if *slotFlag == "" {
+	{
 		w, err := OpenWorkspace(dir, a.Now, a.Rand)
 		if err != nil {
 			return err
@@ -1937,7 +1937,12 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 		if err != nil {
 			return err
 		}
-		slot = NextUserDeviceSlot(st, userID)
+		if *slotFlag == "" {
+			slot = NextUserDeviceSlot(st, userID)
+		}
+		if err := CheckUserDeviceSlot(st, userID, deviceID, slot, *slotGen, *slotGrace); err != nil {
+			return &exitCodeError{code: 2, msg: "device add: " + err.Error()}
+		}
 	}
 
 	body, err := BuildDevicePutBody(DeviceSpec{

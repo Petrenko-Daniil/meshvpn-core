@@ -358,14 +358,15 @@ func TestGatewayAllowedUsers(t *testing.T) {
 		t.Fatal("ExtOutbounds with non-16-byte beneficiary succeeded, want error")
 	}
 
-	// Device add (slot 10) and revoke (devA slot 0): bytewise order puts ":1" < ":10" < ":2" if slot 2 existed;
-	// add slot 10 and slot 2 to verify bytewise sorting, and revoke devA (slot 0).
+	// Device add (slot 10) and revoke (devA slot 0): bytewise order puts ":1" < ":10" < ":3";
+	// add slot 10 and slot 3 to verify bytewise sorting, and revoke devA (slot 0). Slot 2 is
+	// retired (dev-C was revoked on it), so a device there would get no slot.
 	_, devNewPK := boxKeys(crypto.GenerateBoxKey(rand.Reader))
 	f.put(t, oplog.EntityDevice, []byte("dev-G"), tNow+1, map[uint64]any{
 		1: userU1, 2: devNewPK[:], 3: uint64(3), 5: uint64(10), 6: uint64(0),
 	})
 	f.put(t, oplog.EntityDevice, []byte("dev-H"), tNow+1, map[uint64]any{
-		1: userU1, 2: devNewPK[:], 3: uint64(3), 5: uint64(2), 6: uint64(0),
+		1: userU1, 2: devNewPK[:], 3: uint64(3), 5: uint64(3), 6: uint64(0),
 	})
 	f.op(t, oplog.EntityDevice, devA, oplog.ActionRevoke, tNow+2, nil)
 	st2 := f.state(t, f.ops)
@@ -373,7 +374,7 @@ func TestGatewayAllowedUsers(t *testing.T) {
 	wantUpdated := []string{
 		node.FormatUserKey(uid1, 1),
 		node.FormatUserKey(uid1, 10),
-		node.FormatUserKey(uid1, 2),
+		node.FormatUserKey(uid1, 3),
 	}
 	if !equalStrings(xs2[0].AllowedUsers, wantUpdated) {
 		t.Fatalf("after add/revoke AllowedUsers = %v, want %v", xs2[0].AllowedUsers, wantUpdated)

@@ -962,38 +962,106 @@ func BuildNodeRevokeBody(nodeID []byte) (oplog.OpBody, error) {
 	}, nil
 }
 
-// NextUserDeviceSlot returns the lowest unused slot index d for userID in st.
+// NextUserDeviceSlot returns the lowest slot index d for userID that no
+// device of the user in st holds or ever held: credentials derive from
+// (user, d, c_d) and not from device_id, so the slot of a revoked or
+// tombstoned device (st.RetiredSlots) is never reused.
 func NextUserDeviceSlot(st *oplog.State, userID []byte) uint64 {
 	if st == nil {
 		return 0
 	}
 	used := map[uint64]bool{}
-	for ek, fields := range st.Entities {
-		if ek.Type != oplog.EntityDevice {
-			continue
-		}
-		uRaw, ok := fields[oplog.DeviceUser]
-		if !ok {
-			continue
-		}
-		var uid []byte
-		if err := unmarshalCBOR(uRaw, &uid); err != nil || !bytes.Equal(uid, userID) {
-			continue
-		}
-		sRaw, ok := fields[oplog.DeviceSlot]
-		if !ok {
-			continue
-		}
-		var slot uint64
-		if err := unmarshalCBOR(sRaw, &slot); err == nil {
-			used[slot] = true
-		}
+	for _, s := range userDeviceSlots(st, userID) {
+		used[s.slot] = true
 	}
 	var d uint64
 	for used[d] {
 		d++
 	}
 	return d
+}
+
+type userDeviceSlot struct {
+	device  string
+	slot    uint64
+	slotGen uint64
+	retired bool
+}
+
+// userDeviceSlots lists the slots of the live and retired devices of
+// userID in st. Reserve slot zero conservatively for incomplete records.
+func userDeviceSlots(st *oplog.State, userID []byte) []userDeviceSlot {
+	var out []userDeviceSlot
+	scan := func(ek oplog.EntityKey, fields map[uint64]cbor.RawMessage) {
+		if ek.Type != oplog.EntityDevice {
+			return
+		}
+		uRaw, ok := fields[oplog.DeviceUser]
+		if !ok {
+			return
+		}
+		var uid []byte
+		if err := unmarshalCBOR(uRaw, &uid); err != nil || !bytes.Equal(uid, userID) {
+			return
+		}
+		s := userDeviceSlot{device: ek.ID}
+		if raw, ok := fields[oplog.DeviceSlot]; ok {
+			if err := unmarshalCBOR(raw, &s.slot); err != nil {
+				return
+			}
+		}
+		if raw, ok := fields[oplog.DeviceSlotGen]; ok {
+			if err := unmarshalCBOR(raw, &s.slotGen); err != nil {
+				return
+			}
+		}
+		out = append(out, s)
+	}
+	for ek, fields := range st.Entities {
+		scan(ek, fields)
+	}
+	for id, slots := range st.RetiredSlots {
+		for _, s := range slots {
+			if s.User == string(userID) {
+				out = append(out, userDeviceSlot{device: id, slot: s.Slot, slotGen: s.SlotGen, retired: true})
+			}
+		}
+	}
+	return out
+}
+
+// CheckUserDeviceSlot checks an explicitly chosen slot d for a new or
+// updated device deviceID of userID: no other live device of the user may
+// hold d, and slotGen must be above every c_d a retired device of the user
+// held on d (above it by two with a slot grace, whose window reopens
+// slotGen - 1).
+func CheckUserDeviceSlot(st *oplog.State, userID, deviceID []byte, slot, slotGen, slotGrace uint64) error {
+	if st == nil {
+		return nil
+	}
+	if st.Revoked[oplog.EntityKey{Type: oplog.EntityDevice, ID: string(deviceID)}] {
+		return fmt.Errorf("device %x is revoked", deviceID)
+	}
+	for _, s := range userDeviceSlots(st, userID) {
+		if s.slot != slot {
+			continue
+		}
+		if !s.retired {
+			if s.device != string(deviceID) {
+				return fmt.Errorf("slot %d is already used by device %x of this user", slot, s.device)
+			}
+			continue
+		}
+		need := s.slotGen + 1 // slot_gen <= 2^63-1 (spec/oplog §5): no overflow
+		if slotGrace > 0 {
+			need++
+		}
+		if slotGen < need {
+			return fmt.Errorf("slot %d held slot_gen %d of retired device %x: its credentials must not return; use --slot-gen %d or more (without --slot-grace: %d)",
+				slot, s.slotGen, s.device, s.slotGen+2, s.slotGen+1)
+		}
+	}
+	return nil
 }
 
 // SignAndValidateOp builds, signs, encodes, decodes, and evaluates an Op against ch and set.

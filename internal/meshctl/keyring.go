@@ -254,7 +254,10 @@ func openEnvelope(raw []byte, passphrase []byte) (plaintext []byte, encrypted bo
 	if env.KDF != "argon2id" || env.Cipher != "xchacha20-poly1305" {
 		return nil, true, fmt.Errorf("unsupported key encryption %q/%q", env.KDF, env.Cipher)
 	}
-	if len(env.Salt) < 8 || len(env.Nonce) != chacha20poly1305.NonceSizeX || env.Time == 0 || env.Memory == 0 || env.Threads == 0 {
+	// The header is unauthenticated until Open. Only accept the Argon2id
+	// profile written by this version before allocating memory or CPU time.
+	if len(env.Salt) != argonSaltLen || len(env.Nonce) != chacha20poly1305.NonceSizeX ||
+		env.Time != argonTime || env.Memory != argonMemory || env.Threads != argonThreads {
 		return nil, true, errors.New("malformed encrypted key parameters")
 	}
 	key := argon2.IDKey(passphrase, env.Salt, env.Time, env.Memory, env.Threads, chacha20poly1305.KeySize)

@@ -258,6 +258,12 @@ func (w *Workspace) Chain() (*chain.Chain, error) {
 			return nil, errors.New("unresolvable AUM parent in local store")
 		}
 	}
+	if head, ok := w.Store.PinnedHead(); ok {
+		netID, _ := w.Store.NetworkID()
+		if err := c.Pin(chain.TrustedCheckpoint{NetworkID: netID, Head: head}); err != nil {
+			return nil, err
+		}
+	}
 	return c, nil
 }
 
@@ -496,6 +502,10 @@ func (s *fileStorage) Get(key string) ([]byte, bool) {
 	}
 	b, err := os.ReadFile(p) //nolint:gosec // G304: path validated inside s.root
 	if err != nil {
+		// Treat unreadable local policy as corrupt, never as absent.
+		if strings.HasPrefix(key, "local/") && !errors.Is(err, os.ErrNotExist) {
+			return nil, true
+		}
 		return nil, false
 	}
 	return b, true

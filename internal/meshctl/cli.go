@@ -224,6 +224,8 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 		return nil
 	case "init":
 		return a.cmdInit(ctx, &g, rest)
+	case "pin":
+		return a.cmdPin(ctx, &g, rest)
 	case "backup":
 		return a.cmdBackup(ctx, &g, rest)
 	case "restore":
@@ -266,6 +268,7 @@ Usage:
 
 Commands:
   init              Initialize a new network root, keys, and chain
+  pin               Pin the current trust chain locally and print the file to deploy to authorities
   backup            Create an encrypted backup of the operator state directory
   restore           Verify and restore an encrypted operator state backup
   key               Manage trust-chain and local signing keys (list, add, revoke, grant-res)

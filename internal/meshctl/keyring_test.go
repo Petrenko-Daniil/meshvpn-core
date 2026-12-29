@@ -543,3 +543,36 @@ func TestEqualBytesAndRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadAdminKeyBindsKeyID(t *testing.T) {
+	dir := t.TempDir()
+	save := func() (string, string) {
+		priv, kid, err := GenerateEd25519Key(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub := priv.Public()
+		rec := &AdminKeyRecord{Version: 1, KeyID: hex.EncodeToString(kid[:]), Role: 1, Public: pub[:], Seed: priv.Seed()}
+		path, err := SaveAdminKey(dir, rand.Reader, rec, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec.KeyID, path
+	}
+	idA, pathA := save()
+	idB, pathB := save()
+	var warn strings.Builder
+	if _, err := LoadAdminKey(dir, idA, nil, &warn); err != nil || !strings.Contains(warn.String(), "unencrypted") {
+		t.Fatalf("own key: err=%v warn=%q", err, warn.String())
+	}
+	raw, err := os.ReadFile(pathA) //nolint:gosec // G304: test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAdminKey(dir, idB, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "does not hold key") {
+		t.Fatalf("copied key file: %v", err)
+	}
+}

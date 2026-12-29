@@ -4,6 +4,7 @@
 package meshctl
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -354,6 +355,13 @@ func decodeOwnerSecrets(path string, raw, passphrase []byte, warn io.Writer) (*O
 	return &owner, nil
 }
 
+// warnPlainAdminKey reports an admin or root key just saved without a passphrase.
+func warnPlainAdminKey(warn io.Writer, path string, passphrase []byte) {
+	if len(passphrase) == 0 && warn != nil {
+		_, _ = fmt.Fprintf(warn, "WARNING: admin key stored unencrypted at %s (mode 0600); encrypt with --passphrase-file or MESHCTL_PASSPHRASE in production\n", path)
+	}
+}
+
 // SaveAdminKey writes an admin/service key record to <dir>/keys/<key_id>.key
 // (mode 0600, lowercase key_id) and refuses to overwrite an existing file.
 func SaveAdminKey(dir string, rnd io.Reader, rec *AdminKeyRecord, passphrase []byte) (string, error) {
@@ -416,7 +424,7 @@ func LoadAdminKey(dir, keyIDHex string, passphrase []byte, warn io.Writer) (*Adm
 }
 
 func decodeAdminKey(keyIDHex string, raw, passphrase []byte, warn io.Writer) (*AdminKeyRecord, error) {
-	pt, _, err := openEnvelope(raw, passphrase)
+	pt, encrypted, err := openEnvelope(raw, passphrase)
 	if err != nil {
 		return nil, err
 	}
@@ -428,6 +436,23 @@ func decodeAdminKey(keyIDHex string, raw, passphrase []byte, warn io.Writer) (*A
 	}
 	if len(rec.Seed) != crypto.SeedSize || len(rec.Public) != crypto.PublicKeySize {
 		return nil, errors.New("corrupt admin key file")
+	}
+	// The file name selects the signing key: a file copied over another one
+	// decrypts under the same passphrase and AAD, so bind seed, public key and
+	// both key_ids together.
+	priv, err := crypto.NewKeyFromSeed(rec.Seed)
+	if err != nil {
+		return nil, fmt.Errorf("corrupt admin key file: %w", err)
+	}
+	pub := priv.Public()
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+	id := hex.EncodeToString(kid[:])
+	if !bytes.Equal(pub[:], rec.Public) || !strings.EqualFold(rec.KeyID, id) || !strings.EqualFold(keyIDHex, id) {
+		zeroBytes(rec.Seed)
+		return nil, fmt.Errorf("corrupt admin key file: it does not hold key %s", keyIDHex)
+	}
+	if !encrypted && warn != nil {
+		_, _ = fmt.Fprintf(warn, "WARNING: admin key %s is stored unencrypted\n", id)
 	}
 	return &rec, nil
 }

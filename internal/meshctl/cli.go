@@ -454,6 +454,7 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	warnPlainAdminKey(a.Stderr, adminPath, pass)
 	localInitDone = true
 	unlock()
 
@@ -768,6 +769,7 @@ func (a *App) cmdKeyAdd(ctx context.Context, g *globalOpts, args []string) error
 		if err != nil {
 			return err
 		}
+		warnPlainAdminKey(a.Stderr, keyFile, pass)
 	}
 	if _, _, err := w.Store.AddAUM(aumRaw); err != nil {
 		if keyFile != "" {

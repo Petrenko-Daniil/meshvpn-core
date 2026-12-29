@@ -104,7 +104,7 @@ type keyEnvelope struct {
 // writeFile0600 atomically writes data to path with mode 0600.
 func writeFile0600(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, dirMode); err != nil {
+	if err := os.MkdirAll(dir, dirMode); err != nil { //nolint:gosec // operator-chosen state directory
 		return fmt.Errorf("create directory %s: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
@@ -115,7 +115,7 @@ func writeFile0600(path string, data []byte) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpName)
+			_ = os.Remove(tmpName) //nolint:gosec // operator-chosen state directory
 		}
 	}()
 	if err := tmp.Chmod(keyFileMode); err != nil {
@@ -133,7 +133,7 @@ func writeFile0600(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := os.Rename(tmpName, path); err != nil { //nolint:gosec // operator-chosen state directory
 		return fmt.Errorf("rename %s: %w", path, err)
 	}
 	cleanup = false
@@ -145,7 +145,7 @@ func writeFile0600(path string, data []byte) error {
 // overwrite any existing entry (regular file, symlink, or directory).
 func writeFile0600Exclusive(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, dirMode); err != nil {
+	if err := os.MkdirAll(dir, dirMode); err != nil { //nolint:gosec // operator-chosen state directory
 		return fmt.Errorf("create directory %s: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
@@ -154,7 +154,7 @@ func writeFile0600Exclusive(path string, data []byte) error {
 	}
 	tmpName := tmp.Name()
 	defer func() {
-		_ = os.Remove(tmpName)
+		_ = os.Remove(tmpName) //nolint:gosec // operator-chosen state directory
 	}()
 	if err := tmp.Chmod(keyFileMode); err != nil {
 		_ = tmp.Close()
@@ -182,7 +182,7 @@ func writeFile0600Exclusive(path string, data []byte) error {
 }
 
 func checkKeyFilePerms(path string, warn io.Writer) error {
-	info, err := os.Stat(path)
+	info, err := os.Stat(path) //nolint:gosec // operator-chosen state directory
 	if err != nil {
 		return err
 	}

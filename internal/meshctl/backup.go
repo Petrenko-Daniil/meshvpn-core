@@ -231,7 +231,7 @@ func verifyBackupPayload(plain, passphrase []byte) error {
 			store[strings.TrimPrefix(name, "store/")] = data
 			return nil
 		}
-		if name != "config.json" && name != "owner.key" && !(strings.HasPrefix(name, "keys/") && strings.HasSuffix(name, ".key")) {
+		if name != "config.json" && name != "owner.key" && !(strings.HasPrefix(name, "keys/") && strings.HasSuffix(name, ".key")) { //nolint:staticcheck // reads better as a validity condition
 			return nil
 		}
 		raw, err := io.ReadAll(r)

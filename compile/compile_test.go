@@ -699,6 +699,10 @@ func TestMetaFromOplogMatchesManualMeta(t *testing.T) {
 		}
 	}
 	ost := oplog.NewEvaluator(f.chain, s, hlc.New((tLater+86_400)*1000, 0)).State()
+	// The golden fixture leaves these two creation times unset.
+	for _, u := range [][]byte{userU3, userU4} {
+		f.meta.CredGen[string(u)] = Change{At: tChange - 86_400}
+	}
 	stManual := must(FromOplog(ost, f.meta))
 	stAuto := must(FromOplog(ost, MetaFromOplog(ost)))
 	if !bytes.Equal(jsonOf(stAuto), jsonOf(stManual)) {

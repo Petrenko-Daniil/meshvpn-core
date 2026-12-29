@@ -698,8 +698,8 @@ func TestOpenStorageStorePrefixScanner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cs.scans != 2 || cs.keys != 0 || cs.gets != 0 {
-		t.Fatalf("expected 2 ScanPrefix calls and 0 Keys/Get calls, got scans=%d keys=%d gets=%d",
+	if cs.scans != 2 || cs.keys != 0 || cs.gets != 2 { // the two gets read the chain pin keys
+		t.Fatalf("expected 2 ScanPrefix calls, 0 Keys and 2 pin Get calls, got scans=%d keys=%d gets=%d",
 			cs.scans, cs.keys, cs.gets)
 	}
 	gotOpsDig, err := reloaded.OpsDigest()

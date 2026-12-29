@@ -569,7 +569,7 @@ func TestLoadAdminKeyBindsKeyID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(pathB, raw, 0o600); err != nil {
+	if err := os.WriteFile(pathB, raw, 0o600); err != nil { //nolint:gosec // test temp dir
 		t.Fatal(err)
 	}
 	if _, err := LoadAdminKey(dir, idB, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "does not hold key") {

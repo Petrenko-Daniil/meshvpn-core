@@ -11,6 +11,7 @@ import (
 
 	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/compile"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/oplog"
@@ -209,23 +210,15 @@ func BuildDeviceInvite(in DeviceInviteInput) (*Invite, []byte, error) {
 		return nil, nil, fmt.Errorf("device %x: user_id must be %d bytes for a bundle_token, got %d", in.DeviceID, creds.UserIDSize, len(userID))
 	}
 	uk := oplog.EntityKey{Type: oplog.EntityUser, ID: string(userID)}
-	ufields, ok := in.State.Entities[uk]
-	if !ok || in.State.Revoked[uk] {
+	if _, ok := in.State.Entities[uk]; !ok || in.State.Revoked[uk] {
 		return nil, nil, fmt.Errorf("device %x: user %x not found", in.DeviceID, userID)
 	}
-	if fields[oplog.DeviceSlot] == nil || fields[oplog.DeviceSlotGen] == nil || ufields[oplog.UserCredGen] == nil {
-		return nil, nil, errors.New("incomplete user or device credentials")
+	st, err := compile.FromOplog(in.State, compile.Meta{})
+	if err != nil {
+		return nil, nil, err
 	}
-	if raw, has := ufields[oplog.UserStatus]; has {
-		var status uint64
-		if err := cbor.Unmarshal(raw, &status); err != nil {
-			return nil, nil, fmt.Errorf("decode user status: %w", err)
-		}
-		if status != UserStatusActive {
-			return nil, nil, fmt.Errorf("user %x is not active: the authority rejects its bundle_token", userID)
-		}
-	} else {
-		return nil, nil, fmt.Errorf("user %x has no active status", userID)
+	if !st.HasNativeSlot(in.DeviceID) {
+		return nil, nil, fmt.Errorf("device %x has no active native slot: check user status, manual mode and slot generation", in.DeviceID)
 	}
 	_, token, err := sync.BundleToken(in.SubSecret, userID, in.DeviceID)
 	if err != nil {

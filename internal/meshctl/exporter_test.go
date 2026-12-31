@@ -420,3 +420,39 @@ func TestBundleExportHelpMentionsAwgLease(t *testing.T) {
 		t.Fatalf("bundle export --help does not explain AwgLease limitation:\n%s", errOut)
 	}
 }
+
+func TestBundleExportRequiresCurrentIssuerGrant(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	now := int64(1_700_000_000_000)
+	node, _, _, device, _ := setupExportTestNetwork(t, dir, now)
+	now += 10_000
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		now += 1000
+		out, _, err := runCLI(t, now, nil, append([]string{"--state-dir", dir, "--offline", "--json"}, args...)...)
+		return out, err
+	}
+	for _, scopes := range []string{"users:write", "bundle:issue"} {
+		out, err := run("key", "add", "--role", "service", "--scopes", scopes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var key struct {
+			ID string `json:"key_id"`
+		}
+		if err := json.Unmarshal([]byte(out), &key); err != nil {
+			t.Fatal(err)
+		}
+		if scopes == "bundle:issue" {
+			if _, err := run("key", "revoke", "--id", key.ID, "--mode", "forward"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, aud := range []struct{ kind, id string }{{"node", node}, {"device", device}} {
+			_, err := run("--admin-key", key.ID, "bundle", "export", "--audience", aud.kind, "--id", aud.id)
+			if err == nil || !strings.Contains(err.Error(), "bundle:issue") {
+				t.Fatalf("export %s with %s: %v", aud.kind, scopes, err)
+			}
+		}
+	}
+}

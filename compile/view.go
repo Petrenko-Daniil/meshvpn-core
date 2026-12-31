@@ -146,6 +146,13 @@ func deviceSlot(st *State, x *index, deviceID []byte) (slotRec, bool) {
 	return slotRec{user: u, dev: dev}, true
 }
 
+// HasNativeSlot reports whether deviceID owns an active, non-manual
+// slot eligible for a sealed bundle (authority §4.4).
+func (st *State) HasNativeSlot(deviceID []byte) bool {
+	slot, ok := deviceSlot(st, newIndex(st), deviceID)
+	return ok && !slot.dev.Manual
+}
+
 // BundleCompiler precomputes state shared across DeviceBundle calls for a
 // fixed (State, IssuerSecrets, ViewInput, now). Calling Compile for each
 // device produces output byte-identical to DeviceBundle without rebuilding

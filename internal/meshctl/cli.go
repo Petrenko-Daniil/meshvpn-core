@@ -1827,6 +1827,26 @@ func (a *App) cmdUser(ctx context.Context, g *globalOpts, args []string) error {
 	}
 	defer release()
 
+	if *idHex != "" {
+		w, err := OpenWorkspace(dir, a.Now, a.Rand)
+		if err != nil {
+			return err
+		}
+		_, _, st, err := w.EvalState()
+		if err != nil {
+			return err
+		}
+		if current := st.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: string(userID)}]; current != nil {
+			flags := visitedFlags(fs)
+			if !flags["status"] {
+				delete(body.Fields, oplog.UserStatus)
+			}
+			if err := guardGenerationEdit(body, current, oplog.UserCredGen, "cred-gen", flags["cred-gen"], *credGrace); err != nil {
+				return err
+			}
+		}
+	}
+
 	if err := a.signAndSubmit(ctx, g, pass, body, nil, map[string]any{
 		"entity":  "user",
 		"user_id": hex.EncodeToString(userID),
@@ -1868,7 +1888,7 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	boxKeyHex := fs.String("box-key", "", "device X25519 box_key (64 hex chars from 'meshvpn keygen'; omitted with --manual)")
 	kindStr := fs.String("kind", "linux", "device kind: android, windows, linux, openwrt")
 	label := fs.String("label", "", "device label")
-	slotFlag := fs.String("slot", "", "explicit device slot index d (auto-allocated if omitted)")
+	slotFlag := fs.String("slot", "", "device slot index d (kept for the same recipient, otherwise auto-allocated)")
 	slotGen := fs.Uint64("slot-gen", 0, "per-slot generation c_d")
 	slotGrace := fs.Uint64("slot-grace", 0, "per-slot grace window in seconds")
 	manual := fs.Bool("manual", false, "manual third-party/router slot without box_key")
@@ -1933,20 +1953,28 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	}
 	defer release()
 
-	{
-		w, err := OpenWorkspace(dir, a.Now, a.Rand)
-		if err != nil {
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	_, _, st, err := w.EvalState()
+	if err != nil {
+		return err
+	}
+	current := st.Entities[oplog.EntityKey{Type: oplog.EntityDevice, ID: string(deviceID)}]
+	sameUser := bytes.Equal(fieldBytesOr(current, oplog.DeviceUser), userID)
+	var wasManual bool
+	if raw := current[oplog.DeviceManual]; raw != nil {
+		if err := unmarshalCBOR(raw, &wasManual); err != nil {
 			return err
 		}
-		_, _, st, err := w.EvalState()
-		if err != nil {
-			return err
-		}
-		if *slotFlag == "" {
+	}
+	sameRecipient := wasManual == *manual && (*manual || bytes.Equal(fieldBytesOr(current, oplog.DeviceBoxKey), boxKey))
+	if *slotFlag == "" {
+		if sameUser && sameRecipient && current[oplog.DeviceSlot] != nil {
+			slot = fieldUintOr(current, oplog.DeviceSlot, 0)
+		} else {
 			slot = NextUserDeviceSlot(st, userID)
-		}
-		if err := CheckUserDeviceSlot(st, userID, deviceID, slot, *slotGen, *slotGrace); err != nil {
-			return &exitCodeError{code: 2, msg: "device add: " + err.Error()}
 		}
 	}
 
@@ -1963,6 +1991,24 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	})
 	if err != nil {
 		return err
+	}
+	effectiveGen := *slotGen
+	if sameUser && fieldUintOr(current, oplog.DeviceSlot, 0) == slot {
+		if err := guardGenerationEdit(body, current, oplog.DeviceSlotGen, "slot-gen", visitedFlags(fs)["slot-gen"], *slotGrace); err != nil {
+			return err
+		}
+		oldGen := fieldUintOr(current, oplog.DeviceSlotGen, 0)
+		if body.Fields[oplog.DeviceSlotGen] == nil {
+			effectiveGen = oldGen
+		}
+		// The recipient key and manual flag are absent from credential
+		// derivation. A replacement must not keep the previous window.
+		if !sameRecipient && (effectiveGen <= oldGen || (effectiveGen == oldGen+1 && *slotGrace != 0)) {
+			return errors.New("device add: changing the slot recipient requires a higher --slot-gen without grace for the previous generation")
+		}
+	}
+	if err := CheckUserDeviceSlot(st, userID, deviceID, slot, effectiveGen, *slotGrace); err != nil {
+		return &exitCodeError{code: 2, msg: "device add: " + err.Error()}
 	}
 	if err := a.signAndSubmit(ctx, g, pass, body, deps, map[string]any{
 		"entity":    "device",

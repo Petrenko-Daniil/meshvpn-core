@@ -63,8 +63,16 @@ func TestAuthorityPinConflictAndRestart(t *testing.T) {
 	if got, _ := st.ChainHead(); got != forkHead {
 		t.Fatal("fork must win without a pin")
 	}
+	unpinned := st
 	db.Put(ChainPinKey, pin)
 	st = openReplica(t, db)
+	// Identical replicated records can now yield different authorizations.
+	tr := &directTransport{peers: map[env.NodeID]*Authority{
+		"old": NewAuthority(AuthorityConfig{NetworkID: f.netID, Store: unpinned}),
+	}}
+	if r := syncRound(f, st, nil, tr, "old"); r.Err != nil || r.Converged || r.PeerHead != forkHead {
+		t.Fatalf("sync against unpinned fork = %+v", r)
+	}
 	if _, err := st.AddAUMsAtomic([][]byte{raw}); err != nil {
 		t.Fatal(err)
 	}
@@ -132,4 +140,19 @@ func TestPinRestoreAndAdvance(t *testing.T) {
 	empty := newTestMemStorage()
 	empty.Put(ChainPinKey, pin)
 	refuseReplica(t, empty)
+}
+
+func TestReloadCannotSkipUnreadableRecord(t *testing.T) {
+	db := newTestMemStorage()
+	db.Put("op/unreadable", nil)
+	refuseReplica(t, unreadableOp{db})
+}
+
+type unreadableOp struct{ env.Storage }
+
+func (s unreadableOp) Get(key string) ([]byte, bool) {
+	if key == "op/unreadable" {
+		return nil, false
+	}
+	return s.Storage.Get(key)
 }

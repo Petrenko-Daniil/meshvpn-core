@@ -517,3 +517,91 @@ func TestAuthoritySyncOpsEnforcesLimitsOnCursor(t *testing.T) {
 		t.Fatalf("expected payload_too_large for oversized cursor, got %v", err)
 	}
 }
+
+func TestNodeRefusesToRestartWithoutInstalledPin(t *testing.T) {
+	f := newTestFixture(t)
+	s := sim.New(42)
+	node := NewNode(NodeConfig{NetworkID: f.netID, InitialAUMs: f.aumRaw})
+	s.AddNode("A", func(env.NodeID) sim.Node { return node })
+	s.Schedule(sim.Epoch+1, func() {
+		e := node.env
+		pin := pinBytes(t, f.netID, f.head)
+		e.Storage.Put(ChainPinKey, pin)
+		node.Start(e)
+		if got, ok := node.Store().PinnedHead(); !ok || got != f.head {
+			t.Fatal("pin not installed")
+		}
+		e.Storage.Delete(ChainPinKey)
+		node.Start(e)
+		if node.StartError() == nil || node.Authority() != nil || node.Store() != nil || node.Endpoint() != nil || node.syncTimer != nil {
+			t.Fatal("started an unpinned authority after losing the pin")
+		}
+		node.TriggerSync()
+		if _, err := node.SubmitLocal(nil, nil); err == nil {
+			t.Fatal("accepted a submission after startup failure")
+		}
+		e.Storage.Put(ChainPinKey, pin)
+		node.Start(e)
+		if got, ok := node.Store().PinnedHead(); !ok || got != f.head {
+			t.Fatal("could not restart with restored pin")
+		}
+	})
+	s.RunFor(100)
+}
+
+func TestNodeRejectsWrongBootstrapNetwork(t *testing.T) {
+	f := newTestFixture(t)
+	node := NewNode(NodeConfig{NetworkID: chain.Hash{1}, InitialAUMs: f.aumRaw})
+	s := sim.New(42)
+	s.AddNode("A", func(env.NodeID) sim.Node { return node })
+	s.RunFor(1)
+	if node.StartError() != ErrWrongNetwork || node.Store() != nil || len(node.env.Storage.Keys("aum/")) != 0 {
+		t.Fatal("installed bootstrap for another network")
+	}
+}
+
+func TestNodeRestrictsPeerRPCAndDiscardsOldRetries(t *testing.T) {
+	f := newTestFixture(t)
+	s := sim.New(42)
+	node := NewNode(NodeConfig{
+		NetworkID: f.netID, InitialAUMs: f.aumRaw, Peers: []env.NodeID{"B"},
+		SyncIntervalMs: 60_000, RequestTimeoutMs: 100,
+	})
+	s.AddNode("A", func(env.NodeID) sim.Node { return node })
+	s.Schedule(sim.Epoch+1, func() {
+		call := func(from env.NodeID, method byte) (int, []byte) {
+			var frame []byte
+			node.handleRPC(from, []byte{method}, func(b []byte) { frame = b })
+			status, body, err := unframeRPCResponse(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return status, body
+		}
+		for _, method := range []byte{rpcMsgSubmitOp, rpcMsgSyncDigest, rpcMsgSyncOps} {
+			if status, _ := call("stranger", method); status != HTTPStatusUnauthorized {
+				t.Fatalf("unexpected status for method %d: %d", method, status)
+			}
+		}
+		for _, from := range []env.NodeID{"stranger", "B"} {
+			status, raw := call(from, rpcMsgHealth)
+			h, err := DecodeHealthResponse(raw)
+			if err != nil || status != HTTPStatusOK || (len(h.NetworkID) != 0) != (from == "B") {
+				t.Fatalf("health for %s: %v, %v", from, h, err)
+			}
+		}
+		node.handleOneway("stranger", []byte{rpcOnewayNotify})
+		if node.Endpoint().Pending() != 0 {
+			t.Fatal("started a session with an unknown peer")
+		}
+		node.handleOneway("B", []byte{rpcOnewayNotify})
+		if node.Endpoint().Pending() != 1 {
+			t.Fatal("expected a pending call to B")
+		}
+		node.Start(node.env)
+	})
+	s.RunFor(500)
+	if node.Endpoint().Stats().Calls != 0 {
+		t.Fatal("old session retried after restart")
+	}
+}

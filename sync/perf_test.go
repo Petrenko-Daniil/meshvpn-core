@@ -1442,3 +1442,92 @@ func BenchmarkOpenStorageStore10kScanner(b *testing.B) {
 		}
 	}
 }
+
+func TestSessionReportsLocalWriteFailure(t *testing.T) {
+	f := newTestFixture(t)
+	ops, _ := makeChainOps(t, f, f.admin, 1, 1, nil, 3, "write")
+	peer := f.loadStore(t)
+	if _, err := peer.IngestOps(f.netID, ops); err != nil {
+		t.Fatal(err)
+	}
+	tr := &directTransport{peers: map[env.NodeID]*Authority{
+		"B": NewAuthority(AuthorityConfig{NetworkID: f.netID, Store: peer}),
+	}}
+	for _, mode := range []string{"range", "hashes", "single"} {
+		t.Run(mode, func(t *testing.T) {
+			db := &failingStorage{countingStorage: newCountingStorage()}
+			local := openReplica(t, db)
+			if _, err := local.AddAUMsAtomic(f.aumRaw); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "hashes" {
+				// A gap forces exact hash reconciliation.
+				if _, _, err := local.PutOp(ops[2]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db.failApply = true
+			var store Store = local
+			if mode == "single" {
+				store = struct{ Store }{local}
+			}
+			r := syncRound(f, store, nil, tr, "B")
+			if r.Err == nil || r.Converged || len(r.WithheldIDs) != 0 {
+				t.Fatalf("failed local write reported as %+v", r)
+			}
+			db.failApply = false
+			if r := syncRound(f, store, nil, tr, "B"); r.Err != nil || !r.Converged {
+				t.Fatalf("retry failed: %+v", r)
+			}
+		})
+	}
+}
+
+func TestChainWriteFailureDoesNotPublishGrant(t *testing.T) {
+	f := newTestFixture(t)
+	tr := &directTransport{peers: map[env.NodeID]*Authority{
+		"B": NewAuthority(AuthorityConfig{NetworkID: f.netID, Store: f.loadStore(t)}),
+	}}
+	for _, mode := range []string{"apply", "sync", "atomic"} {
+		t.Run(mode, func(t *testing.T) {
+			db := &failingStorage{countingStorage: newCountingStorage()}
+			local := openReplica(t, db)
+			if _, _, err := local.AddAUM(f.aumRaw[0]); err != nil {
+				t.Fatal(err)
+			}
+			db.failApply = mode == "apply"
+			db.failSync = !db.failApply
+			if mode == "atomic" {
+				if _, err := local.AddAUMsAtomic(f.aumRaw[1:]); err == nil {
+					t.Fatal("expected write failure")
+				}
+			} else if r := syncRound(f, local, nil, tr, "B"); r.Err == nil || r.Converged {
+				t.Fatalf("chain write failure reported as %+v", r)
+			}
+			if head, _ := local.ChainHead(); head != f.netID {
+				t.Fatal("failed write changed the live chain")
+			}
+			db.failApply, db.failSync = false, false
+			if r := syncRound(f, local, nil, tr, "B"); r.Err != nil || !r.Converged {
+				t.Fatalf("retry failed: %+v", r)
+			}
+			if head, _ := openReplica(t, db).ChainHead(); head != f.head {
+				t.Fatal("restart lost the chain")
+			}
+		})
+	}
+}
+
+func TestSessionChecksBootstrapGenesis(t *testing.T) {
+	f := newTestFixture(t)
+	local := NewMemStore()
+	other := chain.Hash{1}
+	tr := &directTransport{peers: map[env.NodeID]*Authority{
+		"B": NewAuthority(AuthorityConfig{NetworkID: other, Store: f.loadStore(t)}),
+	}}
+	var r Result
+	NewPeerSession(other, "B", local, tr).Start(func(result Result) { r = result })
+	if _, ok := local.NetworkID(); ok || r.Err != ErrWrongNetwork || r.Converged {
+		t.Fatalf("wrong bootstrap network: %+v", r)
+	}
+}

@@ -110,6 +110,9 @@ func OpenWorkspace(dir string, nowFn func() int64, rnd io.Reader) (*Workspace, e
 	if err != nil {
 		return nil, fmt.Errorf("open replica store: %w", err)
 	}
+	if err := verifyReplica(st, cfg); err != nil {
+		return nil, fmt.Errorf("open replica store: %w", err)
+	}
 	var clockOpts []hlc.Option
 	if cfg.LastHLC != 0 {
 		clockOpts = append(clockOpts, hlc.WithStart(hlc.FromUint64(cfg.LastHLC)))
@@ -123,6 +126,34 @@ func OpenWorkspace(dir string, nowFn func() int64, rnd io.Reader) (*Workspace, e
 		Now:    nowFn,
 		Rand:   rnd,
 	}, nil
+}
+
+// A lost author tip can be a revocation. Check the same local evidence
+// on normal startup and when validating an archived replica.
+func verifyReplica(replica *sync.MemStore, cfg *Config) error {
+	id, ok := replica.NetworkID()
+	if !ok || !strings.EqualFold(cfg.NetworkID, id.String()) {
+		return errors.New("missing Genesis or inconsistent network ID")
+	}
+	for key, author := range cfg.Authors {
+		if author.Seq == 0 {
+			continue
+		}
+		h, err := hex.DecodeString(author.LastOpHash)
+		if err != nil || len(h) != len(oplog.Hash{}) {
+			return errors.New("invalid recorded author operation hash")
+		}
+		copies, ok := replica.GetOps(oplog.Hash(h))
+		if !ok {
+			return errors.New("replica is missing a recorded author operation")
+		}
+		op, err := oplog.Decode(copies[0])
+		if err != nil || !bytes.Equal(op.Network, id[:]) || !strings.EqualFold(hex.EncodeToString(op.Author.Key), key) ||
+			op.Author.Incarnation != author.Incarnation || op.Seq != author.Seq {
+			return errors.New("inconsistent recorded author operation")
+		}
+	}
+	return nil
 }
 
 func decodeConfig(raw []byte) (*Config, error) {
@@ -518,18 +549,48 @@ func (s *fileStorage) Delete(key string) {
 }
 
 func (s *fileStorage) Keys(prefix string) []string {
+	keys, _ := s.listKeys(prefix)
+	return keys
+}
+
+// ScanPrefix lets the replica loader distinguish an incomplete directory
+// walk from a complete log with no matching operations.
+func (s *fileStorage) ScanPrefix(prefix string, fn func(string, []byte) error) error {
+	keys, err := s.listKeys(prefix)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		raw, ok := s.Get(k)
+		if !ok {
+			return fmt.Errorf("cannot load listed record %s", k)
+		}
+		if err := fn(k, raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *fileStorage) listKeys(prefix string) ([]string, error) {
 	set := map[string]struct{}{}
-	if _, err := os.Stat(s.root); err == nil {
-		_ = filepath.WalkDir(s.root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+	if _, err := os.Lstat(s.root); err == nil {
+		err = filepath.WalkDir(s.root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
 				return nil
 			}
 			if strings.HasPrefix(d.Name(), ".tmp-") {
 				return nil
 			}
+			if !d.Type().IsRegular() || p == s.root {
+				return fmt.Errorf("unexpected replica entry %s", p)
+			}
 			rel, relErr := filepath.Rel(s.root, p)
 			if relErr != nil {
-				return nil
+				return relErr
 			}
 			k := filepath.ToSlash(rel)
 			if strings.HasPrefix(k, prefix) {
@@ -537,6 +598,11 @@ func (s *fileStorage) Keys(prefix string) []string {
 			}
 			return nil
 		})
+		if err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	for _, op := range s.pending {
 		if !strings.HasPrefix(op.Key, prefix) {
@@ -553,7 +619,7 @@ func (s *fileStorage) Keys(prefix string) []string {
 		out = append(out, k)
 	}
 	slices.Sort(out)
-	return out
+	return out, nil
 }
 
 func (s *fileStorage) Apply(b *env.Batch) error {

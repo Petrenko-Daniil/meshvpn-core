@@ -391,10 +391,9 @@ func (ps *PeerSession) pullNextAUMBatch(cursor []byte) {
 			ps.finish(ErrWrongNetwork)
 			return
 		}
-		for _, raw := range resp.AUMs {
-			if _, _, err := ps.store.AddAUM(raw); err == nil {
-				ps.result.AUMsAdded++
-			}
+		if err := ps.ingestAUMs(resp.AUMs); err != nil {
+			ps.finish(err)
+			return
 		}
 		for _, mid := range resp.MissingIDs {
 			ps.result.WithheldIDs = append(ps.result.WithheldIDs, bytes.Clone(mid))
@@ -412,6 +411,38 @@ func (ps *PeerSession) pullNextAUMBatch(cursor []byte) {
 		}
 		ps.pullNextAUMBatch(nil)
 	})
+}
+
+func (ps *PeerSession) ingestAUMs(raws [][]byte) error {
+	// An empty replica must bootstrap from the configured Genesis. The
+	// response envelope alone does not bind the records to this network.
+	if _, ok := ps.store.NetworkID(); !ok {
+		for _, raw := range raws {
+			a, err := chain.Decode(raw)
+			if err == nil && a.Kind == chain.KindGenesis {
+				h, err := a.Hash()
+				if err != nil || h != ps.netID {
+					return ErrWrongNetwork
+				}
+			}
+		}
+	}
+	if _, err := ps.store.AddAUMsAtomic(raws); err == nil {
+		ps.result.AUMsAdded += len(raws)
+		return nil
+	} else if chain.Code(err) == "" {
+		return err
+	}
+	// IDs are batched by hash. A parent can arrive in a later batch.
+	// Keep valid records on this page and retry missing parents next round.
+	for _, raw := range raws {
+		if _, _, err := ps.store.AddAUM(raw); err == nil {
+			ps.result.AUMsAdded++
+		} else if chain.Code(err) == "" {
+			return err
+		}
+	}
+	return nil
 }
 
 func (ps *PeerSession) afterChainSync() {

@@ -590,20 +590,18 @@ func (s *MemStore) addAUMMemoryOnly(raw []byte) (chain.Outcome, chain.Hash, erro
 func (s *MemStore) AddAUM(raw []byte) (chain.Outcome, chain.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out, h, err := s.addAUMMemoryOnly(raw)
+	if s.storage == nil {
+		return s.addAUMMemoryOnly(raw)
+	}
+	before := len(s.aumOrder)
+	hashes, err := s.addAUMsAtomicLocked([][]byte{raw})
 	if err != nil {
 		return 0, chain.Hash{}, err
 	}
-	if s.storage != nil {
-		enc, ok := s.chain.Encoded(h)
-		if ok {
-			s.storage.Put("aum/"+hex.EncodeToString(h[:]), enc)
-			if err := s.storage.Sync(); err != nil {
-				return 0, chain.Hash{}, err
-			}
-		}
+	if len(s.aumOrder) == before {
+		return chain.Merged, hashes[0], nil
 	}
-	return out, h, nil
+	return chain.Accepted, hashes[0], nil
 }
 
 // AddAUMsAtomic validates all raws in order against a staging chain and only
@@ -615,6 +613,10 @@ func (s *MemStore) AddAUMsAtomic(raws [][]byte) ([]chain.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	return s.addAUMsAtomicLocked(raws)
+}
+
+func (s *MemStore) addAUMsAtomicLocked(raws [][]byte) ([]chain.Hash, error) {
 	staging, _, err := s.cloneChainForStagingLocked()
 	if err != nil {
 		return nil, err
@@ -635,22 +637,23 @@ func (s *MemStore) AddAUMsAtomic(raws [][]byte) ([]chain.Hash, error) {
 		hashes[i] = h
 	}
 
-	var b env.Batch
-	for i, raw := range raws {
-		if _, _, err := s.addAUMMemoryOnly(raw); err != nil {
-			return nil, err
+	// Publish grants and changes to fork choice only after durable storage
+	// acknowledges the normalized records. Keep the live chain's local pin.
+	if s.storage != nil {
+		var b env.Batch
+		for _, h := range hashes {
+			enc, _ := staging.Encoded(h)
+			b.Put("aum/"+hex.EncodeToString(h[:]), enc)
 		}
-		if s.storage != nil {
-			if enc, ok := s.chain.Encoded(hashes[i]); ok {
-				b.Put("aum/"+hex.EncodeToString(hashes[i][:]), enc)
-			}
-		}
-	}
-	if s.storage != nil && b.Len() > 0 {
 		if err := s.storage.Apply(&b); err != nil {
 			return nil, err
 		}
 		if err := s.storage.Sync(); err != nil {
+			return nil, err
+		}
+	}
+	for _, raw := range raws {
+		if _, _, err := s.addAUMMemoryOnly(raw); err != nil {
 			return nil, err
 		}
 	}

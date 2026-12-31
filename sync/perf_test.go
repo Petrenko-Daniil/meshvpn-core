@@ -1482,3 +1482,52 @@ func TestSessionReportsLocalWriteFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestChainWriteFailureDoesNotPublishGrant(t *testing.T) {
+	f := newTestFixture(t)
+	tr := &directTransport{peers: map[env.NodeID]*Authority{
+		"B": NewAuthority(AuthorityConfig{NetworkID: f.netID, Store: f.loadStore(t)}),
+	}}
+	for _, mode := range []string{"apply", "sync", "atomic"} {
+		t.Run(mode, func(t *testing.T) {
+			db := &failingStorage{countingStorage: newCountingStorage()}
+			local := openReplica(t, db)
+			if _, _, err := local.AddAUM(f.aumRaw[0]); err != nil {
+				t.Fatal(err)
+			}
+			db.failApply = mode == "apply"
+			db.failSync = !db.failApply
+			if mode == "atomic" {
+				if _, err := local.AddAUMsAtomic(f.aumRaw[1:]); err == nil {
+					t.Fatal("expected write failure")
+				}
+			} else if r := syncRound(f, local, nil, tr, "B"); r.Err == nil || r.Converged {
+				t.Fatalf("chain write failure reported as %+v", r)
+			}
+			if head, _ := local.ChainHead(); head != f.netID {
+				t.Fatal("failed write changed the live chain")
+			}
+			db.failApply, db.failSync = false, false
+			if r := syncRound(f, local, nil, tr, "B"); r.Err != nil || !r.Converged {
+				t.Fatalf("retry failed: %+v", r)
+			}
+			if head, _ := openReplica(t, db).ChainHead(); head != f.head {
+				t.Fatal("restart lost the chain")
+			}
+		})
+	}
+}
+
+func TestSessionChecksBootstrapGenesis(t *testing.T) {
+	f := newTestFixture(t)
+	local := NewMemStore()
+	other := chain.Hash{1}
+	tr := &directTransport{peers: map[env.NodeID]*Authority{
+		"B": NewAuthority(AuthorityConfig{NetworkID: other, Store: f.loadStore(t)}),
+	}}
+	var r Result
+	NewPeerSession(other, "B", local, tr).Start(func(result Result) { r = result })
+	if _, ok := local.NetworkID(); ok || r.Err != ErrWrongNetwork || r.Converged {
+		t.Fatalf("wrong bootstrap network: %+v", r)
+	}
+}

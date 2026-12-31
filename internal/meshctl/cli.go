@@ -341,6 +341,7 @@ func (a *App) cmdInit(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pass)
 	defer zeroOwnerSecrets(res.Owner)
 	defer zeroBytes(res.AdminKey.Seed)
 	auths, err := g.resolvedAuthorities(nil)
@@ -1364,8 +1365,8 @@ func (a *App) cmdAuthoritySecrets(ctx context.Context, g *globalOpts, args []str
 	if err != nil {
 		return err
 	}
-	defer zeroBytes(payload)
 	payload = append(payload, '\n')
+	defer zeroBytes(payload)
 	if err := writeFile0600Exclusive(*outPath, payload); err != nil {
 		return err
 	}
@@ -1432,6 +1433,7 @@ func (a *App) cmdSync(ctx context.Context, g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(adminRec.Seed)
 	adminPriv, err := adminRec.PrivateKey()
 	if err != nil {
 		return err
@@ -2288,6 +2290,7 @@ func (a *App) cmdBundle(ctx context.Context, g *globalOpts, args []string) error
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(adminRec.Seed)
 	signerPriv, err := adminRec.PrivateKey()
 	if err != nil {
 		return err
@@ -2604,6 +2607,7 @@ func (a *App) signAndSubmitChecked(
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(adminRec.Seed)
 	adminPriv, err := adminRec.PrivateKey()
 	if err != nil {
 		return err

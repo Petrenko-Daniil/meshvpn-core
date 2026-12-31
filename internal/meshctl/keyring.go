@@ -186,13 +186,17 @@ func checkKeyFilePerms(path string, warn io.Writer) error {
 	if err != nil {
 		return err
 	}
+	warnKeyFilePerms(path, info, warn)
+	return nil
+}
+
+func warnKeyFilePerms(path string, info os.FileInfo, warn io.Writer) {
 	if runtime.GOOS == "windows" {
-		return nil
+		return
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 && warn != nil {
 		_, _ = fmt.Fprintf(warn, "WARNING: key file %s has permissive mode %04o; expected 0600\n", path, perm)
 	}
-	return nil
 }
 
 func sealEnvelope(rnd io.Reader, plaintext []byte, passphrase []byte) ([]byte, error) {
@@ -503,16 +507,37 @@ func GenerateEd25519Key(rnd io.Reader) (crypto.PrivateKey, chain.KeyID, error) {
 // ResolvePassphrase reads a passphrase from file if non-empty, else from
 // MESHCTL_PASSPHRASE env var. It trims a single trailing newline from file content.
 func ResolvePassphrase(passphraseFile string) ([]byte, error) {
+	return resolvePassphrase(passphraseFile, os.Stderr)
+}
+
+// resolvePassphrase is ResolvePassphrase with the destination of the warning
+// about a passphrase file readable by other users.
+func resolvePassphrase(passphraseFile string, warn io.Writer) ([]byte, error) {
 	if passphraseFile != "" {
-		b, err := os.ReadFile(passphraseFile) //nolint:gosec // G304: user-specified passphrase file
+		f, err := os.Open(passphraseFile) //nolint:gosec // G304: user-specified passphrase file
 		if err != nil {
 			return nil, fmt.Errorf("read passphrase file: %w", err)
 		}
-		s := strings.TrimRight(string(b), "\r\n")
-		if s == "" {
+		defer func() { _ = f.Close() }()
+		// Stat the open file: the path may be a pipe that is already gone, and
+		// only a regular file has a mode worth warning about.
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("read passphrase file: %w", err)
+		}
+		if info.Mode().IsRegular() {
+			warnKeyFilePerms(passphraseFile, info, warn)
+		}
+		b, err := io.ReadAll(f)
+		if err != nil {
+			return nil, fmt.Errorf("read passphrase file: %w", err)
+		}
+		defer zeroBytes(b)
+		pass := bytes.TrimRight(b, "\r\n")
+		if len(pass) == 0 {
 			return nil, errors.New("passphrase file is empty")
 		}
-		return []byte(s), nil
+		return bytes.Clone(pass), nil
 	}
 	if v := os.Getenv("MESHCTL_PASSPHRASE"); v != "" {
 		return []byte(v), nil

@@ -576,3 +576,26 @@ func TestLoadAdminKeyBindsKeyID(t *testing.T) {
 		t.Fatalf("copied key file: %v", err)
 	}
 }
+
+func TestPassphraseFileWarnsWhenReadableByOthers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode bits are not meaningful on Windows")
+	}
+	path := filepath.Join(t.TempDir(), "pass")
+	if err := os.WriteFile(path, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for mode, warned := range map[os.FileMode]bool{0o600: false, 0o644: true} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		var warn bytes.Buffer
+		pass, err := resolvePassphrase(path, &warn)
+		if err != nil || string(pass) != "secret" {
+			t.Fatalf("mode %04o: pass %q, err %v", mode, pass, err)
+		}
+		if (warn.Len() > 0) != warned {
+			t.Fatalf("mode %04o: warning %q", mode, warn.String())
+		}
+	}
+}

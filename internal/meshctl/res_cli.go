@@ -199,6 +199,7 @@ func (a *App) cmdResImport(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(adminRec.Seed)
 	adminPriv, err := adminRec.PrivateKey()
 	if err != nil {
 		return err

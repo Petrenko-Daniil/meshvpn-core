@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
+	"slices"
 	gosync "sync"
 	"testing"
 
@@ -1680,4 +1682,76 @@ func BenchmarkMemStoreStateDigestContention(b *testing.B) {
 	b.StopTimer()
 	close(done)
 	wg.Wait()
+}
+
+// Both concurrent batches contain the same operations in opposite orders.
+// Readers can observe either complete batch, never an intermediate frontier.
+func TestConcurrentBatchAndPrefixDigests(t *testing.T) {
+	f := newTestFixture(t)
+	st := f.loadStore(t)
+	const count = 64
+	ops, _ := makeChainOps(t, f, f.admin, 1, 1, nil, count, "batch")
+	reversed := slices.Clone(ops)
+	slices.Reverse(reversed)
+	limits := []AuthorPrefixLimit{{Key: f.adminKID, Incarnation: 1, MaxSeq: count}}
+	now := hlc.New(200_000, 0)
+	before, err := st.OplogStateSnapshot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	var wg gosync.WaitGroup
+	added := make(chan int, 2)
+	for _, batch := range [][][]byte{ops, reversed} {
+		wg.Go(func() {
+			<-start
+			results, err := st.IngestOps(f.netID, batch)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			n := 0
+			for _, r := range results {
+				if r.Added {
+					n++
+				}
+			}
+			added <- n
+		})
+	}
+	for range 4 {
+		wg.Go(func() {
+			<-start
+			for range 100 {
+				_, n, ok := st.PrefixOpsDigest(limits)
+				if !ok || (n != 0 && n != count) {
+					t.Errorf("partial prefix digest: %d, ok=%t", n, ok)
+					return
+				}
+				af, n, ok := st.AuthorPrefixFrontier(f.adminKID, 1, count)
+				if ok && (n != count || af.ContiguousSeq != count) {
+					t.Errorf("partial author frontier: %d/%d", af.ContiguousSeq, n)
+					return
+				}
+				snap, err := st.OplogStateSnapshot(now)
+				if err != nil || (len(snap.Entities) != 0 && len(snap.Entities) != count) {
+					t.Errorf("partial snapshot or error: %v", err)
+					return
+				}
+				runtime.Gosched()
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(added)
+	total := 0
+	for n := range added {
+		total += n
+	}
+	digest, n, ok := st.PrefixOpsDigest(limits)
+	want, err := st.OpsDigest()
+	if total != count || !ok || n != count || err != nil || digest != want || len(before.Entities) != 0 {
+		t.Fatalf("batch mismatch: %d added, %d in prefix, err=%v", total, n, err)
+	}
 }

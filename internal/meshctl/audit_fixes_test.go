@@ -74,13 +74,23 @@ func TestEditsPreserveSuspensionAndGeneration(t *testing.T) {
 	if err := run(append(userArgs, "--status", "suspended", "--cred-gen", "2")...); err != nil {
 		t.Fatal(err)
 	}
+	for _, args := range [][]string{
+		deviceArgs,
+		append(deviceArgs, "--slot-gen", "1", "--slot-grace", "600"),
+		{"device", "add", "--id", device, "--user", user, "--slot", "0", "--box-key", strings.Repeat("12", 32)},
+	} {
+		if err := run(args...); err == nil || !strings.Contains(err.Error(), "recipient") {
+			t.Fatalf("changed recipient without retiring the old credentials: %v", err)
+		}
+	}
 	if err := run(append(deviceArgs, "--slot-gen", "3")...); err != nil {
 		t.Fatal(err)
 	}
 	if err := run(userArgs...); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(deviceArgs...); err != nil {
+	// A label edit without an explicit slot must not move the device.
+	if err := run("device", "add", "--id", device, "--user", user, "--manual", "--label", "edited"); err != nil {
 		t.Fatal(err)
 	}
 	w, err := OpenWorkspace(dir, func() int64 { return now }, nil)
@@ -95,6 +105,9 @@ func TestEditsPreserveSuspensionAndGeneration(t *testing.T) {
 	did, _ := hex.DecodeString(device)
 	u := state.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: string(uid)}]
 	d := state.Entities[oplog.EntityKey{Type: oplog.EntityDevice, ID: string(did)}]
+	if fieldUintOr(d, oplog.DeviceSlot, 1) != 0 || len(state.RetiredSlots[string(did)]) != 0 {
+		t.Error("metadata edit moved the device to another slot")
+	}
 	if fieldUintOr(u, oplog.UserStatus, 0) != UserStatusSuspended || fieldUintOr(u, oplog.UserCredGen, 0) != 2 || fieldUintOr(d, oplog.DeviceSlotGen, 0) != 3 {
 		t.Error("metadata edit rolled back access controls")
 	}

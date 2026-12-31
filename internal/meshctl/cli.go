@@ -1888,7 +1888,7 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	boxKeyHex := fs.String("box-key", "", "device X25519 box_key (64 hex chars from 'meshvpn keygen'; omitted with --manual)")
 	kindStr := fs.String("kind", "linux", "device kind: android, windows, linux, openwrt")
 	label := fs.String("label", "", "device label")
-	slotFlag := fs.String("slot", "", "explicit device slot index d (auto-allocated if omitted)")
+	slotFlag := fs.String("slot", "", "device slot index d (kept for the same recipient, otherwise auto-allocated)")
 	slotGen := fs.Uint64("slot-gen", 0, "per-slot generation c_d")
 	slotGrace := fs.Uint64("slot-grace", 0, "per-slot grace window in seconds")
 	manual := fs.Bool("manual", false, "manual third-party/router slot without box_key")
@@ -1961,8 +1961,21 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
+	current := st.Entities[oplog.EntityKey{Type: oplog.EntityDevice, ID: string(deviceID)}]
+	sameUser := bytes.Equal(fieldBytesOr(current, oplog.DeviceUser), userID)
+	var wasManual bool
+	if raw := current[oplog.DeviceManual]; raw != nil {
+		if err := unmarshalCBOR(raw, &wasManual); err != nil {
+			return err
+		}
+	}
+	sameRecipient := wasManual == *manual && (*manual || bytes.Equal(fieldBytesOr(current, oplog.DeviceBoxKey), boxKey))
 	if *slotFlag == "" {
-		slot = NextUserDeviceSlot(st, userID)
+		if sameUser && sameRecipient && current[oplog.DeviceSlot] != nil {
+			slot = fieldUintOr(current, oplog.DeviceSlot, 0)
+		} else {
+			slot = NextUserDeviceSlot(st, userID)
+		}
 	}
 
 	body, err := BuildDevicePutBody(DeviceSpec{
@@ -1979,14 +1992,19 @@ func (a *App) cmdDeviceAdd(ctx context.Context, g *globalOpts, args []string) er
 	if err != nil {
 		return err
 	}
-	current := st.Entities[oplog.EntityKey{Type: oplog.EntityDevice, ID: string(deviceID)}]
 	effectiveGen := *slotGen
-	if bytes.Equal(fieldBytesOr(current, oplog.DeviceUser), userID) && fieldUintOr(current, oplog.DeviceSlot, 0) == slot {
+	if sameUser && fieldUintOr(current, oplog.DeviceSlot, 0) == slot {
 		if err := guardGenerationEdit(body, current, oplog.DeviceSlotGen, "slot-gen", visitedFlags(fs)["slot-gen"], *slotGrace); err != nil {
 			return err
 		}
+		oldGen := fieldUintOr(current, oplog.DeviceSlotGen, 0)
 		if body.Fields[oplog.DeviceSlotGen] == nil {
-			effectiveGen = fieldUintOr(current, oplog.DeviceSlotGen, 0)
+			effectiveGen = oldGen
+		}
+		// The recipient key and manual flag are absent from credential
+		// derivation. A replacement must not keep the previous window.
+		if !sameRecipient && (effectiveGen <= oldGen || (effectiveGen == oldGen+1 && *slotGrace != 0)) {
+			return errors.New("device add: changing the slot recipient requires a higher --slot-gen without grace for the previous generation")
 		}
 	}
 	if err := CheckUserDeviceSlot(st, userID, deviceID, slot, effectiveGen, *slotGrace); err != nil {

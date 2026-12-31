@@ -2,6 +2,7 @@ package sync
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -329,7 +330,7 @@ func BenchmarkIngestPage1k(b *testing.B) {
 		cs.resetCounts()
 		ps := NewPeerSession(f.netID, "peer", st, nil)
 		b.StartTimer()
-		ps.ingestOps(rawOps)
+		_, _ = ps.ingestOps(rawOps)
 		b.StopTimer()
 		if st.OpCount() != 1_024 {
 			b.Fatalf("got %d ops, want 1024", st.OpCount())
@@ -1527,7 +1528,7 @@ func TestSessionChecksBootstrapGenesis(t *testing.T) {
 	}}
 	var r Result
 	NewPeerSession(other, "B", local, tr).Start(func(result Result) { r = result })
-	if _, ok := local.NetworkID(); ok || r.Err != ErrWrongNetwork || r.Converged {
+	if _, ok := local.NetworkID(); ok || !errors.Is(r.Err, ErrWrongNetwork) || r.Converged {
 		t.Fatalf("wrong bootstrap network: %+v", r)
 	}
 }

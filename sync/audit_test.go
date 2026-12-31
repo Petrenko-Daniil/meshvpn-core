@@ -2,6 +2,7 @@ package sync
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"runtime"
 	gosync "sync"
@@ -555,7 +556,7 @@ func TestNodeRejectsWrongBootstrapNetwork(t *testing.T) {
 	s := sim.New(42)
 	s.AddNode("A", func(env.NodeID) sim.Node { return node })
 	s.RunFor(1)
-	if node.StartError() != ErrWrongNetwork || node.Store() != nil || len(node.env.Storage.Keys("aum/")) != 0 {
+	if !errors.Is(node.StartError(), ErrWrongNetwork) || node.Store() != nil || len(node.env.Storage.Keys("aum/")) != 0 {
 		t.Fatal("installed bootstrap for another network")
 	}
 }

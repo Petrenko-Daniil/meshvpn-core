@@ -190,7 +190,7 @@ func TestBackupReplicaIdentity(t *testing.T) {
 			case "wrong owner":
 				other, _ := initKeysTestState(t)
 				var data []byte
-				data, err = os.ReadFile(filepath.Join(other, "owner.key"))
+				data, err = os.ReadFile(filepath.Join(other, "owner.key")) //nolint:gosec // test temp dir
 				if err == nil {
 					err = writeFile0600(filepath.Join(dir, "owner.key"), data)
 				}

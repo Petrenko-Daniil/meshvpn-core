@@ -111,6 +111,11 @@ func (e CompileExporter) ExportBundle(ctx context.Context, req BundleExportReque
 		return nil, errors.New("bundle export: invalid signing key")
 	}
 
+	ch, err := exportChain(req)
+	if err != nil {
+		return nil, err
+	}
+
 	rnd := e.Rand
 	if rnd == nil {
 		rnd = rand.Reader
@@ -154,7 +159,7 @@ func (e CompileExporter) ExportBundle(ctx context.Context, req BundleExportReque
 	var nb *bundle.NetworkBundle
 	switch req.Audience.Kind {
 	case bundle.AudienceDevice:
-		nb, err = exportDeviceBundle(rnd, req, compState, sec, subSec, nowSec)
+		nb, err = exportDeviceBundle(rnd, req, ch, compState, sec, subSec, nowSec)
 	case bundle.AudienceNode:
 		if req.Rotation.inGrace(nowSec) {
 			prev, err := creds.CredSecret(req.MasterKey, req.NetworkID[:], gen-1)
@@ -178,6 +183,7 @@ func (e CompileExporter) ExportBundle(ctx context.Context, req BundleExportReque
 func exportDeviceBundle(
 	rnd io.Reader,
 	req BundleExportRequest,
+	ch *chain.Chain,
 	compState *compile.State,
 	sec compile.IssuerSecrets,
 	subSec []byte,
@@ -213,9 +219,11 @@ func exportDeviceBundle(
 	if len(bucket) == 0 {
 		bucket = []byte("default")
 	}
-	list, err := authorityListOp(req)
-	if err != nil {
-		return nil, fmt.Errorf("bundle export: %w", err)
+	var list []byte
+	if req.OpSet != nil {
+		if l, ok := oplog.NewEvaluator(ch, req.OpSet, hlc.FromUint64(req.CreatedHLC)).AuthorityList(); ok {
+			list = l.Raw
+		}
 	}
 	view, dc, err := compile.DeviceBundle(compState, sec, devID, compile.ViewInput{
 		Variant:       bundle.VariantLogical,
@@ -320,22 +328,38 @@ func exportNodeBundle(
 	}, nil
 }
 
-// authorityListOp returns the signed list to seal into a device view, or nil.
-func authorityListOp(req BundleExportRequest) ([]byte, error) {
-	if req.OpSet == nil {
-		return nil, nil
-	}
+// exportChain checks the issuer against the exact path sent to the
+// recipient. A local key file may outlive its grant or its issuing scope.
+func exportChain(req BundleExportRequest) (*chain.Chain, error) {
 	c := chain.New()
-	for _, raw := range req.ChainAUMs {
+	var prev chain.Hash
+	for i, raw := range req.ChainAUMs {
+		a, err := chain.Decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 && !bytes.Equal(a.Prev, prev[:]) {
+			return nil, errors.New("bundle export: chain is not linear")
+		}
 		if _, err := c.Add(raw); err != nil {
-			return nil, fmt.Errorf("chain: %w", err)
+			return nil, fmt.Errorf("bundle export: chain: %w", err)
+		}
+		prev, err = a.Hash()
+		if err != nil {
+			return nil, err
 		}
 	}
-	l, ok := oplog.NewEvaluator(c, req.OpSet, hlc.FromUint64(req.CreatedHLC)).AuthorityList()
-	if !ok {
-		return nil, nil
+	netID, ok := c.NetworkID()
+	if !ok || netID != req.NetworkID || !bytes.Equal(req.State.Network, netID[:]) || prev != req.ChainHead {
+		return nil, errors.New("bundle export: inconsistent network or chain head")
 	}
-	return l.Raw, nil
+	state, _ := c.State(prev)
+	pub := req.Signer.Public()
+	key, ok := state.Key(chain.KeyIDOf(chain.KeyTypeEd25519, pub[:]))
+	if !ok || !key.HasScope(bundle.ScopeBundleIssue) || (key.NotAfter != 0 && req.CreatedHLC > key.NotAfter) {
+		return nil, errors.New("bundle export: signer needs an active bundle:issue grant")
+	}
+	return c, nil
 }
 
 func filterNodeOps(set *oplog.Set) [][]byte {

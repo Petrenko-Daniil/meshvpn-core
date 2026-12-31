@@ -1,0 +1,42 @@
+package path
+
+import "time"
+
+// A mobile network stops for a second or three on a cell change or a weak
+// signal, which the default timing reads as a blocked path. The mobile
+// profile waits longer for its failure signals and holds a dropped path
+// back longer before returning to it.
+const (
+	mobileStallTimeout     = 4 * time.Second
+	mobileTCPStallFloor    = 4 * time.Second
+	mobileFreezeProbeAfter = 1500 * time.Millisecond
+	mobileConfirmMin       = 3 * time.Second
+	mobileRecoverWindow    = 30 * time.Second
+	// Probes that sat through a pause must not read as a slower path.
+	mobileLatencyHold     = 20 * time.Second
+	mobileLatencyMinDelta = 600 * time.Millisecond
+)
+
+// Mobile is c with the thresholds of the mobile profile; a value already
+// above them stays.
+func (c Config) Mobile() Config {
+	c.StallTimeout = max(c.StallTimeout, mobileStallTimeout)
+	c.RxGapTimeout = max(c.RxGapTimeout, mobileStallTimeout)
+	c.TCPStallFloor = max(c.TCPStallFloor, mobileTCPStallFloor)
+	c.FreezeProbeAfter = max(c.FreezeProbeAfter, mobileFreezeProbeAfter)
+	c.ConfirmMin = min(max(c.ConfirmMin, mobileConfirmMin), c.ProbeTimeout)
+	c.RecoverWindow = max(c.RecoverWindow, mobileRecoverWindow)
+	c.LatencyHold = max(c.LatencyHold, mobileLatencyHold)
+	c.LatencyMinDelta = max(c.LatencyMinDelta, mobileLatencyMinDelta)
+	return c
+}
+
+// SetMobile switches the engine between the timing of a mobile network and
+// the configured one. Path states are kept.
+func (e *Engine) SetMobile(on bool) {
+	if on {
+		e.cfg = e.base.Mobile()
+		return
+	}
+	e.cfg = e.base
+}

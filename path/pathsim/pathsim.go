@@ -29,6 +29,11 @@ const (
 	Reset          // new handshakes get RST; live conns are reset (ip/sni block)
 	Blackhole      // nothing passes; dials time out
 	Freeze         // handshakes pass, data stops after a few KiB (volume freeze)
+	// Pause is a short outage of the network itself (a mobile cell change):
+	// nothing passes until Cond.Until, then handshakes and probes started
+	// meanwhile complete, as retransmissions would make them, unless their
+	// timeout ran out first.
+	Pause
 	// DialBlock: new handshakes are silently dropped (dials and probes time
 	// out), established flows keep working. This is the lab sni-block: the
 	// censor drops a flow whose ClientHello carries the SNI, no RST.
@@ -36,13 +41,14 @@ const (
 )
 
 func (m Mode) String() string {
-	return [...]string{"ok", "reset", "blackhole", "freeze", "dial-block"}[m]
+	return [...]string{"ok", "reset", "blackhole", "freeze", "dial-block", "pause"}[m]
 }
 
 // Cond is the censor's verdict for a path at a moment.
 type Cond struct {
 	Mode     Mode
 	ExtraRTT time.Duration
+	Until    time.Duration // end of a Pause, since start
 }
 
 // Censor returns the condition of path id at t (time since start).
@@ -322,6 +328,13 @@ func (r *runner) attempt(dl *dial, id path.PathID) {
 		r.s.After(r.jit(rtt), func() { r.dialFailed(dl, id, "rst", t0) })
 	case Blackhole, DialBlock:
 		r.s.After(r.sc.DialWait.Milliseconds(), func() { r.dialFailed(dl, id, "timeout", t0) })
+	case Pause:
+		wait := (c.Until - r.since()).Milliseconds() + r.jit(2*rtt)
+		if wait < r.sc.DialWait.Milliseconds() {
+			r.s.After(wait, func() { r.dialOK(dl, id, t0) })
+		} else {
+			r.s.After(r.sc.DialWait.Milliseconds(), func() { r.dialFailed(dl, id, "timeout", t0) })
+		}
 	default:
 		hs := 2 * rtt
 		if r.model[id].Spec.Warm {
@@ -400,7 +413,7 @@ func (r *runner) sample() {
 		case Reset:
 			r.closeConn(lc, "rst")
 			continue
-		case Blackhole, Freeze:
+		case Blackhole, Freeze, Pause:
 			download := lc.class == path.ClassBulk
 			if c.Mode == Freeze && lc.stuckSince.IsZero() && lc.rx < r.sc.FreezeLeak && !lc.dest.Dead {
 				// A flow that is young when the freeze hits still gets a few
@@ -427,7 +440,7 @@ func (r *runner) sample() {
 			if !download {
 				lc.tx += 100
 				cs.TxBytes, cs.PendingSince = lc.tx, lc.stuckSince
-				if c.Mode == Blackhole {
+				if c.Mode == Blackhole || c.Mode == Pause {
 					// Our request bytes are not acked. In a freeze TCP_INFO is
 					// blind (S10): the censor drops data, not the ACKs we see.
 					ss.Unacked, ss.LastAckAgo = 4, now.Sub(lc.stuckSince)
@@ -550,6 +563,9 @@ func (r *runner) probe(id path.PathID, spec path.ProbeSpec, why path.ReasonCode)
 		after, res.Cause = spec.Timeout.Milliseconds(), "timeout"
 	default:
 		after = r.jit(rtt)
+		if c.Mode == Pause {
+			after += (c.Until - r.since()).Milliseconds()
+		}
 		if spec.NewHandshake {
 			after += r.tail()
 		}

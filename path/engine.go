@@ -253,6 +253,7 @@ type tlsBudget struct {
 // use; the agent loop serialises calls.
 type Engine struct {
 	cfg   Config
+	base  Config // cfg without the mobile profile (SetMobile)
 	clock Clock
 	rnd   Rand
 
@@ -301,6 +302,7 @@ var _ Decider = (*Engine)(nil)
 func New(cfg Config, clock Clock, rnd Rand) *Engine {
 	return &Engine{
 		cfg:        cfg,
+		base:       cfg,
 		clock:      clock,
 		rnd:        rnd,
 		paths:      map[PathID]*pathState{},

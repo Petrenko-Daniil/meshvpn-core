@@ -559,3 +559,49 @@ func TestNodeRejectsWrongBootstrapNetwork(t *testing.T) {
 		t.Fatal("installed bootstrap for another network")
 	}
 }
+
+func TestNodeRestrictsPeerRPCAndDiscardsOldRetries(t *testing.T) {
+	f := newTestFixture(t)
+	s := sim.New(42)
+	node := NewNode(NodeConfig{
+		NetworkID: f.netID, InitialAUMs: f.aumRaw, Peers: []env.NodeID{"B"},
+		SyncIntervalMs: 60_000, RequestTimeoutMs: 100,
+	})
+	s.AddNode("A", func(env.NodeID) sim.Node { return node })
+	s.Schedule(sim.Epoch+1, func() {
+		call := func(from env.NodeID, method byte) (int, []byte) {
+			var frame []byte
+			node.handleRPC(from, []byte{method}, func(b []byte) { frame = b })
+			status, body, err := unframeRPCResponse(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return status, body
+		}
+		for _, method := range []byte{rpcMsgSubmitOp, rpcMsgSyncDigest, rpcMsgSyncOps} {
+			if status, _ := call("stranger", method); status != HTTPStatusUnauthorized {
+				t.Fatalf("unexpected status for method %d: %d", method, status)
+			}
+		}
+		for _, from := range []env.NodeID{"stranger", "B"} {
+			status, raw := call(from, rpcMsgHealth)
+			h, err := DecodeHealthResponse(raw)
+			if err != nil || status != HTTPStatusOK || (len(h.NetworkID) != 0) != (from == "B") {
+				t.Fatalf("health for %s: %v, %v", from, h, err)
+			}
+		}
+		node.handleOneway("stranger", []byte{rpcOnewayNotify})
+		if node.Endpoint().Pending() != 0 {
+			t.Fatal("started a session with an unknown peer")
+		}
+		node.handleOneway("B", []byte{rpcOnewayNotify})
+		if node.Endpoint().Pending() != 1 {
+			t.Fatal("expected a pending call to B")
+		}
+		node.Start(node.env)
+	})
+	s.RunFor(500)
+	if node.Endpoint().Stats().Calls != 0 {
+		t.Fatal("old session retried after restart")
+	}
+}

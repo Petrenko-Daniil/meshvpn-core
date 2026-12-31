@@ -27,7 +27,7 @@ const (
 type NodeConfig struct {
 	NetworkID          chain.Hash
 	AuthorityID        [32]byte
-	Peers              []env.NodeID
+	Peers              []env.NodeID // authorized peer IDs on the authenticated env.Network
 	InitialAUMs        [][]byte
 	SyncIntervalMs     int64
 	RequestTimeoutMs   int64
@@ -167,7 +167,7 @@ func (n *Node) NegativeCache() *NegativeCache { return n.negCache }
 // SubmitLocal submits a signed Op (and optional AUMs) directly to this node's
 // Authority as an admin caller, triggering peer sync notification on accept.
 func (n *Node) SubmitLocal(op []byte, aums [][]byte) (*SubmitOpResponse, error) {
-	if n.auth == nil {
+	if n.stopped || n.auth == nil {
 		return nil, ErrUnavailable
 	}
 	req := &SubmitOpRequest{
@@ -227,8 +227,12 @@ func (n *Node) scheduleNextSync() {
 
 func (n *Node) startPeerSync(peer env.NodeID) {
 	n.inFlight[peer] = true
-	ps := NewPeerSession(n.cfg.NetworkID, peer, n.store, (*nodeTransport)(n)).WithNegativeCache(n.negCache)
+	tr := &nodeTransport{node: n, ep: n.ep}
+	ps := NewPeerSession(n.cfg.NetworkID, peer, n.store, tr).WithNegativeCache(n.negCache)
 	ps.Start(func(res Result) {
+		if n.ep != tr.ep {
+			return
+		}
 		delete(n.inFlight, peer)
 		if len(res.WithheldIDs) > 0 {
 			n.withheld = append(n.withheld, res)
@@ -243,16 +247,26 @@ func (n *Node) handleOneway(from env.NodeID, msg []byte) {
 	if n.stopped {
 		return
 	}
+	if _, ok := slices.BinarySearch(n.peers, from); !ok {
+		return
+	}
 	if len(msg) > 0 && msg[0] == rpcOnewayNotify && !n.inFlight[from] {
 		n.startPeerSync(from)
 	}
 }
 
 func (n *Node) handleRPC(from env.NodeID, req []byte, reply func([]byte)) {
-	if len(req) == 0 {
+	if n.stopped || len(req) == 0 {
 		return
 	}
-	caller := Caller{Role: CallerPeerAuthority, ID: string(from)}
+	caller := Caller{Role: CallerAnonymous, ID: string(from)}
+	if _, ok := slices.BinarySearch(n.peers, from); ok {
+		caller.Role = CallerPeerAuthority
+	} else if req[0] != rpcMsgHealth {
+		status, body := encodeErrResp(ErrUnauthorized)
+		reply(frameRPCResponse(status, body))
+		return
+	}
 	var status int
 	var body []byte
 	switch req[0] {
@@ -285,10 +299,19 @@ func unframeRPCResponse(raw []byte) (int, []byte, error) {
 	return status, raw[2:], nil
 }
 
-type nodeTransport Node
+// Keep outstanding calls bound to the endpoint that started the session.
+// A timeout from before a restart must not retry against the new replica.
+type nodeTransport struct {
+	node *Node
+	ep   *rpc.Endpoint
+}
+
+func (t *nodeTransport) active() bool {
+	return t.ep != nil && t.node.ep == t.ep && !t.node.stopped
+}
 
 func (t *nodeTransport) SyncDigest(peer env.NodeID, req *SyncDigestRequest, cb func(*SyncDigestResponse, error)) {
-	if t.ep == nil {
+	if !t.active() {
 		cb(nil, ErrUnavailable)
 		return
 	}
@@ -300,7 +323,11 @@ func (t *nodeTransport) SyncDigest(peer env.NodeID, req *SyncDigestRequest, cb f
 	frame := make([]byte, 1+len(raw))
 	frame[0] = rpcMsgSyncDigest
 	copy(frame[1:], raw)
-	t.ep.Call(peer, frame, t.cfg.RequestTimeoutMs, func(respBytes []byte, callErr error) {
+	t.ep.Call(peer, frame, t.node.cfg.RequestTimeoutMs, func(respBytes []byte, callErr error) {
+		if !t.active() {
+			cb(nil, ErrUnavailable)
+			return
+		}
 		if callErr != nil {
 			cb(nil, callErr)
 			return
@@ -320,7 +347,7 @@ func (t *nodeTransport) SyncDigest(peer env.NodeID, req *SyncDigestRequest, cb f
 }
 
 func (t *nodeTransport) SyncOps(peer env.NodeID, req *SyncOpsRequest, cb func(*SyncOpsResponse, error)) {
-	if t.ep == nil {
+	if !t.active() {
 		cb(nil, ErrUnavailable)
 		return
 	}
@@ -332,7 +359,11 @@ func (t *nodeTransport) SyncOps(peer env.NodeID, req *SyncOpsRequest, cb func(*S
 	frame := make([]byte, 1+len(raw))
 	frame[0] = rpcMsgSyncOps
 	copy(frame[1:], raw)
-	t.ep.Call(peer, frame, t.cfg.SyncOpsTimeoutMs, func(respBytes []byte, callErr error) {
+	t.ep.Call(peer, frame, t.node.cfg.SyncOpsTimeoutMs, func(respBytes []byte, callErr error) {
+		if !t.active() {
+			cb(nil, ErrUnavailable)
+			return
+		}
 		if callErr != nil {
 			cb(nil, callErr)
 			return

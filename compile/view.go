@@ -134,7 +134,7 @@ func deviceSlot(st *State, x *index, deviceID []byte) (slotRec, bool) {
 		return slotRec{}, false
 	}
 	u := x.users[string(dev.User)]
-	if u == nil || !u.Active() || len(u.ID) != creds.UserIDSize {
+	if u == nil || !u.holdsSlots() {
 		return slotRec{}, false
 	}
 	for i := range st.Devices {

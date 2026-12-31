@@ -47,7 +47,7 @@ func activeSlots(st *State, x *index) []slotRec {
 	slices.SortFunc(devs, func(a, b *Device) int { return bytes.Compare(a.ID, b.ID) })
 	for _, d := range devs { // ascending device id: the smallest id wins a slot
 		u := x.users[string(d.User)]
-		if u == nil || !u.Active() || len(u.ID) != creds.UserIDSize {
+		if u == nil || !u.holdsSlots() {
 			continue
 		}
 		var k slotKey

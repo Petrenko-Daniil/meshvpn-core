@@ -6,6 +6,7 @@ import (
 
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
+	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 )
 
@@ -438,7 +439,8 @@ func checkStatic(rec any) error {
 			sl.CChangedAt <= MaxGeneration && sl.CGrace <= MaxGeneration &&
 			sl.SlotGen <= MaxGeneration && sl.CdChangedAt <= MaxGeneration &&
 			sl.CdGrace <= MaxGeneration && sl.Interval <= MaxGeneration &&
-			sl.SoftExpiry <= MaxGeneration
+			sl.SoftExpiry <= MaxGeneration &&
+			(sl.Interval == 0 || creds.TimerWindow(sl.Interval, sl.SoftExpiry) <= creds.MaxTimerWindow)
 	}
 	for _, p := range t.awgPeers {
 		ok = ok && p.SlotGen <= MaxGeneration

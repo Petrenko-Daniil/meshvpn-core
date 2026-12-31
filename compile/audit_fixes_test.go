@@ -1,11 +1,13 @@
 package compile
 
 import (
+	"bytes"
 	"errors"
 	"slices"
 	"testing"
 
 	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/creds"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 )
@@ -142,5 +144,28 @@ func TestIncompletePutDoesNotRestoreAccess(t *testing.T) {
 				t.Fatal("node installed incomplete credentials")
 			}
 		})
+	}
+}
+
+// A plan beyond the timer window limit removes only its own user; the node
+// bundle stays buildable for everyone else.
+func TestOversizedTimerWindowDropsOnlyThatUser(t *testing.T) {
+	f := newFixture(t)
+	f.meta.Plans = map[string]Plan{string(userU1): {Interval: 1, SoftExpiry: creds.MaxTimerWindow + 1}}
+	st := f.state(t, f.ops)
+	slots := must(NodeSlots(st, f.sec, nodeE, tNow))
+	uid1, uid2 := f.uid(t, nodeE, userU1), f.uid(t, nodeE, userU2)
+	seen2 := false
+	for _, s := range slots.Slots {
+		if bytes.Equal(s.UID, uid1) {
+			t.Fatal("user with an oversized window got a slot")
+		}
+		seen2 = seen2 || bytes.Equal(s.UID, uid2)
+	}
+	if !seen2 {
+		t.Fatal("another user lost its slot")
+	}
+	if _, _, err := DeviceBundle(st, f.sec, devA, fixtureView(), tNow); !errors.Is(err, ErrNoDevice) {
+		t.Fatalf("device bundle = %v, want ErrNoDevice", err)
 	}
 }

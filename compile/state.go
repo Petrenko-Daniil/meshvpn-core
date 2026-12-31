@@ -8,6 +8,7 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/creds"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 )
@@ -109,6 +110,14 @@ type User struct {
 
 // Active reports whether u may hold credentials.
 func (u *User) Active() bool { return u.Status == UserActive }
+
+// holdsSlots reports whether u's devices get slots. A plan beyond the timer
+// window limit costs only its own user: bundle decoding and InstalledSet would
+// otherwise fail for the whole node.
+func (u *User) holdsSlots() bool {
+	return u.Active() && len(u.ID) == creds.UserIDSize &&
+		(u.Interval == 0 || creds.TimerWindow(u.Interval, u.SoftExpiry) <= creds.MaxTimerWindow)
+}
 
 // Device is a decoded Device entity with the metadata of its slot_gen
 // winner.

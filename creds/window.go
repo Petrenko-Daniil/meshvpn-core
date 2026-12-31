@@ -87,17 +87,26 @@ func (st WindowState) prevSlotGenOpen() bool {
 	return st.CD >= 1 && within(st.Now, st.CDChangedAt, st.CDGrace)
 }
 
+// MaxTimerWindow is the largest W = max(2, ceil(soft_expiry/interval)) that
+// InstalledSet enumerates (spec/creds §2): 30 days of one-hour slots fit.
+const MaxTimerWindow = 1024
+
+// TimerWindow returns W for a timer tariff; interval must not be zero.
+func TimerWindow(interval, softExpiry uint64) uint64 {
+	w := softExpiry / interval
+	if softExpiry%interval != 0 {
+		w++
+	}
+	return max(w, 2)
+}
+
 // slotRange returns the accepted slots [lo, hi] of a timer tariff.
 func (st WindowState) slotRange() (lo, hi uint64) {
 	iv := uint64(st.Interval)     //nolint:gosec // G115: checked non-negative
 	now := uint64(st.Now)         //nolint:gosec // G115: checked non-negative
 	soft := uint64(st.SoftExpiry) //nolint:gosec // G115: checked non-negative
 	nowSlot := now / iv
-	w := soft / iv
-	if soft%iv != 0 {
-		w++
-	}
-	w = max(w, 2)
+	w := TimerWindow(iv, soft)
 	if nowSlot > w {
 		lo = nowSlot - w
 	}
@@ -157,6 +166,10 @@ func InstalledSet(st WindowState, p Protocol) (WindowSet, error) {
 	}
 	if err := st.check(); err != nil {
 		return WindowSet{}, err
+	}
+	// Bound the enumeration below before allocating anything.
+	if p != AWG && st.Interval != 0 && TimerWindow(uint64(st.Interval), uint64(st.SoftExpiry)) > MaxTimerWindow { //nolint:gosec // G115: checked non-negative
+		return WindowSet{}, ErrBadInteger
 	}
 	var out WindowSet
 	note := func(at int64) {

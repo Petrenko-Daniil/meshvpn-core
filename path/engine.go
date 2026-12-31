@@ -123,6 +123,23 @@ type Stats struct {
 	DeepBytes                         uint64
 }
 
+// repeatKey is one outcome of a freeze check that asked for no probe.
+type repeatKey struct {
+	why    ReasonCode
+	detail string
+}
+
+type repeatState struct {
+	at      time.Time // when it was last traced
+	skipped int
+}
+
+// traceRepeat is how often the same suppressed freeze check of a path is
+// traced. The dataplane samples every silent connection several times a
+// second, and a journal entry for each drains a phone's battery and buries
+// everything else.
+const traceRepeat = 30 * time.Second
+
 type pathState struct {
 	spec  PathSpec
 	prior time.Duration
@@ -198,6 +215,8 @@ type pathState struct {
 	deepFailStart time.Time // start of the last failed deep probe
 	lastDeepStart time.Time // start of the last passed deep probe
 	tlsFailAt     time.Time // time of the last failed new-connection probe
+	// repeats limits the trace of checks that did nothing (freezeCheck).
+	repeats       map[repeatKey]repeatState
 	flightReason  ReasonCode
 	probeSoft     bool      // the wanted probe is a soft check (see freezeCheck)
 	flightSoft    bool      // the probe in flight is a soft check

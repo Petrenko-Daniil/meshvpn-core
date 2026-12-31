@@ -2,6 +2,7 @@ package path
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -257,6 +258,20 @@ func (e *Engine) freezeCheck(p *pathState, onset time.Time, why ReasonCode, soft
 		"soft_passes": float64(p.softPasses),
 	}
 	emit := func(detail string) {
+		if strings.HasPrefix(detail, "suppressed:") {
+			key := repeatKey{why, detail}
+			last, seen := p.repeats[key]
+			if seen && now.Sub(last.at) < traceRepeat {
+				last.skipped++
+				p.repeats[key] = last
+				return
+			}
+			if p.repeats == nil {
+				p.repeats = map[repeatKey]repeatState{}
+			}
+			p.repeats[key] = repeatState{at: now}
+			num["repeats"] = float64(last.skipped)
+		}
 		e.trace(TraceRecord{At: now, Path: p.spec.ID, Kind: TraceFreezeCheck, Reason: why, Detail: detail, Num: num})
 	}
 	switch {

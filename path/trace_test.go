@@ -117,3 +117,38 @@ func TestTraceEmitsProbesFreezeChecksAndUpgradeCost(t *testing.T) {
 		t.Fatalf("expected gain_pct >= 15, got %v", r.Num["gain_pct"])
 	}
 }
+
+// Silent connections are sampled several times a second: a check that does
+// nothing must not be traced at that rate.
+func TestTraceLimitsRepeatedSuppressedFreezeChecks(t *testing.T) {
+	e, clk := newEng(t)
+	verifyAll(t, e)
+	mustRoute(t, e, "A")
+	var last []time.Time
+	for id := range ConnID(4) {
+		opened(e, id+1, "A")
+		last = append(last, clk.T())
+	}
+	clk.Advance(time.Second)
+	suppressed, repeats := 0, 0.0
+	for range 240 { // one minute at the sample interval
+		for i, at := range last {
+			idleSample(e, ConnID(i+1), "A", at)
+		}
+		recs, _ := e.DrainTrace()
+		for _, r := range recs {
+			if r.Kind == TraceFreezeCheck && strings.HasPrefix(r.Detail, "suppressed:") {
+				suppressed++
+				repeats += r.Num["repeats"]
+			}
+		}
+		clk.Advance(250 * time.Millisecond)
+	}
+	// Few outcomes exist, each traced once per traceRepeat: 960 samples.
+	if suppressed == 0 || suppressed > 8 {
+		t.Fatalf("suppressed checks traced = %d, want 1..8", suppressed)
+	}
+	if repeats == 0 {
+		t.Fatal("skipped repeats are not counted")
+	}
+}

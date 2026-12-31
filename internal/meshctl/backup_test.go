@@ -175,7 +175,7 @@ func TestBackupVerifiesBeforeCreatingDestination(t *testing.T) {
 }
 
 func TestBackupReplicaIdentity(t *testing.T) {
-	for _, tc := range []string{"missing log", "missing op", "wrong owner", "wrong config", "interrupted write"} {
+	for _, tc := range []string{"missing log", "missing op", "wrong owner", "wrong config", "wrong sequence", "interrupted write"} {
 		t.Run(tc, func(t *testing.T) {
 			dir, _ := initKeysTestState(t)
 			w, err := OpenWorkspace(dir, nil, nil)
@@ -197,6 +197,11 @@ func TestBackupReplicaIdentity(t *testing.T) {
 			case "wrong config":
 				w.Config.NetworkID = strings.Repeat("12", 32)
 				err = w.SaveConfig()
+			case "wrong sequence":
+				author := w.Config.Authors[w.Config.ActiveAdmin]
+				author.Seq++
+				w.Config.Authors[w.Config.ActiveAdmin] = author
+				err = w.SaveConfig()
 			case "interrupted write":
 				err = writeFile0600(filepath.Join(dir, "store", "aum", ".tmp-leftover"), []byte{1})
 			}
@@ -217,6 +222,11 @@ func TestBackupReplicaIdentity(t *testing.T) {
 			}
 			if err == nil {
 				t.Error("verified an inconsistent backup")
+			}
+			if tc != "wrong owner" {
+				if _, err := OpenWorkspace(dir, nil, nil); err == nil {
+					t.Error("opened an inconsistent replica")
+				}
 			}
 			if err := verifyStateKeys(dir, pass, nil); err == nil {
 				t.Error("restore accepted an inconsistent workspace")

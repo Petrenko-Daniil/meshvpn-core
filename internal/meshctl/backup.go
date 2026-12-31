@@ -16,7 +16,6 @@ import (
 	"strings"
 
 	"meshvpn.local/core/env"
-	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
 
@@ -281,23 +280,11 @@ func verifyBackupPayload(plain, passphrase []byte) error {
 	return verifyBackupReplica(replica, config, ownerID)
 }
 
-// Opening a fresh, empty replica succeeds. A backup must instead recover
-// the operator's network and the signed tips tracked by its config.
 func verifyBackupReplica(replica *sync.MemStore, cfg *Config, ownerID string) error {
-	id, ok := replica.NetworkID()
-	if !ok || !strings.EqualFold(cfg.NetworkID, id.String()) || !strings.EqualFold(ownerID, id.String()) {
-		return errors.New("missing Genesis or inconsistent backup network IDs")
+	if !strings.EqualFold(cfg.NetworkID, ownerID) {
+		return errors.New("inconsistent backup network IDs")
 	}
-	for _, author := range cfg.Authors {
-		if author.Seq == 0 {
-			continue
-		}
-		h, err := hex.DecodeString(author.LastOpHash)
-		if err != nil || len(h) != len(oplog.Hash{}) || !replica.HasOp(oplog.Hash(h)) {
-			return errors.New("backup is missing a recorded author operation")
-		}
-	}
-	return nil
+	return verifyReplica(replica, cfg)
 }
 
 // verifyStateKeys checks that a state directory can be used with passphrase:

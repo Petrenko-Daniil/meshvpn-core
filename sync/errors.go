@@ -39,6 +39,8 @@ const (
 	CodePopExpired           = "pop_expired"
 	CodePopInvalid           = "pop_invalid"
 	CodeForbidden            = "forbidden"
+	CodeDeviceRevoked        = "device_revoked"
+	CodeAccessDisabled       = "access_disabled"
 	CodeNotFound             = "not_found"
 	CodePayloadTooLarge      = "payload_too_large"
 	CodeUnsupportedMediaType = "unsupported_media_type"
@@ -94,17 +96,21 @@ var (
 	ErrPopExpired         = &Error{Code: CodePopExpired, HTTPStatus: HTTPStatusUnauthorized}
 	ErrPopInvalid         = &Error{Code: CodePopInvalid, HTTPStatus: HTTPStatusUnauthorized}
 	ErrForbidden          = &Error{Code: CodeForbidden, HTTPStatus: HTTPStatusForbidden}
-	ErrNotFound           = &Error{Code: CodeNotFound, HTTPStatus: HTTPStatusNotFound}
-	ErrPayloadTooLarge    = &Error{Code: CodePayloadTooLarge, HTTPStatus: HTTPStatusPayloadTooLarge}
-	ErrRejected           = &Error{Code: CodeRejected, HTTPStatus: HTTPStatusUnprocessableEntity}
-	ErrRateLimited        = &Error{Code: CodeRateLimited, HTTPStatus: HTTPStatusTooManyRequests}
-	ErrUnavailable        = &Error{Code: CodeUnavailable, HTTPStatus: HTTPStatusServiceUnavailable}
-	ErrBadInteger         = &Error{Code: CodeBadInteger, HTTPStatus: HTTPStatusBadRequest}
-	ErrEmptyBucket        = &Error{Code: CodeEmptyBucket, HTTPStatus: HTTPStatusBadRequest}
-	ErrEmptyFrontier      = &Error{Code: CodeEmptyFrontier, HTTPStatus: HTTPStatusBadRequest}
-	ErrUnknownAuthor      = &Error{Code: CodeUnknownAuthor, HTTPStatus: HTTPStatusUnprocessableEntity}
-	ErrBadSignature       = &Error{Code: CodeBadSignature, HTTPStatus: HTTPStatusUnprocessableEntity}
-	ErrNoCopies           = &Error{Code: CodeNoCopies, HTTPStatus: HTTPStatusBadRequest}
+	// ErrDeviceRevoked and ErrAccessDisabled are answered only to a device
+	// that has proven possession of its key (spec/proto/authority §4.4).
+	ErrDeviceRevoked   = &Error{Code: CodeDeviceRevoked, HTTPStatus: HTTPStatusForbidden}
+	ErrAccessDisabled  = &Error{Code: CodeAccessDisabled, HTTPStatus: HTTPStatusForbidden}
+	ErrNotFound        = &Error{Code: CodeNotFound, HTTPStatus: HTTPStatusNotFound}
+	ErrPayloadTooLarge = &Error{Code: CodePayloadTooLarge, HTTPStatus: HTTPStatusPayloadTooLarge}
+	ErrRejected        = &Error{Code: CodeRejected, HTTPStatus: HTTPStatusUnprocessableEntity}
+	ErrRateLimited     = &Error{Code: CodeRateLimited, HTTPStatus: HTTPStatusTooManyRequests}
+	ErrUnavailable     = &Error{Code: CodeUnavailable, HTTPStatus: HTTPStatusServiceUnavailable}
+	ErrBadInteger      = &Error{Code: CodeBadInteger, HTTPStatus: HTTPStatusBadRequest}
+	ErrEmptyBucket     = &Error{Code: CodeEmptyBucket, HTTPStatus: HTTPStatusBadRequest}
+	ErrEmptyFrontier   = &Error{Code: CodeEmptyFrontier, HTTPStatus: HTTPStatusBadRequest}
+	ErrUnknownAuthor   = &Error{Code: CodeUnknownAuthor, HTTPStatus: HTTPStatusUnprocessableEntity}
+	ErrBadSignature    = &Error{Code: CodeBadSignature, HTTPStatus: HTTPStatusUnprocessableEntity}
+	ErrNoCopies        = &Error{Code: CodeNoCopies, HTTPStatus: HTTPStatusBadRequest}
 )
 
 // Code returns the stable spec error code of err (a sync code, a core/cbor

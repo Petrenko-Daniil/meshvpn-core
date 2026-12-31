@@ -1968,12 +1968,18 @@ func cloneOplogState(src *oplog.State) *oplog.State {
 	for id, slots := range src.RetiredSlots {
 		retired[id] = slices.Clone(slots)
 	}
+	revokedDevices := make(map[string]map[uint64]cbor.RawMessage, len(src.RevokedDevices))
+	for id, fields := range src.RevokedDevices {
+		revokedDevices[id] = cloneRawFields(fields)
+	}
 	return &oplog.State{
 		RetiredSlots: retired,
-		Network:      bytes.Clone(src.Network),
-		Entities:     entities,
-		Revoked:      revoked,
-		Winners:      winners,
+
+		RevokedDevices: revokedDevices,
+		Network:        bytes.Clone(src.Network),
+		Entities:       entities,
+		Revoked:        revoked,
+		Winners:        winners,
 	}
 }
 

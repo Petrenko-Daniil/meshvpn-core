@@ -333,6 +333,10 @@ type State struct {
 	// RetiredSlots records previous credential coordinates by device ID.
 	// Like Winners this is derived from valid ops, outside Encode and Digest.
 	RetiredSlots map[string][]RetiredSlot
+	// RevokedDevices keeps the last registered fields of revoked devices by
+	// device ID, so an authority can recognise one that proves possession of
+	// its key and tell it that it was revoked. Outside Encode and Digest.
+	RevokedDevices map[string]map[uint64]cbor.RawMessage
 }
 
 // RetiredSlot identifies a slot and its highest generation before removal.
@@ -448,6 +452,8 @@ func (e *Evaluator) materialize(acc map[EntityKey]*entityAcc) *State {
 		Revoked:      map[EntityKey]bool{},
 		Winners:      map[EntityKey]map[uint64]FieldWinner{},
 		RetiredSlots: map[string][]RetiredSlot{},
+
+		RevokedDevices: map[string]map[uint64]cbor.RawMessage{},
 	}
 	for k, a := range acc {
 		a.publish(st, k)
@@ -465,6 +471,13 @@ func (a *entityAcc) publish(st *State, k EntityKey) {
 	}
 	if a.revoked {
 		st.Revoked[k] = true
+		if k.Type == EntityDevice && len(a.fields) > 0 {
+			fields := make(map[uint64]cbor.RawMessage, len(a.fields))
+			for f, r := range a.fields {
+				fields[f] = r.value
+			}
+			st.RevokedDevices[k.ID] = fields
+		}
 		return
 	}
 	vis := map[uint64]cbor.RawMessage{}

@@ -24,6 +24,12 @@ func (e *Engine) Observe(ev Event) {
 		e.dialFailed(ev.DialFailed, now)
 	case ev.ProbeResult != nil:
 		e.probeResult(ev.ProbeResult, now)
+	case ev.UDPSilent != nil:
+		// A soft check with the full probe timeout: the dataplane needs the
+		// time to test UDP through the path after its TCP leg answered.
+		if p := e.paths[ev.UDPSilent.Path]; p != nil {
+			e.freezeCheck(p, now.Add(-ev.UDPSilent.Wait), ReasonUDPSilent, true, now)
+		}
 	}
 }
 

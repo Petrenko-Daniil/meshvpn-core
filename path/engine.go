@@ -42,6 +42,7 @@ const (
 	ReasonWarmCheck   ReasonCode = "warm-check"   // periodic deep probe of a warm standby
 	ReasonVerify      ReasonCode = "verify"       // first end-to-end check of a new path
 	ReasonRxGap       ReasonCode = "rx-gap"       // streaming connection went silent
+	ReasonUDPSilent   ReasonCode = "udp-silent"   // application UDP gets no reply
 	ReasonProbeLost   ReasonCode = "probe-lost"   // no probe result within the timeout guard
 	ReasonRecovering  ReasonCode = "recovering"   // probe of a failed path succeeded
 	ReasonStableWait  ReasonCode = "stable-check" // deep probe at the end of the recovery window

@@ -152,3 +152,27 @@ func TestTraceLimitsRepeatedSuppressedFreezeChecks(t *testing.T) {
 		t.Fatal("skipped repeats are not counted")
 	}
 }
+
+// Unanswered application UDP asks for a deep probe with the full timeout and
+// does not move the path by itself.
+func TestUDPSilentAsksForAProbe(t *testing.T) {
+	e, clk := newEng(t)
+	verifyAll(t, e)
+	mustRoute(t, e, "A")
+	clk.Advance(6 * time.Second)
+	e.Observe(Event{UDPSilent: &UDPSilent{Path: "A", Wait: 5 * time.Second}})
+	if st, _ := e.State("A"); st != Healthy {
+		t.Fatalf("state = %v", st)
+	}
+	_, _ = e.DrainTrace()
+	var probe *Action
+	for _, a := range e.Tick() {
+		if a.Kind == ActProbe && a.Path == "A" {
+			probe = &a
+		}
+	}
+	if probe == nil || probe.Probe.Kind != ProbeDeep || probe.Reason != ReasonUDPSilent ||
+		probe.Probe.Timeout != DefaultConfig().ProbeTimeout {
+		t.Fatalf("probe = %+v", probe)
+	}
+}

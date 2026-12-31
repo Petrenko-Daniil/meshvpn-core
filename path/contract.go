@@ -220,6 +220,15 @@ type Event struct {
 	ConnClosed  *ConnClosed
 	DialFailed  *DialFailed
 	ProbeResult *ProbeResult
+	UDPSilent   *UDPSilent
+}
+
+// UDPSilent reports that the application UDP flows of Path kept sending for
+// Wait without one packet back. UDP flows are not tracked connections: many
+// never get a reply on a working path, so this only asks for a check.
+type UDPSilent struct {
+	Path PathID
+	Wait time.Duration
 }
 
 // ConnOpened reports that a connection was established over Path (after the dial).

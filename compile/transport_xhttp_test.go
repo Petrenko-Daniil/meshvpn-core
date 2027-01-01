@@ -42,3 +42,24 @@ func TestServerParamsXHTTPModeSkip(t *testing.T) {
 		}
 	}
 }
+
+// An omitted path defaults to "/"; a malformed one skips only that endpoint.
+func TestServerParamsXHTTPPath(t *testing.T) {
+	n := &Node{Reality: &RealityPub{PublicKey: make([]byte, 32), ShortIDs: [][]byte{{1, 2}}}}
+	base := map[string]bundle.Scalar{
+		ParamSecurity: bundle.Text("reality"),
+		ParamSNI:      bundle.Text("www.example.com"),
+		ParamNetwork:  bundle.Text("xhttp"),
+		ParamMode:     bundle.Text(string(node.XHTTPPacketUp)),
+	}
+	tp, err := serverParams(n, node.XHTTP, base)
+	if err != nil || tp.XHTTP == nil || tp.XHTTP.Path != "/" {
+		t.Fatalf("omitted path: XHTTP = %+v, err = %v", tp.XHTTP, err)
+	}
+	for _, bad := range []string{"x", "/a b", "/a?q", "/a\x00"} {
+		base[ParamPath] = bundle.Text(bad)
+		if _, err := serverParams(n, node.XHTTP, base); !errors.Is(err, errSkip) {
+			t.Fatalf("path %q: err = %v, want errSkip", bad, err)
+		}
+	}
+}

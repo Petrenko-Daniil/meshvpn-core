@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"unicode"
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/creds"
@@ -289,7 +290,15 @@ func serverParams(n *Node, kind node.TransportKind, params map[string]bundle.Sca
 				// One bad profile must not invalidate the whole DesiredNode.
 				return tp, fmt.Errorf("%w: xhttp mode %q unknown", errSkip, mode)
 			}
-			tp.XHTTP = &node.XHTTPParams{Path: text(params, ParamPath), Mode: mode}
+			path := text(params, ParamPath)
+			if path == "" {
+				path = "/" // same default as the client (spec/bundle)
+			}
+			// Mirrors node.validXHTTP: a malformed path skips this endpoint only.
+			if !strings.HasPrefix(path, "/") || len(path) > 256 || strings.ContainsAny(path, " ?#") || strings.ContainsFunc(path, unicode.IsControl) {
+				return tp, fmt.Errorf("%w: xhttp path is malformed", errSkip)
+			}
+			tp.XHTTP = &node.XHTTPParams{Path: path, Mode: mode}
 		}
 	case node.Hysteria2:
 		if n.Hysteria2 == nil {

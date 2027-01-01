@@ -300,6 +300,21 @@ const CauseNoConn = "no-conn"
 // probe target answered while nothing beyond the exit did.
 const CauseNoEgress = "no-egress"
 
+// Closed, address-free probe failure stage codes (spec/telemetry/README.md).
+// They use hyphens only (never underscores) so deployed authorities accept
+// them unchanged. Path-state logic treats all of them identically to any
+// other non-OK failure except CauseNoConn and CauseNoEgress.
+const (
+	CauseTCPTimeout       = "tcp-timeout"
+	CauseTCPRefused       = "tcp-refused"
+	CauseTCPReset         = "tcp-reset"
+	CauseHandshakeTimeout = "handshake-timeout"
+	CauseHandshakeFailed  = "handshake-failed"
+	CauseNoResponse       = "no-response"
+	CauseCutAfter16KB     = "cut-after-16kb"
+	CauseUnexpectedEOF    = "unexpected-eof"
+)
+
 // ErrUnsupported is returned by Dataplane.Migrate until milestone D.
 var ErrUnsupported = errors.New("path: operation not supported by this dataplane")
 

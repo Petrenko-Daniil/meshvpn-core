@@ -11,7 +11,13 @@ const (
 	mobileTCPStallFloor    = 4 * time.Second
 	mobileFreezeProbeAfter = 1500 * time.Millisecond
 	mobileConfirmMin       = 3 * time.Second
-	mobileRecoverWindow    = 30 * time.Second
+	// A fresh TCP + TLS/Reality handshake + HTTP request on a high-latency
+	// lossy mobile link (~524 ms RTT) needs 3-4 RTT with zero loss and
+	// 2.6-5.2 s with a single lost packet; the default 3 s ProbeTimeout
+	// both capped ConfirmMin and cut off fresh handshakes. Kept-connection
+	// confirm probes stay clamped at confirmTimeout (3 s on ~60 ms links).
+	mobileProbeTimeout  = 6 * time.Second
+	mobileRecoverWindow = 30 * time.Second
 	// Probes that sat through a pause must not read as a slower path.
 	mobileLatencyHold     = 20 * time.Second
 	mobileLatencyMinDelta = 600 * time.Millisecond
@@ -24,6 +30,7 @@ func (c Config) Mobile() Config {
 	c.RxGapTimeout = max(c.RxGapTimeout, mobileStallTimeout)
 	c.TCPStallFloor = max(c.TCPStallFloor, mobileTCPStallFloor)
 	c.FreezeProbeAfter = max(c.FreezeProbeAfter, mobileFreezeProbeAfter)
+	c.ProbeTimeout = max(c.ProbeTimeout, mobileProbeTimeout)
 	c.ConfirmMin = min(max(c.ConfirmMin, mobileConfirmMin), c.ProbeTimeout)
 	c.RecoverWindow = max(c.RecoverWindow, mobileRecoverWindow)
 	c.LatencyHold = max(c.LatencyHold, mobileLatencyHold)

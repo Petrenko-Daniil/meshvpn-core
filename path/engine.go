@@ -173,6 +173,7 @@ type pathState struct {
 	// egressDead: nothing answered beyond the exit (CauseNoEgress) and no
 	// egress probe has passed since; flightEgress: the probe in flight is one.
 	egressDead, flightEgress bool
+	egressFails              uint8
 
 	probeWant     bool
 	probeKind     ProbeKind

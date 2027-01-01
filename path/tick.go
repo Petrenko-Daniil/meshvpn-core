@@ -142,6 +142,9 @@ func (e *Engine) timers(p *pathState, active bool, now time.Time) {
 			e.endSlow(p) // no slow dial for the window: the episode is over
 		}
 		switch {
+		case p.egressFails > 0 && now.Sub(p.lastProbe) >= e.cfg.ProbeInterval:
+			// Confirm an egress miss, spaced in time from the first one.
+			e.wantProbe(p, ProbeDeep, ReasonProbeFailed)
 		case !p.slowSince.IsZero() && !p.slowProbed:
 			// The episode's handshake probe could not start yet (another
 			// probe was in flight).
@@ -288,7 +291,7 @@ func (e *Engine) issueProbe(p *pathState, active bool, now time.Time) (Action, b
 			p.slowProbeAt = now
 		}
 	}
-	spec.Egress = spec.Kind == ProbeDeep && (p.egressDead || unanswered(p.probeReason))
+	spec.Egress = spec.Kind == ProbeDeep && (p.egressFails > 0 || unanswered(p.probeReason))
 	p.flightEgress = spec.Egress
 	e.probeSeq++
 	spec.ID = e.probeSeq

@@ -204,9 +204,85 @@ func TestUnansweredTrafficAsksForEgress(t *testing.T) {
 		e.Observe(Event{ProbeResult: &ProbeResult{Probe: a.Probe.ID, Path: "A", Kind: ProbeDeep, Cause: CauseNoEgress}})
 	}
 	fail(egressProbe())
-	mustState(t, e, "A", Failed) // the stall and the failed probe agree
-	clk.Advance(5 * time.Second)
-	again := egressProbe() // retries keep looking beyond the exit
+	mustState(t, e, "A", Healthy) // one resolver miss is not confirmation
+	clk.Advance(e.cfg.ProbeInterval)
+	fail(egressProbe()) // the spaced retry
+	// The stall is still there: the next sample confirms the freeze.
+	e.Observe(Event{ConnSample: &ConnSample{Conn: 1, Path: "A", TxBytes: 100, PendingSince: sent}})
+	mustState(t, e, "A", Failed)
+	clk.Advance(e.cfg.ProbeInterval)
+	again := egressProbe()
 	e.Observe(Event{ProbeResult: &ProbeResult{Probe: again.Probe.ID, Path: "A", Kind: ProbeDeep, OK: true, RTT: 100 * time.Millisecond}})
+	mustState(t, e, "A", Recovering)
+}
+
+// missEgress stalls a connection on A and fails n egress probes in a row.
+func missEgress(t *testing.T, n int) (*Engine, func(time.Duration), func(bool) ProbeSpec, func(uint64)) {
+	t.Helper()
+	e, clk := newEng(t)
+	verifyAll(t, e)
+	opened(e, 1, "A")
+	sent := clk.T()
+	clk.Advance(2 * time.Second)
+	e.Observe(Event{ConnSample: &ConnSample{Conn: 1, Path: "A", TxBytes: 100, PendingSince: sent}})
+	// probe answers the next probe of A: the sink passes, egress as told.
+	probe := func(egressOK bool) ProbeSpec {
+		t.Helper()
+		for _, a := range e.Tick() {
+			if a.Kind != ActProbe || a.Path != "A" {
+				continue
+			}
+			res := &ProbeResult{Probe: a.Probe.ID, Path: "A", Kind: a.Probe.Kind, OK: true, RTT: 100 * time.Millisecond}
+			if a.Probe.Egress && !egressOK {
+				res.OK, res.Cause = false, CauseNoEgress
+			}
+			e.Observe(Event{ProbeResult: res})
+			return a.Probe
+		}
+		t.Fatal("no probe")
+		return ProbeSpec{}
+	}
+	app := func(rx uint64) {
+		e.Observe(Event{ConnSample: &ConnSample{Conn: 1, Path: "A", TxBytes: 100, RxBytes: rx, LastRx: clk.T()}})
+	}
+	for i := range n {
+		if i > 0 {
+			clk.Advance(e.cfg.ProbeInterval)
+		}
+		probe(false)
+	}
+	return e, func(d time.Duration) { clk.Advance(d) }, probe, app
+}
+
+func TestSingleEgressMissKeepsPathHealthy(t *testing.T) {
+	e, advance, probe, _ := missEgress(t, 1)
+	mustState(t, e, "A", Healthy)
+	advance(e.cfg.ProbeInterval)
+	if s := probe(true); !s.Egress || s.Kind != ProbeDeep {
+		t.Fatalf("retry = %+v, want a deep egress probe", s)
+	}
+	mustState(t, e, "A", Healthy)
+}
+
+// The sink answering must not hide a tunnel that carries nothing further.
+func TestDeadEgressIsNotRevivedByProbesWithoutIt(t *testing.T) {
+	e, advance, probe, _ := missEgress(t, 3)
+	for range 5 {
+		advance(time.Minute)
+		if s := probe(false); !s.Egress {
+			t.Fatalf("probe = %+v, want egress", s)
+		}
+		mustState(t, e, "A", Failed)
+	}
+}
+
+func TestAppTrafficClearsEgressSuspicion(t *testing.T) {
+	e, advance, probe, app := missEgress(t, 3)
+	mustState(t, e, "A", Failed)
+	app(uint64(e.cfg.DeepBytes))
+	advance(time.Minute)
+	if s := probe(false); s.Kind != ProbeLight {
+		t.Fatalf("probe = %+v, want light", s)
+	}
 	mustState(t, e, "A", Recovering)
 }

@@ -189,6 +189,11 @@ func (e *Engine) connSample(c *ConnSample, now time.Time) {
 	pendingSince := e.adjustTime(c.PendingSince, now)
 	if c.RxBytes >= uint64(e.cfg.DeepBytes) && lastRx.After(p.lastProgress) {
 		p.lastProgress = lastRx
+		if p.egressFails > 0 {
+			// Application traffic answering outweighs the resolver check.
+			// A needDeep of a real freeze (no egress miss) stays.
+			p.egressFails, p.egressDead, p.needDeep = 0, false, false
+		}
 	}
 	if !pendingSince.IsZero() {
 		wait := now.Sub(pendingSince)
@@ -283,6 +288,9 @@ func (e *Engine) freezeCheck(p *pathState, onset time.Time, why ReasonCode, soft
 	switch {
 	case p.state == Failed:
 		emit("suppressed: failed")
+		return
+	case p.egressFails > 0 && p.state == Healthy:
+		emit("suppressed: egress retry pending")
 		return
 	case !p.lastDeepStart.Before(onset):
 		emit("suppressed: deep passed after onset")
@@ -532,9 +540,15 @@ func (e *Engine) probeResult(r *ProbeResult, now time.Time) {
 	}
 	switch {
 	case r.Cause == CauseNoEgress:
-		p.egressDead = true
+		p.egressFails = min(p.egressFails+1, 2)
+		p.egressDead = p.egressFails >= 2
+		if !p.egressDead && p.state != Failed {
+			// A resolver may just not answer: one miss changes nothing,
+			// the timers look again.
+			return
+		}
 	case r.OK && p.flightEgress:
-		p.egressDead = false
+		p.egressFails, p.egressDead = 0, false
 	}
 	if !r.OK {
 		if kind == ProbeDeep {

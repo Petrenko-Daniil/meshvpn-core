@@ -170,6 +170,9 @@ type pathState struct {
 	// failed deep probe). A light probe passes a volume freeze, so only a
 	// deep probe may confirm, revive or heal the path until one succeeds.
 	needDeep bool
+	// egressDead: nothing answered beyond the exit (CauseNoEgress) and no
+	// egress probe has passed since; flightEgress: the probe in flight is one.
+	egressDead, flightEgress bool
 
 	probeWant     bool
 	probeKind     ProbeKind

@@ -530,6 +530,12 @@ func (e *Engine) probeResult(r *ProbeResult, now time.Time) {
 	if !r.OK && (p.state == Recovering || p.state == Healthy) && p.since.After(started) {
 		return // fresher evidence (a dial) revived the path after the probe started
 	}
+	switch {
+	case r.Cause == CauseNoEgress:
+		p.egressDead = true
+	case r.OK && p.flightEgress:
+		p.egressDead = false
+	}
 	if !r.OK {
 		if kind == ProbeDeep {
 			p.needDeep = true

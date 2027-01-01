@@ -207,6 +207,12 @@ type ProbeSpec struct {
 	// handshake when the handshake is what it tests (dial-failed,
 	// dial-slow).
 	NewHandshake bool
+	// Egress asks a deep probe to also get an answer from beyond the exit.
+	// The probe target lives on the exit itself, so a path whose exit cannot
+	// reach the internet (or that silently drops the application's traffic
+	// behind it) passes every other check. The kernel sets it when
+	// application traffic goes unanswered, and until the path passes it.
+	Egress bool
 }
 
 // Event is an observation from the dataplane. Exactly one pointer field is
@@ -289,6 +295,10 @@ type ProbeResult struct {
 // when no connection to the entry is open: the probe fails at once without
 // touching the network, and the kernel does not count it against the path.
 const CauseNoConn = "no-conn"
+
+// CauseNoEgress is the ProbeResult.Cause of a probe with Egress set whose
+// probe target answered while nothing beyond the exit did.
+const CauseNoEgress = "no-egress"
 
 // ErrUnsupported is returned by Dataplane.Migrate until milestone D.
 var ErrUnsupported = errors.New("path: operation not supported by this dataplane")

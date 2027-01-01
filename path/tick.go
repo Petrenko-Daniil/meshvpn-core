@@ -288,6 +288,8 @@ func (e *Engine) issueProbe(p *pathState, active bool, now time.Time) (Action, b
 			p.slowProbeAt = now
 		}
 	}
+	spec.Egress = spec.Kind == ProbeDeep && (p.egressDead || unanswered(p.probeReason))
+	p.flightEgress = spec.Egress
 	e.probeSeq++
 	spec.ID = e.probeSeq
 	p.probeWant = false
@@ -316,6 +318,12 @@ func (e *Engine) issueProbe(p *pathState, active bool, now time.Time) (Action, b
 		},
 	})
 	return Action{Kind: ActProbe, Path: p.spec.ID, Probe: spec, Reason: p.probeReason}, true
+}
+
+// unanswered reports a suspicion raised by application traffic that got no
+// answer.
+func unanswered(why ReasonCode) bool {
+	return why == ReasonStall || why == ReasonRxGap || why == ReasonUDPSilent
 }
 
 // handshakeReason reports whether a probe with this reason tests the

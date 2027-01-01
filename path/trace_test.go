@@ -176,3 +176,37 @@ func TestUDPSilentAsksForAProbe(t *testing.T) {
 		t.Fatalf("probe = %+v", probe)
 	}
 }
+
+// A stalled connection on a path whose probe target still answers: the probe
+// must look beyond the exit, and the path stays down until something there
+// answers again.
+func TestUnansweredTrafficAsksForEgress(t *testing.T) {
+	e, clk := newEng(t)
+	verifyAll(t, e)
+	opened(e, 1, "A")
+	sent := clk.T()
+	clk.Advance(2 * time.Second)
+	e.Observe(Event{ConnSample: &ConnSample{Conn: 1, Path: "A", TxBytes: 100, PendingSince: sent}})
+	egressProbe := func() Action {
+		t.Helper()
+		for _, a := range e.Tick() {
+			if a.Kind == ActProbe && a.Path == "A" {
+				if !a.Probe.Egress || a.Probe.Kind != ProbeDeep {
+					t.Fatalf("probe = %+v, want a deep egress probe", a)
+				}
+				return a
+			}
+		}
+		t.Fatal("no probe")
+		return Action{}
+	}
+	fail := func(a Action) {
+		e.Observe(Event{ProbeResult: &ProbeResult{Probe: a.Probe.ID, Path: "A", Kind: ProbeDeep, Cause: CauseNoEgress}})
+	}
+	fail(egressProbe())
+	mustState(t, e, "A", Failed) // the stall and the failed probe agree
+	clk.Advance(5 * time.Second)
+	again := egressProbe() // retries keep looking beyond the exit
+	e.Observe(Event{ProbeResult: &ProbeResult{Probe: again.Probe.ID, Path: "A", Kind: ProbeDeep, OK: true, RTT: 100 * time.Millisecond}})
+	mustState(t, e, "A", Recovering)
+}

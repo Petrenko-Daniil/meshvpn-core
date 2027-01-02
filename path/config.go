@@ -99,9 +99,16 @@ type Config struct {
 	// with ±ProbeJitter.
 	FailedBackoffMin, FailedBackoffMax time.Duration
 	ProbeJitter                        float64
+	// StrandedProbeInterval caps the gap between probes of a failed path
+	// while no path is proven (healthy, verified, uncorrelated): there is
+	// nothing to fall back on, and the network coming back must be noticed
+	// within seconds rather than after FailedBackoffMax. The handshake
+	// budget (NewTLSInterval) still applies.
+	StrandedProbeInterval time.Duration
 
 	// RecoverWindow: a recovering path becomes healthy after this long and
-	// one more successful deep probe. Doubles with each failure of the path
+	// one more successful deep probe; with no proven path to hold it back
+	// for, the deep probe alone is enough. Doubles with each failure of the path
 	// (hold-down, route-flap damping) up to RecoverWindowMax; the failure
 	// count is forgotten after FlapForget of continuous health.
 	RecoverWindow, RecoverWindowMax time.Duration
@@ -182,6 +189,7 @@ func DefaultConfig() Config {
 		WarmDeepInterval:      10 * time.Minute,
 		FailedBackoffMin:      time.Second,
 		FailedBackoffMax:      2 * time.Minute,
+		StrandedProbeInterval: 5 * time.Second,
 		ProbeJitter:           0.3,
 		RecoverWindow:         10 * time.Second,
 		RecoverWindowMax:      10 * time.Minute,

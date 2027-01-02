@@ -173,7 +173,7 @@ func (e *Engine) timers(p *pathState, active bool, now time.Time) {
 			e.wantProbe(p, e.confirmKind(p), p.reason)
 		}
 	case Failed:
-		if !now.Before(p.nextProbe) {
+		if !now.Before(p.nextProbe) || (e.stranded() && now.Sub(p.lastProbe) >= e.cfg.StrandedProbeInterval) {
 			why := ReasonProbeFailed
 			if p.reason == ReasonDialFailed {
 				why = ReasonDialFailed // keeps the probe on a new handshake
@@ -181,7 +181,7 @@ func (e *Engine) timers(p *pathState, active bool, now time.Time) {
 			e.wantProbe(p, e.confirmKind(p), why)
 		}
 	case Recovering:
-		if !now.Before(p.recoverUntil) {
+		if !now.Before(p.recoverUntil) || (e.stranded() && now.Sub(p.lastProbe) >= e.cfg.ProbeInterval) {
 			e.wantProbe(p, ProbeDeep, ReasonStableWait)
 		}
 	}

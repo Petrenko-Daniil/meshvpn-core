@@ -481,6 +481,29 @@ func rank(p *pathState) int {
 	return 5
 }
 
+// stranded reports whether no path is proven: none is healthy, verified and
+// outside the failure domains of a down one. Holding a path back then
+// protects nothing and only prolongs an outage.
+func (e *Engine) stranded() bool {
+	e.correlate()
+	for _, id := range e.order {
+		if rank(e.paths[id]) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// retryFailed makes every failed path due for a probe: a probe just
+// answered after an outage, so their backoffs date from a dead network.
+func (e *Engine) retryFailed(now time.Time) {
+	for _, id := range e.order {
+		if p := e.paths[id]; p.state == Failed {
+			p.backoffStep, p.nextProbe = 0, now
+		}
+	}
+}
+
 // indicts reports whether a down path makes its siblings suspect: it left
 // healthy for a data-plane or dial reason (not a latency regression).
 func indicts(p *pathState) bool {

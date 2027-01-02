@@ -601,10 +601,18 @@ func (e *Engine) probeResult(r *ProbeResult, now time.Time) {
 		}
 		e.move(p, Healthy, ReasonRecovered, "confirming probe succeeded", now)
 	case Failed:
+		stranded := e.stranded()
 		e.move(p, Recovering, ReasonRecovering, "probe succeeded", now)
+		if stranded {
+			e.retryFailed(now)
+		}
 	case Recovering:
-		if kind == ProbeDeep && !now.Before(p.recoverUntil) {
+		switch {
+		case kind != ProbeDeep:
+		case !now.Before(p.recoverUntil):
 			e.move(p, Healthy, ReasonRecovered, "stable for the recovery window", now)
+		case e.stranded():
+			e.move(p, Healthy, ReasonRecovered, "no proven path to wait for", now)
 		}
 	}
 }

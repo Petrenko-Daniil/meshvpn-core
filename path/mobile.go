@@ -18,6 +18,10 @@ const (
 	// confirm probes stay clamped at confirmTimeout (3 s on ~60 ms links).
 	mobileProbeTimeout  = 6 * time.Second
 	mobileRecoverWindow = 30 * time.Second
+	// A TCP + TLS/Reality dial needs 3 RTT and more: at the 1-3 s RTT of a
+	// weak signal the default 3 s failed nearly every dial and with it the
+	// path (field data: almost every mobile dial failure was this timeout).
+	mobileDialTimeout = 8 * time.Second
 	// Probes that sat through a pause must not read as a slower path.
 	mobileLatencyHold     = 20 * time.Second
 	mobileLatencyMinDelta = 600 * time.Millisecond
@@ -26,6 +30,7 @@ const (
 // Mobile is c with the thresholds of the mobile profile; a value already
 // above them stays.
 func (c Config) Mobile() Config {
+	c.DialTimeout = max(c.DialTimeout, mobileDialTimeout)
 	c.StallTimeout = max(c.StallTimeout, mobileStallTimeout)
 	c.RxGapTimeout = max(c.RxGapTimeout, mobileStallTimeout)
 	c.TCPStallFloor = max(c.TCPStallFloor, mobileTCPStallFloor)

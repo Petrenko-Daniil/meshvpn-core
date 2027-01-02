@@ -256,14 +256,17 @@ type tlsBudget struct {
 // goroutines, no I/O, time only from Clock. It is not safe for concurrent
 // use; the agent loop serialises calls.
 type Engine struct {
-	cfg   Config
-	base  Config // cfg without the mobile profile (SetMobile)
-	clock Clock
-	rnd   Rand
+	cfg       Config
+	base      Config // cfg without the mobile profile (SetMobile)
+	mobileSet bool
+	mobile    bool
+	clock     Clock
+	rnd       Rand
 
-	hasNow  bool
-	lastRaw int64
-	mono    int64
+	hasNow        bool
+	lastRaw       int64
+	mono          int64
+	strandedSince time.Time
 
 	order []PathID
 	paths map[PathID]*pathState
@@ -425,6 +428,7 @@ func (e *Engine) SetPaths(cands []Candidate) {
 		}
 	}
 	e.paths = keep
+	e.strandedSince = time.Time{}
 	e.pruneTLS(now)
 	for _, key := range []string{keyTCP, keyUDP} {
 		if cur, ok := e.primary[key]; ok && e.paths[cur] == nil {
@@ -481,17 +485,92 @@ func rank(p *pathState) int {
 	return 5
 }
 
-// stranded reports whether no path is proven: none is healthy, verified and
-// outside the failure domains of a down one. Holding a path back then
-// protects nothing and only prolongs an outage.
-func (e *Engine) stranded() bool {
-	e.correlate()
+// strandedCorrelated reports whether no path is proven, assuming correlate()
+// has already run for the current path states.
+func (e *Engine) strandedCorrelated() bool {
 	for _, id := range e.order {
 		if rank(e.paths[id]) == 0 {
 			return false
 		}
 	}
 	return true
+}
+
+// stranded reports whether no path is proven: none is healthy, verified and
+// outside the failure domains of a down one. Holding a path back then
+// protects nothing and only prolongs an outage.
+func (e *Engine) stranded() bool {
+	e.correlate()
+	return e.strandedCorrelated()
+}
+
+// updateStranded updates strandedSince for the already-correlated path states
+// and reports whether the engine is currently stranded with candidate paths.
+func (e *Engine) updateStranded(now time.Time) bool {
+	if len(e.order) == 0 || !e.strandedCorrelated() {
+		e.strandedSince = time.Time{}
+		return false
+	}
+	if e.strandedSince.IsZero() {
+		e.strandedSince = now
+	}
+	return true
+}
+
+// strandedAt recomputes correlation and updates strandedSince.
+func (e *Engine) strandedAt(now time.Time) bool {
+	if len(e.order) == 0 {
+		e.strandedSince = time.Time{}
+		return false
+	}
+	e.correlate()
+	return e.updateStranded(now)
+}
+
+// strandedInterval returns the current cap on the gap between probes of a
+// failed path while stranded: StrandedProbeInterval for the first
+// StrandedFastWindow, then doubling gradually up to StrandedProbeMax.
+func (e *Engine) strandedInterval(now time.Time) time.Duration {
+	base := e.cfg.StrandedProbeInterval
+	if base <= 0 {
+		return 0
+	}
+	limit := max(e.cfg.StrandedProbeMax, base)
+	if e.strandedSince.IsZero() || limit <= base {
+		return base
+	}
+	elapsed := now.Sub(e.strandedSince)
+	fast := max(e.cfg.StrandedFastWindow, 0)
+	if elapsed < fast {
+		return base
+	}
+	d := base
+	rem := elapsed - fast
+	for d < limit && rem >= 0 {
+		if d > limit/2 {
+			return limit
+		}
+		d *= 2
+		rem -= d
+	}
+	return d
+}
+
+func (e *Engine) strandedDue(p *pathState, now time.Time) bool {
+	gap := e.strandedInterval(now)
+	return gap > 0 && now.Sub(p.lastProbe) >= gap
+}
+
+// Wake tells the kernel that the device woke (screen on, host resume) or the
+// user requested a reconnect. While no path is proven, it resets the stranded
+// probe backoff so failed paths are retried at the fast pace immediately.
+// When a proven path exists it is a no-op.
+func (e *Engine) Wake() {
+	now := e.now()
+	e.strandedSince = time.Time{}
+	if len(e.order) > 0 && e.stranded() {
+		e.retryFailed(now)
+	}
 }
 
 // retryFailed makes every failed path due for a probe: a probe just

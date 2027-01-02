@@ -44,11 +44,21 @@ func (c Config) Mobile() Config {
 }
 
 // SetMobile switches the engine between the timing of a mobile network and
-// the configured one. Path states are kept.
+// the configured one. Path states are kept. Switching between profiles while
+// stranded resets the stranded probe backoff so the new network is probed at
+// the fast pace immediately.
 func (e *Engine) SetMobile(on bool) {
+	changed := !e.mobileSet || e.mobile != on
+	e.mobileSet, e.mobile = true, on
 	if on {
 		e.cfg = e.base.Mobile()
-		return
+	} else {
+		e.cfg = e.base
 	}
-	e.cfg = e.base
+	if changed {
+		e.strandedSince = time.Time{}
+		if len(e.order) > 0 && e.stranded() {
+			e.retryFailed(e.now())
+		}
+	}
 }

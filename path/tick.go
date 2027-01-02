@@ -15,6 +15,7 @@ func (e *Engine) Tick() []Action {
 	now := e.now()
 	var out []Action
 	e.correlate()
+	stranded := e.updateStranded(now)
 	counts := e.connCounts()
 	for _, id := range e.order {
 		p := e.paths[id]
@@ -23,7 +24,9 @@ func (e *Engine) Tick() []Action {
 			out = e.closeActions(out, p, e.connsOf(id))
 		}
 		active := counts[id] > 0
-		e.timers(p, active, now)
+		if e.timers(p, active, stranded, now) {
+			stranded = e.strandedAt(now)
+		}
 	}
 	if e.wantExplore {
 		// Deferred from move() (meshvpn#33): now that timers() has assigned
@@ -111,8 +114,10 @@ func (e *Engine) closeActions(out []Action, p *pathState, ids []ConnID) []Action
 	return out
 }
 
-// timers decides which periodic probe a path wants now.
-func (e *Engine) timers(p *pathState, active bool, now time.Time) {
+// timers decides which periodic probe a path wants now. It reports whether a
+// lost probe transitioned state and may have changed strandedness.
+func (e *Engine) timers(p *pathState, active, stranded bool, now time.Time) bool {
+	changed := false
 	if p.probeInFlight && now.Sub(p.probeStarted) > 2*e.cfg.ProbeTimeout {
 		tls := p.probeTLS
 		e.probeDone(p)
@@ -129,9 +134,11 @@ func (e *Engine) timers(p *pathState, active bool, now time.Time) {
 			},
 		})
 		e.probeFailed(p, ReasonProbeLost, "no result", now)
+		changed = true
+		stranded = e.strandedAt(now)
 	}
 	if p.probeInFlight || p.probeWant {
-		return
+		return changed
 	}
 	switch p.state {
 	case Healthy:
@@ -173,7 +180,7 @@ func (e *Engine) timers(p *pathState, active bool, now time.Time) {
 			e.wantProbe(p, e.confirmKind(p), p.reason)
 		}
 	case Failed:
-		if !now.Before(p.nextProbe) || (e.stranded() && now.Sub(p.lastProbe) >= e.cfg.StrandedProbeInterval) {
+		if !now.Before(p.nextProbe) || (stranded && e.strandedDue(p, now)) {
 			why := ReasonProbeFailed
 			if p.reason == ReasonDialFailed {
 				why = ReasonDialFailed // keeps the probe on a new handshake
@@ -181,10 +188,11 @@ func (e *Engine) timers(p *pathState, active bool, now time.Time) {
 			e.wantProbe(p, e.confirmKind(p), why)
 		}
 	case Recovering:
-		if !now.Before(p.recoverUntil) || (e.stranded() && now.Sub(p.lastProbe) >= e.cfg.ProbeInterval) {
+		if !now.Before(p.recoverUntil) || (stranded && now.Sub(p.lastProbe) >= e.cfg.ProbeInterval) {
 			e.wantProbe(p, ProbeDeep, ReasonStableWait)
 		}
 	}
+	return changed
 }
 
 // confirmKind is the probe kind that may confirm or revive a path.

@@ -102,9 +102,15 @@ type Config struct {
 	// StrandedProbeInterval caps the gap between probes of a failed path
 	// while no path is proven (healthy, verified, uncorrelated): there is
 	// nothing to fall back on, and the network coming back must be noticed
-	// within seconds rather than after FailedBackoffMax. The handshake
-	// budget (NewTLSInterval) still applies.
+	// within seconds rather than after FailedBackoffMax. During a long
+	// total outage (past StrandedFastWindow without a proven path), the
+	// cap doubles gradually up to StrandedProbeMax to spare battery, and
+	// resets to StrandedProbeInterval on a successful probe or dial, a
+	// network/path change, or Wake. The handshake budget (NewTLSInterval)
+	// and FailedBackoffMax still apply.
 	StrandedProbeInterval time.Duration
+	StrandedFastWindow    time.Duration
+	StrandedProbeMax      time.Duration
 
 	// RecoverWindow: a recovering path becomes healthy after this long and
 	// one more successful deep probe; with no proven path to hold it back
@@ -190,6 +196,8 @@ func DefaultConfig() Config {
 		FailedBackoffMin:      time.Second,
 		FailedBackoffMax:      2 * time.Minute,
 		StrandedProbeInterval: 5 * time.Second,
+		StrandedFastWindow:    2 * time.Minute,
+		StrandedProbeMax:      time.Minute,
 		ProbeJitter:           0.3,
 		RecoverWindow:         10 * time.Second,
 		RecoverWindowMax:      10 * time.Minute,

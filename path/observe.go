@@ -52,10 +52,15 @@ func (e *Engine) connOpened(c *ConnOpened, now time.Time) {
 		e.endSlow(p) // the path completed a dial of its own: handshakes work
 	}
 	p.lastActive = now
+	e.strandedSince = time.Time{}
 	if p.state == Failed && !p.needDeep {
 		// A handshake passes a volume freeze: after a data-plane failure
 		// only a deep probe may revive the path.
+		stranded := e.stranded()
 		e.move(p, Recovering, ReasonRecovered, "dial succeeded", now)
+		if stranded {
+			e.retryFailed(now)
+		}
 	}
 	if c.Hedged && known && r.path != c.Path {
 		if q := e.paths[r.path]; q != nil && (q.state == Healthy || q.state == Recovering) {
@@ -594,6 +599,7 @@ func (e *Engine) probeResult(r *ProbeResult, now time.Time) {
 		return // a light probe says nothing about a data-plane failure
 	}
 	p.backoffStep = 0
+	e.strandedSince = time.Time{}
 	switch p.state {
 	case Suspect:
 		if p.reason == ReasonLatency && e.regressed(p) {
@@ -719,6 +725,7 @@ func (e *Engine) move(p *pathState, to State, why ReasonCode, detail string, now
 			p.tlsFailAt = time.Time{}
 		}
 	}
+	e.strandedAt(now)
 }
 
 // triggerExploreProbes requests a deep probe of every other idle healthy

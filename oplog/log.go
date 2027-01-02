@@ -19,6 +19,7 @@ const StatusOK = "ok"
 // scopes maps (entity type, action) to the scope it needs (README §5).
 var scopes = map[[2]uint8]string{
 	{EntityNetwork, ActionPut}:                "network:write",
+	{EntityAuthorityList, ActionPut}:          "network:write",
 	{EntityNode, ActionPut}:                   "nodes:write",
 	{EntityNode, ActionTombstone}:             "nodes:write",
 	{EntityNode, ActionRevoke}:                "nodes:revoke",
@@ -173,40 +174,9 @@ func (e *Evaluator) Status(op *Op) string {
 }
 
 func (e *Evaluator) check(op *Op, h Hash, stack map[Hash]bool) string {
-	netID, _ := e.chain.NetworkID()
-	if !bytes.Equal(op.Network, netID[:]) {
-		return "wrong_network"
-	}
-	if op.Delegation != nil {
-		return "unsupported_delegation"
-	}
-	th := chain.Hash(op.TrustHead)
-	kid := chain.KeyID(op.Author.Key)
-	status := e.chain.SignerStatus(th, kid)
-	if status == chain.StatusUnknownTrustHead {
-		return "unknown_trust_head"
-	}
-	st, _ := e.chain.State(th)
-	kd, ok := st.Key(kid)
-	if !ok {
-		return "not_authorized"
-	}
-	if !e.signed(op, h, kid, kd) {
-		return "bad_signature"
-	}
-	if status == chain.StatusRevokedFull {
-		return "author_revoked"
-	}
-	if kd.NotAfter != 0 && op.Time > kd.NotAfter {
-		return "key_expired"
-	}
-	scope, ok := scopes[[2]uint8{op.Body.Entity.Type, op.Body.Action}]
-	if !ok {
-		return "unsupported_body"
-	}
-	scoped, ownOnly := hasScope(&kd, scope)
-	if !scoped {
-		return "no_scope"
+	kd, ownOnly, code := e.checkSigner(op, h)
+	if code != StatusOK {
+		return code
 	}
 	if op.PrevByAuthor != nil {
 		if prev, ok := e.set.ops[Hash(op.PrevByAuthor)]; ok {
@@ -222,14 +192,63 @@ func (e *Evaluator) check(op *Op, h Hash, stack map[Hash]bool) string {
 			return "missing_deps"
 		}
 	}
+	if code := e.checkTimeBody(op); code != StatusOK {
+		return code
+	}
+	if code := e.contentAuth(op, kd, ownOnly); code != "" {
+		return code
+	}
+	return StatusOK
+}
+
+// checkSigner runs steps 1 to 3 of README §6: what depends only on the op and
+// the chain. ownOnly is true when the signer holds only the @own scope.
+func (e *Evaluator) checkSigner(op *Op, h Hash) (kd chain.KeyDef, ownOnly bool, code string) {
+	netID, _ := e.chain.NetworkID()
+	if !bytes.Equal(op.Network, netID[:]) {
+		return kd, false, "wrong_network"
+	}
+	if op.Delegation != nil {
+		return kd, false, "unsupported_delegation"
+	}
+	th := chain.Hash(op.TrustHead)
+	kid := chain.KeyID(op.Author.Key)
+	status := e.chain.SignerStatus(th, kid)
+	if status == chain.StatusUnknownTrustHead {
+		return kd, false, "unknown_trust_head"
+	}
+	st, _ := e.chain.State(th)
+	kd, ok := st.Key(kid)
+	if !ok {
+		return kd, false, "not_authorized"
+	}
+	if !e.signed(op, h, kid, kd) {
+		return kd, false, "bad_signature"
+	}
+	if status == chain.StatusRevokedFull {
+		return kd, false, "author_revoked"
+	}
+	if kd.NotAfter != 0 && op.Time > kd.NotAfter {
+		return kd, false, "key_expired"
+	}
+	scope, ok := scopes[[2]uint8{op.Body.Entity.Type, op.Body.Action}]
+	if !ok {
+		return kd, false, "unsupported_body"
+	}
+	scoped, ownOnly := hasScope(&kd, scope)
+	if !scoped {
+		return kd, false, "no_scope"
+	}
+	return kd, ownOnly, StatusOK
+}
+
+// checkTimeBody runs steps 6 and 7 of README §6.
+func (e *Evaluator) checkTimeBody(op *Op) string {
 	if hlc.FromUint64(op.Time).Physical() > e.now.Physical()+MaxFutureMs {
 		return "future"
 	}
 	if !bodyOK(op) {
 		return "bad_body"
-	}
-	if code := e.contentAuth(op, kd, ownOnly); code != "" {
-		return code
 	}
 	return StatusOK
 }

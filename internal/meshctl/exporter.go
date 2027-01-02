@@ -192,10 +192,15 @@ func exportDeviceBundle(
 	if len(bucket) == 0 {
 		bucket = []byte("default")
 	}
+	list, err := authorityListOp(req)
+	if err != nil {
+		return nil, fmt.Errorf("bundle export: %w", err)
+	}
 	view, dc, err := compile.DeviceBundle(compState, sec, devID, compile.ViewInput{
-		Variant: bundle.VariantLogical,
-		Bucket:  bucket,
-		Tactics: defaultTactics(),
+		Variant:       bundle.VariantLogical,
+		Bucket:        bucket,
+		Tactics:       defaultTactics(),
+		AuthorityList: list,
 	}, nowSec)
 	if err != nil {
 		return nil, fmt.Errorf("bundle export: %w", err)
@@ -294,6 +299,24 @@ func exportNodeBundle(
 	}, nil
 }
 
+// authorityListOp returns the signed list to seal into a device view, or nil.
+func authorityListOp(req BundleExportRequest) ([]byte, error) {
+	if req.OpSet == nil {
+		return nil, nil
+	}
+	c := chain.New()
+	for _, raw := range req.ChainAUMs {
+		if _, err := c.Add(raw); err != nil {
+			return nil, fmt.Errorf("chain: %w", err)
+		}
+	}
+	l, ok := oplog.NewEvaluator(c, req.OpSet, hlc.FromUint64(req.CreatedHLC)).AuthorityList()
+	if !ok {
+		return nil, nil
+	}
+	return l.Raw, nil
+}
+
 func filterNodeOps(set *oplog.Set) [][]byte {
 	if set == nil {
 		return nil
@@ -314,6 +337,11 @@ func filterNodeOps(set *oplog.Set) [][]byte {
 		// Node bundles carry no AwgLease history (issue #27): a node gets its
 		// AWG addresses through NodeSlots, not through lease ops.
 		if op.Body.Entity.Type == oplog.EntityAwgLease {
+			continue
+		}
+		// The AuthorityList op never travels in Ops, and a node bundle in a
+		// file carries no list at all: it would be unsealed (ADR-0042).
+		if op.Body.Entity.Type == oplog.EntityAuthorityList {
 			continue
 		}
 		out = append(out, copies[0])

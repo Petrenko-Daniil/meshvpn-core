@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
@@ -82,17 +83,18 @@ func (inv *Invite) validate() error {
 	}
 	for _, a := range inv.Authorities {
 		u, err := url.Parse(a.URL)
+		redacted := authurl.Redact(a.URL)
 		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("invite: authority url %q must be https with a host", a.URL)
+			return fmt.Errorf("invite: authority url %q must be https with a host", redacted)
 		}
 		if a.PinKey != "" && !hexLenOK(a.PinKey, 32, 32) {
-			return fmt.Errorf("invite: authority %s: pin_key must be 32 bytes of hex", a.URL)
+			return fmt.Errorf("invite: authority %s: pin_key must be 32 bytes of hex", redacted)
 		}
 		if a.PinID != "" && !hexLenOK(a.PinID, 32, 32) {
-			return fmt.Errorf("invite: authority %s: pin_id must be 32 bytes of hex", a.URL)
+			return fmt.Errorf("invite: authority %s: pin_id must be 32 bytes of hex", redacted)
 		}
 		if a.PinKey == "" && a.PinID == "" && !a.WebPKI {
-			return fmt.Errorf("invite: authority %s has no pin_key, pin_id or webpki", a.URL)
+			return fmt.Errorf("invite: authority %s has no pin_key, pin_id or webpki", redacted)
 		}
 	}
 	return nil
@@ -130,16 +132,38 @@ func InviteAuthorities(eps []AuthorityEndpoint, webPKI bool) ([]InviteAuthority,
 	}
 	out := make([]InviteAuthority, 0, len(eps))
 	for _, ep := range eps {
-		a := InviteAuthority{URL: ep.URL, PinKey: ep.SignKey, PinID: ep.NodeID}
-		if a.PinKey == "" && a.PinID == "" {
+		a := InviteAuthority{URL: ep.URL, PinKey: ep.SignKey, PinID: ep.NodeID, WebPKI: ep.WebPKI}
+		if a.PinKey == "" && a.PinID == "" && !a.WebPKI {
 			if !webPKI {
-				return nil, fmt.Errorf("authority %s has no pinned sign_key or node_id; pin it with 'meshctl authority add --url %s --sign-key HEX' (use sign_key from 'meshd init-keys'), override once with --authority '%s|signkey=HEX', or pass --webpki only if the listener uses a CA-trusted TLS certificate", ep.URL, ep.URL, ep.URL)
+				redacted := authurl.Redact(ep.URL)
+				return nil, fmt.Errorf("authority %s has no pinned sign_key or node_id; pin it with 'meshctl authority add --url %s --sign-key HEX' (use sign_key from 'meshd init-keys'), override once with --authority '%s|signkey=HEX', or pass --webpki only if the listener uses a CA-trusted TLS certificate", redacted, redacted, redacted)
 			}
 			a.WebPKI = true
 		}
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+// InviteAuthoritiesFromList converts entries from a published AuthorityList
+// into invite authorities, preserving each URL's full path and TLS pin/webpki.
+func InviteAuthoritiesFromList(entries []oplog.AuthorityEntry) []InviteAuthority {
+	var out []InviteAuthority
+	for _, en := range entries {
+		pinKey := hex.EncodeToString(en.SignKey)
+		pinID := hex.EncodeToString(en.NodeID)
+		for _, u := range en.URLs {
+			a := InviteAuthority{URL: u.URL}
+			if u.WebPKI {
+				a.WebPKI = true
+			} else {
+				a.PinKey = pinKey
+				a.PinID = pinID
+			}
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // DeviceInviteInput carries what BuildDeviceInvite needs.

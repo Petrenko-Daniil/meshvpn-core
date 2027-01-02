@@ -35,6 +35,9 @@ type ViewInput struct {
 	// Gateway are the delivered gateway seats (GatewaySeats): each becomes a
 	// logical exit with a path through its gateway (spec/bundle §4.2.3).
 	Gateway []GatewaySeat
+	// AuthorityList is the signed op of oplog's Evaluator.AuthorityList; it
+	// goes into ClientView field 11 unchanged (ADR-0042). Empty omits it.
+	AuthorityList []byte
 }
 
 // Model compiles the issuer's network model (bundle.Model, spec/bundle §9)
@@ -205,6 +208,7 @@ func (bc *BundleCompiler) compileSlot(deviceID []byte, slot slotRec, m *bundle.M
 		return nil, nil, fmt.Errorf("compile: %w", err)
 	}
 	markReserve(view, vin.Gateway, slot.user.ID)
+	view.AuthorityList = bytes.Clone(vin.AuthorityList)
 	var s uint64
 	if slot.user.Interval > 0 {
 		if bc.now < 0 {

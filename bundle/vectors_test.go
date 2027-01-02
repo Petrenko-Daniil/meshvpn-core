@@ -795,3 +795,40 @@ func TestVectorsProjectErrors(t *testing.T) {
 		}
 	})
 }
+
+// ---- bundle/authority_list -------------------------------------------------------
+
+func TestVectorsAuthorityList(t *testing.T) {
+	vectors.MustLoad(t, "bundle/authority_list").Run(t, func(t *testing.T, c vectors.Case) {
+		var raw, pinned, aud vectors.Hex
+		var kind uint8
+		var now uint64
+		c.MustInput(t, "bundle", &raw)
+		c.MustInput(t, "pinned_network_id", &pinned)
+		c.MustInput(t, "audience_kind", &kind)
+		c.MustInput(t, "audience_id", &aud)
+		c.MustInput(t, "now", &now)
+		r := Recipient{NetworkID: pinned, Kind: kind, ID: aud}
+		if c.HasInput("device_sk") {
+			var sk vectors.Hex
+			c.MustInput(t, "device_sk", &sk)
+			r.BoxKey = sk
+		}
+		got := map[string]any{}
+		v, err := Verify(raw, r, nil, now)
+		if err != nil {
+			got["error"] = Code(err)
+		} else {
+			got["result"] = v.Result
+			got["bundle_hash"] = hx(v.BundleHash[:])
+			if l := v.AuthorityList(); l != nil {
+				got["authority_list"] = hx(l)
+			}
+			if enc, _ := v.Bundle.Encode(); !bytes.Equal(enc, raw) {
+				t.Errorf("re-encoded bundle differs from input")
+			}
+		}
+		want, _ := json.Marshal(c.Expect)
+		sameJSON(t, "result", got, want)
+	})
+}

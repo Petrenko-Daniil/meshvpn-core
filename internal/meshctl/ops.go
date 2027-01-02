@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
@@ -728,6 +729,215 @@ func BuildDevicePutBody(spec DeviceSpec) (oplog.OpBody, error) {
 		Action: oplog.ActionPut,
 		Fields: fields,
 	}, nil
+}
+
+// BuildAuthorityListEntries resolves configured authority endpoints into
+// validated, sorted AuthorityEntry records suitable for AuthorityList (ADR-0042).
+// Entries are sorted strictly ascending by NodeID and each entry's URLs strictly
+// ascending by URL. All errors redact URL paths.
+func BuildAuthorityListEntries(eps []AuthorityEndpoint, st *oplog.State) ([]oplog.AuthorityEntry, error) {
+	if len(eps) == 0 {
+		return nil, errors.New("no authorities configured (run 'meshctl authority add' first)")
+	}
+
+	type accEntry struct {
+		nodeID  [32]byte
+		signKey [32]byte
+		urls    map[string]bool
+	}
+	byNode := map[[32]byte]*accEntry{}
+
+	for _, ep := range eps {
+		redacted := authurl.Redact(ep.URL)
+		if !authurl.Valid(ep.URL) {
+			return nil, fmt.Errorf("authority %s: URL is not valid for AuthorityList (https, no trailing slash, query, fragment, userinfo, or percent-encoding, <= %d bytes)", redacted, authurl.MaxURLLen)
+		}
+		if ep.SignKey == "" && ep.NodeID == "" {
+			return nil, fmt.Errorf("authority %s: sign_key or node_id is required to publish AuthorityList", redacted)
+		}
+
+		var (
+			nodeID  []byte
+			signKey []byte
+			err     error
+		)
+		if ep.SignKey != "" {
+			signKey, err = decodeHexLen(ep.SignKey, 32)
+			if err != nil {
+				return nil, fmt.Errorf("authority %s: sign_key: %w", redacted, err)
+			}
+		}
+		if ep.NodeID != "" {
+			nodeID, err = decodeHexLen(ep.NodeID, 32)
+			if err != nil {
+				return nil, fmt.Errorf("authority %s: node_id: %w", redacted, err)
+			}
+		}
+
+		if len(nodeID) == 0 {
+			if found, ok := findNodeIDBySignKey(st, signKey); ok {
+				nodeID = found
+			} else {
+				nodeID, err = creds.NodeID(signKey)
+				if err != nil {
+					return nil, fmt.Errorf("authority %s: derive node_id from sign_key: %w", redacted, err)
+				}
+			}
+		}
+		if len(signKey) == 0 {
+			found, err := findNodeSignKeyByID(st, nodeID)
+			if err != nil {
+				return nil, fmt.Errorf("authority %s: %w", redacted, err)
+			}
+			signKey = found
+		}
+		if st != nil {
+			ek := oplog.EntityKey{Type: oplog.EntityNode, ID: string(nodeID)}
+			if st.Revoked[ek] {
+				return nil, fmt.Errorf("authority %s: node %x is revoked", redacted, nodeID)
+			}
+			if fields, ok := st.Entities[ek]; ok {
+				if raw, has := fields[oplog.NodeSignKey]; has {
+					var nodeSK []byte
+					if err := unmarshalCBOR(raw, &nodeSK); err == nil && len(nodeSK) == 32 && !bytes.Equal(nodeSK, signKey) {
+						return nil, fmt.Errorf("authority %s: sign_key does not match node %x in local state", redacted, nodeID)
+					}
+				}
+			}
+		}
+
+		var nid [32]byte
+		var sk [32]byte
+		copy(nid[:], nodeID)
+		copy(sk[:], signKey)
+
+		acc, exists := byNode[nid]
+		if !exists {
+			acc = &accEntry{nodeID: nid, signKey: sk, urls: map[string]bool{}}
+			byNode[nid] = acc
+		} else if acc.signKey != sk {
+			return nil, fmt.Errorf("authority %s: conflicting sign_key for node %x", redacted, nid)
+		}
+		if prevWebPKI, dup := acc.urls[ep.URL]; dup && prevWebPKI != ep.WebPKI {
+			return nil, fmt.Errorf("authority %s: conflicting webpki setting for duplicate URL on node %x", redacted, nid)
+		}
+		acc.urls[ep.URL] = ep.WebPKI
+	}
+
+	if len(byNode) > 32 {
+		return nil, fmt.Errorf("authority list has %d entries, exceeding limit of 32", len(byNode))
+	}
+	entries := make([]oplog.AuthorityEntry, 0, len(byNode))
+	for _, acc := range byNode {
+		if len(acc.urls) > 4 {
+			return nil, fmt.Errorf("authority node %x has %d URLs, exceeding limit of 4", acc.nodeID, len(acc.urls))
+		}
+		urls := make([]oplog.AuthorityURL, 0, len(acc.urls))
+		for u, webpki := range acc.urls {
+			urls = append(urls, oplog.AuthorityURL{URL: u, WebPKI: webpki})
+		}
+		slices.SortFunc(urls, func(a, b oplog.AuthorityURL) int {
+			return bytes.Compare([]byte(a.URL), []byte(b.URL))
+		})
+		entries = append(entries, oplog.AuthorityEntry{
+			NodeID:  bytes.Clone(acc.nodeID[:]),
+			SignKey: bytes.Clone(acc.signKey[:]),
+			URLs:    urls,
+		})
+	}
+	slices.SortFunc(entries, func(a, b oplog.AuthorityEntry) int {
+		return bytes.Compare(a.NodeID, b.NodeID)
+	})
+	return entries, nil
+}
+
+// BuildAuthorityListBody validates entries per spec/oplog/README.md §5.5 and
+// constructs the OpBody for an AuthorityList Put.
+func BuildAuthorityListBody(netID chain.Hash, entries []oplog.AuthorityEntry) (oplog.OpBody, error) {
+	if len(entries) < 1 || len(entries) > 32 {
+		return oplog.OpBody{}, fmt.Errorf("authority list must have 1..32 entries, got %d", len(entries))
+	}
+	var prevNode []byte
+	for i, en := range entries {
+		if len(en.NodeID) != 32 {
+			return oplog.OpBody{}, fmt.Errorf("authority entry %d: node_id must be 32 bytes", i)
+		}
+		if len(en.SignKey) != 32 {
+			return oplog.OpBody{}, fmt.Errorf("authority entry %d: sign_key must be 32 bytes", i)
+		}
+		if prevNode != nil && bytes.Compare(prevNode, en.NodeID) >= 0 {
+			return oplog.OpBody{}, fmt.Errorf("authority entries must be strictly ascending by node_id")
+		}
+		prevNode = en.NodeID
+		if len(en.URLs) < 1 || len(en.URLs) > 4 {
+			return oplog.OpBody{}, fmt.Errorf("authority node %x must have 1..4 URLs, got %d", en.NodeID, len(en.URLs))
+		}
+		var prevURL string
+		for _, u := range en.URLs {
+			if !authurl.Valid(u.URL) {
+				return oplog.OpBody{}, fmt.Errorf("authority %s: invalid URL for AuthorityList", authurl.Redact(u.URL))
+			}
+			if prevURL != "" && prevURL >= u.URL {
+				return oplog.OpBody{}, fmt.Errorf("authority node %x URLs must be strictly ascending", en.NodeID)
+			}
+			prevURL = u.URL
+		}
+	}
+	raw, err := marshalField(entries)
+	if err != nil {
+		return oplog.OpBody{}, err
+	}
+	return oplog.OpBody{
+		Entity: oplog.EntityRef{Type: oplog.EntityAuthorityList, ID: bytes.Clone(netID[:])},
+		Action: oplog.ActionPut,
+		Fields: map[uint64]cbor.RawMessage{oplog.AuthorityListEntries: raw},
+	}, nil
+}
+
+func findNodeIDBySignKey(st *oplog.State, signKey []byte) ([]byte, bool) {
+	if st == nil {
+		return nil, false
+	}
+	var found []byte
+	for ek, fields := range st.Entities {
+		if ek.Type != oplog.EntityNode || st.Revoked[ek] || len(ek.ID) != 32 {
+			continue
+		}
+		raw, ok := fields[oplog.NodeSignKey]
+		if !ok {
+			continue
+		}
+		var sk []byte
+		if err := unmarshalCBOR(raw, &sk); err == nil && bytes.Equal(sk, signKey) {
+			if found == nil || bytes.Compare([]byte(ek.ID), found) < 0 {
+				found = []byte(ek.ID)
+			}
+		}
+	}
+	return found, found != nil
+}
+
+func findNodeSignKeyByID(st *oplog.State, nodeID []byte) ([]byte, error) {
+	if st == nil {
+		return nil, fmt.Errorf("node %x not found (no local state)", nodeID)
+	}
+	ek := oplog.EntityKey{Type: oplog.EntityNode, ID: string(nodeID)}
+	if st.Revoked[ek] {
+		return nil, fmt.Errorf("node %x is revoked", nodeID)
+	}
+	fields, ok := st.Entities[ek]
+	if !ok {
+		return nil, fmt.Errorf("node %x not found in local state", nodeID)
+	}
+	raw, ok := fields[oplog.NodeSignKey]
+	if !ok {
+		return nil, fmt.Errorf("node %x has no sign_key in local state", nodeID)
+	}
+	var sk []byte
+	if err := unmarshalCBOR(raw, &sk); err != nil || len(sk) != 32 {
+		return nil, fmt.Errorf("node %x has invalid sign_key in local state", nodeID)
+	}
+	return sk, nil
 }
 
 // BuildDeviceRevokeBody constructs the OpBody for a Device Revoke.

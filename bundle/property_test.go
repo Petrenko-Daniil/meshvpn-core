@@ -225,7 +225,7 @@ func genView(t *rapid.T) *ClientView {
 			v.ProbeSink.Paths = []string{"/ping"}
 		}
 	}
-	v.Unknown = genUnknown(t, "view", 11)
+	v.Unknown = genUnknown(t, "view", 12)
 	return v
 }
 

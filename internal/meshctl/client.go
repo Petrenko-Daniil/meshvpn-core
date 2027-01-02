@@ -13,9 +13,11 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
@@ -284,10 +286,26 @@ func (c *AuthorityClient) doPost(ctx context.Context, ep AuthorityEndpoint, path
 	return c.doHTTP(ctx, ep, http.MethodPost, path, body, timeout, maxResp)
 }
 
+func redactURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	return &url.Error{
+		Op:  ue.Op,
+		URL: authurl.Redact(ue.URL),
+		Err: ue.Err,
+	}
+}
+
 func (c *AuthorityClient) doHTTP(ctx context.Context, ep AuthorityEndpoint, method, path string, body []byte, timeout time.Duration, maxResp int64) ([]byte, int, error) {
-	base := strings.TrimRight(ep.URL, "/")
-	if !strings.HasPrefix(base, "https://") {
-		return nil, 0, fmt.Errorf("authority URL %q must use https://", ep.URL)
+	redacted := authurl.Redact(ep.URL)
+	fullURL, err := authurl.Join(ep.URL, path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("authority %s: %w", redacted, err)
 	}
 	hc, err := c.httpClientFor(ep, timeout)
 	if err != nil {
@@ -299,9 +317,9 @@ func (c *AuthorityClient) doHTTP(ctx context.Context, ep AuthorityEndpoint, meth
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, base+path, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, redactURLError(err)
 	}
 	req.Header.Set("Accept", contentTypeCBOR)
 	if body != nil {
@@ -309,16 +327,16 @@ func (c *AuthorityClient) doHTTP(ctx context.Context, ep AuthorityEndpoint, meth
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, redactURLError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return nil, resp.StatusCode, redactURLError(err)
 	}
 	if int64(len(raw)) > maxResp {
-		return nil, resp.StatusCode, fmt.Errorf("response from %s%s exceeds %d byte limit", base, path, maxResp)
+		return nil, resp.StatusCode, fmt.Errorf("response from %s%s exceeds %d byte limit", redacted, path, maxResp)
 	}
 	return raw, resp.StatusCode, nil
 }
@@ -383,10 +401,10 @@ type AuthorityStatus struct {
 func (c *AuthorityClient) QueryHealthAll(ctx context.Context, endpoints []AuthorityEndpoint, localNowMs int64) []AuthorityStatus {
 	out := make([]AuthorityStatus, len(endpoints))
 	for i, ep := range endpoints {
-		st := AuthorityStatus{URL: ep.URL}
+		st := AuthorityStatus{URL: authurl.Redact(ep.URL)}
 		h, err := c.Health(ctx, ep)
 		if err != nil {
-			st.Error = err.Error()
+			st.Error = redactURLError(err).Error()
 			out[i] = st
 			continue
 		}
@@ -431,12 +449,13 @@ func (c *AuthorityClient) PreflightAuthor(
 	}
 	var errs []string
 	for _, ep := range endpoints {
+		redacted := authurl.Redact(ep.URL)
 		h, hErr := c.Health(ctx, ep)
 		if hErr != nil {
 			if !isRetryableError(hErr) {
 				return false, hErr
 			}
-			errs = append(errs, fmt.Sprintf("%s: %v", ep.URL, hErr))
+			errs = append(errs, fmt.Sprintf("%s: %v", redacted, redactURLError(hErr)))
 			continue
 		}
 		if h.TimeHLC != 0 {
@@ -446,7 +465,7 @@ func (c *AuthorityClient) PreflightAuthor(
 				skew = -skew
 			}
 			if skew > MaxClockSkewMs {
-				return false, fmt.Errorf("clock skew vs %s is %d ms (exceeds %d ms limit)", ep.URL, skew, MaxClockSkewMs)
+				return false, fmt.Errorf("clock skew vs %s is %d ms (exceeds %d ms limit)", redacted, skew, MaxClockSkewMs)
 			}
 		}
 		var cursor []byte
@@ -460,7 +479,7 @@ func (c *AuthorityClient) PreflightAuthor(
 			})
 			if dErr != nil {
 				if isRetryableError(dErr) {
-					errs = append(errs, fmt.Sprintf("%s: %v", ep.URL, dErr))
+					errs = append(errs, fmt.Sprintf("%s: %v", redacted, redactURLError(dErr)))
 					break
 				}
 				return false, dErr
@@ -494,6 +513,7 @@ func (c *AuthorityClient) SubmitWithFailover(
 	}
 	var errs []string
 	for _, ep := range endpoints {
+		redacted := authurl.Redact(ep.URL)
 		var remoteHead chain.Hash
 		if h, hErr := c.Health(ctx, ep); hErr == nil && len(h.ChainHead) == 32 {
 			remoteHead = chain.Hash(h.ChainHead)
@@ -501,7 +521,7 @@ func (c *AuthorityClient) SubmitWithFailover(
 			if !isRetryableError(hErr) {
 				return nil, hErr
 			}
-			errs = append(errs, fmt.Sprintf("%s: %v", ep.URL, hErr))
+			errs = append(errs, fmt.Sprintf("%s: %v", redacted, redactURLError(hErr)))
 			continue
 		}
 		aums, err := w.MissingAUMsForHead(localHead, remoteHead)
@@ -509,7 +529,7 @@ func (c *AuthorityClient) SubmitWithFailover(
 			return nil, err
 		}
 		if len(aums) > sync.MaxSubmitOpAUMs {
-			return nil, fmt.Errorf("authority %s requires %d missing AUMs, exceeding SubmitOp limit %d", ep.URL, len(aums), sync.MaxSubmitOpAUMs)
+			return nil, fmt.Errorf("authority %s requires %d missing AUMs, exceeding SubmitOp limit %d", redacted, len(aums), sync.MaxSubmitOpAUMs)
 		}
 		resp, err := c.SubmitOp(ctx, ep, &sync.SubmitOpRequest{
 			Version:   sync.ProtocolVersion,
@@ -519,16 +539,16 @@ func (c *AuthorityClient) SubmitWithFailover(
 		})
 		if err != nil {
 			if isRetryableError(err) {
-				errs = append(errs, fmt.Sprintf("%s: %v", ep.URL, err))
+				errs = append(errs, fmt.Sprintf("%s: %v", redacted, redactURLError(err)))
 				continue
 			}
 			return nil, err
 		}
 		if resp.Status == sync.SubmitRejected {
-			return nil, fmt.Errorf("authority %s rejected op: %s", ep.URL, resp.Reason)
+			return nil, fmt.Errorf("authority %s rejected op: %s", redacted, resp.Reason)
 		}
 		return &SubmitOutcome{
-			AuthorityURL: ep.URL,
+			AuthorityURL: redacted,
 			Response:     resp,
 		}, nil
 	}

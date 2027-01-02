@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
@@ -140,12 +141,15 @@ func parseAuthorityEndpoint(raw string) (AuthorityEndpoint, error) {
 	parts := strings.Split(raw, "|")
 	ep := AuthorityEndpoint{URL: strings.TrimSpace(parts[0])}
 	if !strings.HasPrefix(ep.URL, "https://") {
-		return AuthorityEndpoint{}, fmt.Errorf("invalid authority URL %q: must start with https://", ep.URL)
+		return AuthorityEndpoint{}, fmt.Errorf("invalid authority URL %q: must start with https://", authurl.Redact(ep.URL))
+	}
+	if !authurl.Valid(ep.URL) {
+		return AuthorityEndpoint{}, fmt.Errorf("invalid authority URL %q: must be https://host[:port][/path] without trailing slash, userinfo, query, fragment, or percent-encoding (<= %d bytes)", authurl.Redact(ep.URL), authurl.MaxURLLen)
 	}
 	for _, p := range parts[1:] {
 		kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
 		if len(kv) != 2 {
-			return AuthorityEndpoint{}, fmt.Errorf("invalid authority pin %q: expected signkey=<hex> or nodeid=<hex>", p)
+			return AuthorityEndpoint{}, fmt.Errorf("invalid authority pin %q: expected signkey=<hex>, nodeid=<hex>, or webpki=<true|false>", p)
 		}
 		k, v := strings.ToLower(strings.TrimSpace(kv[0])), strings.ToLower(strings.TrimSpace(kv[1]))
 		switch k {
@@ -159,6 +163,12 @@ func parseAuthorityEndpoint(raw string) (AuthorityEndpoint, error) {
 				return AuthorityEndpoint{}, fmt.Errorf("invalid authority node_id pin: %w", err)
 			}
 			ep.NodeID = v
+		case "webpki":
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return AuthorityEndpoint{}, fmt.Errorf("invalid authority webpki value %q", v)
+			}
+			ep.WebPKI = b
 		default:
 			return AuthorityEndpoint{}, fmt.Errorf("unknown authority attribute %q", k)
 		}
@@ -216,7 +226,7 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 	case "key":
 		return a.cmdKey(&g, rest)
 	case "authority":
-		return a.cmdAuthority(&g, rest)
+		return a.cmdAuthority(ctx, &g, rest)
 	case "profile":
 		return a.cmdProfile(ctx, &g, rest)
 	case "node":
@@ -235,6 +245,8 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 		return a.cmdSync(ctx, &g, rest)
 	case "status":
 		return a.cmdStatus(ctx, &g, rest)
+	case "doctor":
+		return a.cmdDoctor(&g, rest)
 	default:
 		a.printRootHelp()
 		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown command %q", cmd)}
@@ -250,7 +262,7 @@ Usage:
 Commands:
   init              Initialize a new network root, keys, and chain
   key               Manage trust-chain and local signing keys (list, add, revoke, grant-res)
-  authority         Manage configured authority endpoints and secrets (list, add, remove, secrets)
+  authority         Manage configured authority endpoints, list, and secrets (list, add, remove, publish, secrets)
   profile           Manage transport profiles (add)
   node              Manage network nodes (add)
   user              Manage users (add)
@@ -260,6 +272,7 @@ Commands:
   sub               Export third-party subscription (export)
   sync              Synchronize local ops and chain AUMs with authorities (push)
   status            Show local state and query authority health
+  doctor            Check local authority list, config, and secret base paths
   version           Print version information
 
 Global flags:
@@ -907,15 +920,17 @@ func (a *App) cmdKeyGrantRes(g *globalOpts, args []string) error {
 	return nil
 }
 
-func (a *App) cmdAuthority(g *globalOpts, args []string) error {
+func (a *App) cmdAuthority(ctx context.Context, g *globalOpts, args []string) error {
 	if len(args) == 0 {
-		return &exitCodeError{code: 2, msg: "usage: meshctl authority <list|add|remove|secrets> [flags]"}
+		return &exitCodeError{code: 2, msg: "usage: meshctl authority <list|add|remove|publish|secrets> [flags]"}
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
 	case "-h", "--help", "help":
-		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl authority <list|add|remove|secrets> [flags]")
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl authority <list|add|remove|publish|secrets> [flags]")
 		return nil
+	case "publish":
+		return a.cmdAuthorityPublish(ctx, g, rest)
 	case "secrets":
 		return a.cmdAuthoritySecrets(g, rest)
 	case "list":
@@ -932,19 +947,24 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 		if err != nil {
 			return err
 		}
-		if g.jsonOut {
-			return a.writeJSON(w.Config.Authorities)
+		redacted := make([]AuthorityEndpoint, len(w.Config.Authorities))
+		for i, ep := range w.Config.Authorities {
+			redacted[i] = ep.Redacted()
 		}
-		for _, ep := range w.Config.Authorities {
+		if g.jsonOut {
+			return a.writeJSON(redacted)
+		}
+		for _, ep := range redacted {
 			_, _ = fmt.Fprintf(a.Stdout, "%s  sign_key=%s node_id=%s\n", ep.URL, ep.SignKey, ep.NodeID)
 		}
 		return nil
 	case "add":
 		fs := flag.NewFlagSet("meshctl authority add", flag.ContinueOnError)
 		g.register(fs)
-		urlStr := fs.String("url", "", "authority HTTPS URL (e.g. https://127.0.0.1:8443)")
+		urlStr := fs.String("url", "", "authority HTTPS URL (e.g. https://192.0.2.1:8443 or https://192.0.2.1:8443/<secret-path>)")
 		signKeyHex := fs.String("sign-key", "", "pinned 64-hex Ed25519 Node.sign_key")
 		nodeIDHex := fs.String("node-id", "", "pinned 64-hex node_id")
+		webPKI := fs.Bool("webpki", false, "mark URL as CA-verified WebPKI TLS (used in invites and AuthorityList)")
 		if help, err := parseSubFlags(fs, a.Stderr, rest); err != nil || help {
 			return err
 		}
@@ -957,7 +977,7 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 			*urlStr = fs.Arg(0)
 		}
 		if strings.TrimSpace(*urlStr) == "" {
-			return &exitCodeError{code: 2, msg: "authority add: --url <https://host[:port]> is required"}
+			return &exitCodeError{code: 2, msg: "authority add: --url <https://host[:port][/path]> is required"}
 		}
 		ep, err := parseAuthorityEndpoint(*urlStr)
 		if err != nil {
@@ -974,6 +994,9 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 				return fmt.Errorf("node-id: %w", err)
 			}
 			ep.NodeID = strings.ToLower(*nodeIDHex)
+		}
+		if *webPKI {
+			ep.WebPKI = true
 		}
 		dir, err := g.resolvedStateDir()
 		if err != nil {
@@ -999,9 +1022,9 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 		}
 		warnUnpinnedAuthority(a.Stderr, ep)
 		if g.jsonOut {
-			return a.writeJSON(ep)
+			return a.writeJSON(ep.Redacted())
 		}
-		_, _ = fmt.Fprintf(a.Stdout, "Configured authority %s\n", ep.URL)
+		_, _ = fmt.Fprintf(a.Stdout, "Configured authority %s\n", authurl.Redact(ep.URL))
 		return nil
 	case "remove":
 		fs := flag.NewFlagSet("meshctl authority remove", flag.ContinueOnError)
@@ -1034,17 +1057,74 @@ func (a *App) cmdAuthority(g *globalOpts, args []string) error {
 			}
 		}
 		if len(kept) == len(w.Config.Authorities) {
-			return fmt.Errorf("no configured authority with URL %s", *urlStr)
+			return fmt.Errorf("no configured authority with URL %s", authurl.Redact(*urlStr))
 		}
 		w.Config.Authorities = kept
 		if err := w.SaveConfig(); err != nil {
 			return err
 		}
-		_, _ = fmt.Fprintf(a.Stdout, "Removed authority %s\n", *urlStr)
+		_, _ = fmt.Fprintf(a.Stdout, "Removed authority %s\n", authurl.Redact(*urlStr))
 		return nil
 	default:
 		return &exitCodeError{code: 2, msg: fmt.Sprintf("unknown authority subcommand %q", sub)}
 	}
+}
+
+func (a *App) cmdAuthorityPublish(ctx context.Context, g *globalOpts, args []string) error {
+	fs := flag.NewFlagSet("meshctl authority publish", flag.ContinueOnError)
+	g.register(fs)
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(a.Stderr, "Usage: meshctl authority publish [flags]")
+		_, _ = fmt.Fprintln(a.Stderr, "Builds, signs, and publishes an AuthorityList op (entity 12, ADR-0042) from configured authorities.")
+		fs.PrintDefaults()
+	}
+	if help, err := parseSubFlags(fs, a.Stderr, args); err != nil || help {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return &exitCodeError{code: 2, msg: "authority publish: unexpected positional argument(s)"}
+	}
+
+	dir, err := g.resolvedStateDir()
+	if err != nil {
+		return err
+	}
+	w, err := OpenWorkspace(dir, a.Now, a.Rand)
+	if err != nil {
+		return err
+	}
+	netID, err := w.NetworkID()
+	if err != nil {
+		return err
+	}
+	_, _, _, st, err := w.EvalAtNow()
+	if err != nil {
+		return err
+	}
+	auths, err := g.resolvedAuthorities(w.Config)
+	if err != nil {
+		return err
+	}
+	entries, err := BuildAuthorityListEntries(auths, st)
+	if err != nil {
+		return err
+	}
+	body, err := BuildAuthorityListBody(netID, entries)
+	if err != nil {
+		return err
+	}
+	warnAuthorityURLPaths(a.Stderr, entries)
+
+	if err := a.signAndSubmit(ctx, g, body, nil, map[string]any{
+		"entity":  "authority_list",
+		"entries": redactedEntrySummaries(entries),
+	}); err != nil {
+		return err
+	}
+	if !g.jsonOut {
+		_, _ = fmt.Fprintf(a.Stdout, "  entries: %d (%d URLs)\n", len(entries), countEntryURLs(entries))
+	}
+	return nil
 }
 
 type exportedAuthoritySecrets struct {
@@ -1675,17 +1755,25 @@ func (a *App) cmdDeviceInvite(g *globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	eps, err := g.resolvedAuthorities(w.Config)
+	ch, _, ev, st, err := w.EvalAtNow()
 	if err != nil {
 		return err
 	}
-	auths, err := InviteAuthorities(eps, *webPKI)
-	if err != nil {
-		return err
+	var auths []InviteAuthority
+	if len(g.authorities) == 0 {
+		if list, ok := ev.AuthorityList(); ok {
+			auths = InviteAuthoritiesFromList(oplog.UsableAuthorityEntries(ch, list.Entries))
+		}
 	}
-	_, _, st, err := w.EvalState()
-	if err != nil {
-		return err
+	if len(auths) == 0 {
+		eps, err := g.resolvedAuthorities(w.Config)
+		if err != nil {
+			return err
+		}
+		auths, err = InviteAuthorities(eps, *webPKI)
+		if err != nil {
+			return err
+		}
 	}
 	netID, err := w.NetworkID()
 	if err != nil {
@@ -2048,14 +2136,19 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) error
 		}
 		statuses = client.QueryHealthAll(ctx, auths, a.Now())
 		var firstHead, firstOps string
+		hasDigest := false
 		for _, st := range statuses {
 			if !st.OK || st.Error != "" {
 				allHealthy = false
 				continue
 			}
-			if firstHead == "" && st.ChainHead != "" {
+			if st.ChainHead == "" && st.OpsDigest == "" {
+				continue
+			}
+			if !hasDigest {
 				firstHead = st.ChainHead
 				firstOps = st.OpsDigest
+				hasDigest = true
 			} else if st.ChainHead != firstHead || st.OpsDigest != firstOps {
 				diverged = true
 			}
@@ -2452,8 +2545,8 @@ func parseDeviceKind(s string) (uint64, error) {
 }
 
 func warnUnpinnedAuthority(w io.Writer, ep AuthorityEndpoint) {
-	if ep.SignKey == "" && ep.NodeID == "" {
-		_, _ = fmt.Fprintf(w, "WARNING: authority %s has no pinned sign_key or node_id; 'meshctl device invite' will require pinning (--sign-key/--node-id) or --webpki\n", ep.URL)
+	if ep.SignKey == "" && ep.NodeID == "" && !ep.WebPKI {
+		_, _ = fmt.Fprintf(w, "WARNING: authority %s has no pinned sign_key or node_id; 'meshctl device invite' will require pinning (--sign-key/--node-id) or --webpki\n", authurl.Redact(ep.URL))
 	}
 }
 

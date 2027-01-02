@@ -84,9 +84,12 @@ type NetworkBundle struct {
 	NodeExtCreds []NodeExtCredBox `cbor:"16,keyasint,omitempty" json:"node_ext_creds,omitempty"`
 	// SealedView is the sealed ClientView of a device bundle (README §5.4,
 	// ADR-0036), signed over its ciphertext.
-	SealedView []byte            `cbor:"17,keyasint,omitempty" json:"sealed_view"`
-	Signatures []chain.Signature `cbor:"23,keyasint" json:"signatures"`
-	Unknown    cbor.Unknown      `cbor:"-" json:"-"`
+	SealedView []byte `cbor:"17,keyasint,omitempty" json:"sealed_view"`
+	// AuthorityList is the signed AuthorityList op (ADR-0042) of a node
+	// bundle returned over mTLS; a bundle written to a file omits it.
+	AuthorityList []byte            `cbor:"18,keyasint,omitempty" json:"authority_list,omitempty"`
+	Signatures    []chain.Signature `cbor:"23,keyasint" json:"signatures"`
+	Unknown       cbor.Unknown      `cbor:"-" json:"-"`
 }
 
 // NodeKeyBox carries K_N[g] sealed for a node (README §5.2).
@@ -149,17 +152,18 @@ type Audience struct {
 
 // ClientView is the per-device projection (README §4.2).
 type ClientView struct {
-	Version     uint8           `cbor:"1,keyasint" json:"version"`
-	DeviceID    []byte          `cbor:"2,keyasint" json:"device_id"`
-	Bucket      []byte          `cbor:"3,keyasint" json:"bucket"`
-	Entries     []EntryPoint    `cbor:"4,keyasint" json:"entries"`
-	Nodes       []LogicalNode   `cbor:"5,keyasint" json:"nodes"`
-	Paths       []CandidatePath `cbor:"6,keyasint,omitempty" json:"paths"`
-	Edges       []EdgeEstimate  `cbor:"7,keyasint,omitempty" json:"edges"`
-	ExitClasses []ExitClass     `cbor:"8,keyasint,omitempty" json:"exit_classes"`
-	Tactics     Tactics         `cbor:"9,keyasint" json:"tactics"`
-	ProbeSink   *ProbeSink      `cbor:"10,keyasint,omitempty" json:"probe_sink"`
-	Unknown     cbor.Unknown    `cbor:"-" json:"-"`
+	Version       uint8           `cbor:"1,keyasint" json:"version"`
+	DeviceID      []byte          `cbor:"2,keyasint" json:"device_id"`
+	Bucket        []byte          `cbor:"3,keyasint" json:"bucket"`
+	Entries       []EntryPoint    `cbor:"4,keyasint" json:"entries"`
+	Nodes         []LogicalNode   `cbor:"5,keyasint" json:"nodes"`
+	Paths         []CandidatePath `cbor:"6,keyasint,omitempty" json:"paths"`
+	Edges         []EdgeEstimate  `cbor:"7,keyasint,omitempty" json:"edges"`
+	ExitClasses   []ExitClass     `cbor:"8,keyasint,omitempty" json:"exit_classes"`
+	Tactics       Tactics         `cbor:"9,keyasint" json:"tactics"`
+	ProbeSink     *ProbeSink      `cbor:"10,keyasint,omitempty" json:"probe_sink"`
+	AuthorityList []byte          `cbor:"11,keyasint,omitempty" json:"authority_list,omitempty"`
+	Unknown       cbor.Unknown    `cbor:"-" json:"-"`
 }
 
 // ProbeSink is the in-tunnel HTTP probe target of exit nodes (README §4.2.1).

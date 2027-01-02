@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
@@ -1173,6 +1174,10 @@ func TestBundleExportDeviceAndNodeReal(t *testing.T) {
 	if len(verifiedNode.Bundle.Ops) == 0 {
 		t.Fatalf("expected Ops in node bundle")
 	}
+
+	// A published AuthorityList reaches the sealed device view and no node
+	// bundle written to a file (ADR-0042).
+	exportWithAuthorityList(t, w, nowMs, netID, devIDBytes, devBoxPriv[:], nodeIDBytes, nodeBoxPriv[:])
 	if len(verifiedNode.NodeKeys) == 0 {
 		t.Fatalf("expected opened NodeKeys in verified node bundle")
 	}
@@ -1642,6 +1647,82 @@ func TestSyncPushAndAuthoritySecretsExport(t *testing.T) {
 	for _, ar := range pushResp2.Authorities {
 		if !ar.UpToDate {
 			t.Fatalf("expected second sync push to report up_to_date, got %+v", ar)
+		}
+	}
+}
+
+func exportWithAuthorityList(t *testing.T, w *Workspace, nowMs int64, netID chain.Hash, devID, devSK, nodeID, nodeSK []byte) {
+	t.Helper()
+	ch, set, _, err := w.EvalState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _ := ch.Head()
+	aums, _, err := w.ChainPath(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := w.ResolveAdminKey("", nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := LoadOwnerSecrets(w.Dir, nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := marshalField([]oplog.AuthorityEntry{{
+		NodeID: bytes.Repeat([]byte{1}, 32), SignKey: bytes.Repeat([]byte{2}, 32),
+		URLs: []oplog.AuthorityURL{{URL: "https://192.0.2.1:8443"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := hlc.New(nowMs, 0)
+	_, listRaw, _, err := SignAndValidateOp(ch, set, netID, admin, 1, 1, nil, head, ts, oplog.OpBody{
+		Entity: oplog.EntityRef{Type: oplog.EntityAuthorityList, ID: netID[:]}, Action: oplog.ActionPut,
+		Fields: map[uint64]cbor.RawMessage{oplog.AuthorityListEntries: entries},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := set.Add(listRaw); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := admin.PrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, aud := range []struct {
+		kind   uint8
+		id, sk []byte
+	}{{bundle.AudienceDevice, devID, devSK}, {bundle.AudienceNode, nodeID, nodeSK}} {
+		raw, err := CompileExporter{Rand: rand.Reader}.ExportBundle(context.Background(), BundleExportRequest{
+			NetworkID: netID, Audience: bundle.Audience{Kind: aud.kind, ID: aud.id}, ChainAUMs: aums, ChainHead: head,
+			OpSet: set, State: oplog.NewEvaluator(ch, set, ts).State(), MasterKey: owner.MasterSecret, Signer: signer,
+			Seq: 100, CreatedHLC: ts.Uint64(), NotAfterHLC: hlc.New(nowMs+3_600_000, 0).Uint64(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := bundle.Verify(raw, bundle.Recipient{NetworkID: netID[:], Kind: aud.kind, ID: aud.id, BoxKey: aud.sk}, nil, ts.Uint64())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := listRaw
+		if aud.kind == bundle.AudienceNode {
+			want = nil
+		}
+		if !bytes.Equal(v.AuthorityList(), want) {
+			t.Fatalf("audience %d: authority list %x, want %x", aud.kind, v.AuthorityList(), want)
+		}
+		for _, o := range v.Bundle.Ops {
+			op, err := oplog.Decode(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if op.Body.Entity.Type == oplog.EntityAuthorityList {
+				t.Fatalf("audience %d: list op in Ops", aud.kind)
+			}
 		}
 	}
 }
